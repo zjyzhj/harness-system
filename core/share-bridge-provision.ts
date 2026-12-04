@@ -344,7 +344,7 @@ export async function provisionShareBridge(opts: {
 
   try {
     const { apiToken, accountId: preferred } = resolveCreds(
-      { apiToken: opts.apiToken, accountId: opts.accountId },
+      { apiToken: opts.apiToken ?? "", accountId: opts.accountId },
       home,
     );
 

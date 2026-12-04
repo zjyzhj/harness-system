@@ -1,0 +1,500 @@
+/**
+ * 高频核心工具的原生 JSON Schema 与只读/并发元信息。
+ * 让支持 native function calling 的模型获得强类型参数约束，不再全部塞进无类型 call_tool 黑盒。
+ */
+
+export interface CoreToolMeta {
+  /** 是否导出为一级原生 function schema */
+  native?: boolean;
+  /** 纯只读无副作用：同轮多个只读调用可并发执行 */
+  readOnly?: boolean;
+  /** 标准 JSON Schema（OpenAI function.parameters） */
+  schema?: Record<string, unknown>;
+}
+
+const obj = (
+  properties: Record<string, unknown>,
+  required?: string[],
+): Record<string, unknown> => ({
+  type: "object",
+  properties,
+  ...(required?.length ? { required } : {}),
+});
+
+/** 核心工具 Schema 与读写属性表 */
+export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
+  // ---- 文件系统 ----
+  "fs.read": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      path: { type: "string", description: "文件绝对路径或 ~/ 路径" },
+      startLine: { type: "integer", description: "起始行号（1-based，可选）" },
+      endLine: { type: "integer", description: "结束行号（含，可选）" },
+      offset: { type: "integer", description: "字符偏移量（兼容旧翻页，可选）" },
+    }, ["path"]),
+  },
+  "fs.write": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      path: { type: "string", description: "目标文件路径（绝对路径或 ~/）" },
+      content: { type: "string", description: "完整文件内容" },
+    }, ["path", "content"]),
+  },
+  "fs.edit": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      path: { type: "string", description: "目标文件路径" },
+      old: { type: "string", description: "要替换的原始片段（须在文件中唯一匹配，除非 replaceAll=true）" },
+      new: { type: "string", description: "替换后的新片段" },
+      replaceAll: { type: "boolean", description: "是否替换全部匹配项（默认 false）" },
+      content: { type: "string", description: "整文件覆盖内容（与 old/new 二选一）" },
+    }, ["path"]),
+  },
+  "fs.list": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      path: { type: "string", description: "目录路径（默认 .）" },
+    }, ["path"]),
+  },
+  "fs.glob": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      pattern: { type: "string", description: "glob 模式，如 **/*.ts" },
+      path: { type: "string", description: "搜索根目录（可选）" },
+      limit: { type: "integer", description: "最大返回条数（默认 80，上限 200）" },
+    }, ["pattern"]),
+  },
+  "fs.search": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      query: { type: "string", description: "搜索关键词或正则表达式" },
+      path: { type: "string", description: "搜索根目录（可选）" },
+      glob: { type: "string", description: "文件过滤 glob（可选）" },
+      regex: { type: "boolean", description: "是否按正则匹配（默认 false）" },
+      caseSensitive: { type: "boolean", description: "是否区分大小写（默认 false）" },
+      limit: { type: "integer", description: "最大命中条数（默认 40，上限 100）" },
+    }, ["query"]),
+  },
+  "fs.mkdir": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      path: { type: "string", description: "要创建的目录路径" },
+    }, ["path"]),
+  },
+  "fs.delete": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      path: { type: "string", description: "要删除的文件或目录路径" },
+      recursive: { type: "boolean", description: "删除目录时必须为 true" },
+    }, ["path"]),
+  },
+  "file.send": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      path: { type: "string", description: "要交付给用户的单个文件或目录绝对路径" },
+      paths: { type: "array", items: { type: "string" }, description: "多个文件路径数组" },
+    }),
+  },
+
+  // ---- Shell & Coding CLI ----
+  "bash.run": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      command: { type: "string", description: "要执行的 shell 命令" },
+      cwd: { type: "string", description: "工作目录（可选）" },
+      timeoutMs: { type: "integer", description: "超时毫秒数（默认 30000，最大 120000）" },
+    }, ["command"]),
+  },
+  "cli.agent": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      task: { type: "string", description: "交给 Coding CLI 完成的明确编码任务" },
+      cwd: { type: "string", description: "工程根目录绝对路径（可选，默认正在看的工程）" },
+      cli: { type: "string", enum: ["cursor", "agy", "claude", "codex"], description: "指定 Coding CLI（可选）" },
+      fresh: { type: "boolean", description: "是否新开会话而非续上次会话" },
+    }, ["task"]),
+  },
+
+  // ---- 联网与浏览器 ----
+  "web.search": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      query: { type: "string", description: "搜索查询词" },
+      limit: { type: "integer", description: "返回条数（默认 6，最多 10）" },
+    }, ["query"]),
+  },
+  "web.fetch": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      url: { type: "string", description: "http(s) 网页地址" },
+    }, ["url"]),
+  },
+  "browser.open": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      url: { type: "string", description: "要打开的网址（可选）" },
+    }),
+  },
+  "browser.goto": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      url: { type: "string", description: "目标网址" },
+    }, ["url"]),
+  },
+  "browser.snapshot": {
+    native: true,
+    readOnly: true,
+    schema: obj({}),
+  },
+  "browser.click": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      ref: { type: "string", description: "来自 browser.snapshot 的元素编号，如 e1" },
+      selector: { type: "string", description: "CSS 选择器（无 ref 时用）" },
+      x: { type: "number", description: "直接点击的视口 X 坐标（可选，配合 screenshot 用）" },
+      y: { type: "number", description: "直接点击的视口 Y 坐标（可选）" },
+      doubleClick: { type: "boolean", description: "是否双击" },
+    }),
+  },
+  "browser.type": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      text: { type: "string", description: "要输入的文本" },
+      ref: { type: "string", description: "来自 browser.snapshot 的元素编号" },
+      selector: { type: "string", description: "CSS 选择器" },
+      submit: { type: "boolean", description: "输入后是否回车提交" },
+    }, ["text"]),
+  },
+  "browser.hover": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      ref: { type: "string", description: "元素编号（来自 snapshot）" },
+      selector: { type: "string", description: "CSS 选择器" },
+    }),
+  },
+  "browser.select": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      ref: { type: "string", description: "下拉框元素编号" },
+      selector: { type: "string", description: "CSS 选择器" },
+      value: { type: "string", description: "option 的 value 值" },
+      label: { type: "string", description: "option 的可见文本" },
+    }),
+  },
+  "browser.scroll": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      direction: { type: "string", enum: ["down", "up", "top", "bottom"], description: "滚动方向（默认 down）" },
+      amount: { type: "number", description: "滚动像素（默认 600）" },
+      ref: { type: "string", description: "可选：滚动指定容器 ref" },
+      selector: { type: "string", description: "可选：滚动指定容器 selector" },
+    }),
+  },
+  "browser.wait": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      ms: { type: "number", description: "固定等待毫秒数（上限 15000）" },
+      selector: { type: "string", description: "等待该选择器元素出现" },
+      text: { type: "string", description: "等待页面出现该文本" },
+      timeoutMs: { type: "number", description: "超时毫秒（默认 8000）" },
+    }),
+  },
+  "browser.eval": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      script: { type: "string", description: "在页面上下文执行的 JS 表达式或函数体，用于提取表格/结构化 JSON" },
+    }, ["script"]),
+  },
+  "browser.keys": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      keys: { type: "string", description: "按键或组合快捷键，如 Enter / Tab / Escape / Cmd+A / Ctrl+C / Shift+Enter" },
+    }, ["keys"]),
+  },
+  "browser.fillLogin": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      loginId: { type: "string", description: "登录保险库 ID 或网站名（先用 vault.login.list 查询）" },
+      userRef: { type: "string", description: "可选：用户名框 ref" },
+      passRef: { type: "string", description: "可选：密码框 ref" },
+    }, ["loginId"]),
+  },
+  "browser.takeover": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      reason: { type: "string", description: "需要用户人工接管的原因（如验证码 / SSO / 扫码登录）" },
+    }),
+  },
+  "browser.back": { native: true, readOnly: false, schema: obj({}) },
+  "browser.forward": { native: true, readOnly: false, schema: obj({}) },
+  "browser.reload": { native: true, readOnly: false, schema: obj({}) },
+  "browser.tabs": { native: true, readOnly: true, schema: obj({}) },
+  "browser.newTab": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      url: { type: "string", description: "可选：新标签页要打开的网址" },
+    }),
+  },
+  "browser.switchTab": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      tabId: { type: "string", description: "目标标签页 ID（来自 browser.tabs，如 t1、t2）" },
+    }, ["tabId"]),
+  },
+  "browser.closeTab": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      tabId: { type: "string", description: "可选：要关闭的标签页 ID，默认关闭当前标签页" },
+    }),
+  },
+  "browser.upload": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      files: { type: "array", items: { type: "string" }, description: "本地文件绝对路径或 ~/ 路径数组" },
+      ref: { type: "string", description: "可选：文件上传框 ref" },
+      selector: { type: "string", description: "可选：文件上传框 CSS 选择器，默认 input[type=file]" },
+    }, ["files"]),
+  },
+  "browser.downloads": { native: true, readOnly: true, schema: obj({}) },
+  "browser.console": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      level: { type: "string", enum: ["all", "error", "warn"], description: "日志过滤级别（默认 all）" },
+      limit: { type: "number", description: "最多返回条数（默认 40）" },
+      clear: { type: "boolean", description: "读取后是否清空缓存" },
+    }),
+  },
+  "browser.network": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      failedOnly: { type: "boolean", description: "是否只看失败/4xx/5xx 请求" },
+      filter: { type: "string", description: "按 URL 或请求方法子串过滤" },
+      limit: { type: "number", description: "最多返回条数（默认 40）" },
+      clear: { type: "boolean", description: "读取后是否清空缓存" },
+    }),
+  },
+  "browser.clearSession": { native: true, readOnly: false, schema: obj({}) },
+  "browser.stop": { native: true, readOnly: false, schema: obj({}) },
+  "browser.read": {
+    native: true,
+    readOnly: true,
+    schema: obj({}),
+  },
+  "browser.screenshot": {
+    native: true,
+    readOnly: true,
+    schema: obj({}),
+  },
+
+  // ---- 记忆、协作与用户交互 ----
+  "memory.add": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      content: { type: "string", description: "要长期记住的事实或规范内容" },
+      kind: { type: "string", enum: ["rule", "fact"], description: "rule=做事规范，fact=用户稳定事实" },
+      scope: { type: "string", enum: ["bot", "all"], description: "all=所有 bot 共享，默认按类型" },
+    }, ["content", "kind"]),
+  },
+  "memory.search": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      query: { type: "string", description: "语义/关键词查询" },
+    }, ["query"]),
+  },
+  "memory.list": { readOnly: true },
+  "bot.list": { readOnly: true },
+  "bot.ask": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      to: { type: "string", description: "目标 bot 名称" },
+      message: { type: "string", description: "有实质内容的问题或子任务" },
+      context: { type: "string", description: "可选：交接给对方的关键背景、文件路径或约束条件" },
+      expect: { type: "string", description: "可选：期望对方返回的格式或交付物说明" },
+    }, ["to", "message"]),
+  },
+  "bot.broadcast": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      targets: { type: "array", items: { type: "string" }, description: "要并发咨询的 bot 名称列表；省略则并发咨询团队所有可用成员（最多 5 位）" },
+      message: { type: "string", description: "同时发给多位专家的问题或评审主题" },
+      context: { type: "string", description: "可选：共享背景信息或文件路径" },
+      expect: { type: "string", description: "可选：期望每位成员回答的要点格式" },
+    }, ["message"]),
+  },
+  "ui.ask": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      question: { type: "string", description: "要让用户决定的简短问题" },
+      options: { type: "array", items: { type: "string" }, description: "2–6 个简短选项按钮文案" },
+    }, ["question", "options"]),
+  },
+  "ui.confirm": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      action: { type: "string", description: "即将执行的关键操作摘要" },
+      detail: { type: "string", description: "影响范围或参数细节（可选）" },
+    }, ["action"]),
+  },
+  "ui.secret": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      name: { type: "string", description: "英文大写密钥标识，如 TAVILY_API_KEY" },
+      label: { type: "string", description: "展示给用户的中文名称" },
+      note: { type: "string", description: "用途说明（可选）" },
+    }, ["name", "label"]),
+  },
+  "sys.observe": { readOnly: true },
+  "sys.processes": { readOnly: true },
+  "sys.disk": { readOnly: true },
+  "sys.activity": { readOnly: true },
+  "sys.scan": { readOnly: true },
+  "task.list": { readOnly: true },
+  "mcp.list": { readOnly: true },
+  "webhook.list": { readOnly: true },
+  "vault.login.list": { readOnly: true },
+  "kb.search": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      query: { type: "string", description: "检索本地知识库的关键词或自然语言问题" },
+      limit: { type: "number", description: "返回条数，默认 6，最多 12" },
+    }, ["query"]),
+  },
+  "plan.update": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      title: { type: "string", description: "可选：任务总标题" },
+      steps: {
+        type: "array",
+        description: "当前任务的有序步骤清单（2-12 步）",
+        items: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "步骤简短标题" },
+            status: { type: "string", enum: ["pending", "in_progress", "done", "skipped", "failed"] },
+          },
+          required: ["title", "status"],
+        },
+      },
+    }, ["steps"]),
+  },
+};
+
+/** 内部工具名 ↔ OpenAI 原生函数名（仅允许 [a-zA-Z0-9_-]） */
+export function toNativeFnName(tool: string): string {
+  return tool.replace(/\./g, "_");
+}
+
+/** 给 UI 执行轨迹胶囊用的一句话人话摘要 */
+export function summarizeToolCall(tool: string, args?: Record<string, unknown>): string {
+  const a = args ?? {};
+  const base = (p: unknown) => {
+    const s = String(p ?? "").trim();
+    if (!s) return "";
+    const parts = s.split("/").filter(Boolean);
+    return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : s;
+  };
+  const clip = (v: unknown, n = 44) => {
+    const s = String(v ?? "").replace(/\s+/g, " ").trim();
+    return s.length > n ? `${s.slice(0, n)}…` : s;
+  };
+  switch (tool) {
+    case "fs.read": return `读取 ${base(a.path) || "文件"}${a.startLine ? ` (L${a.startLine}${a.endLine ? `–${a.endLine}` : ""})` : ""}`;
+    case "fs.write": return `写入 ${base(a.path) || "文件"}`;
+    case "fs.edit": return `修改 ${base(a.path) || "文件"}`;
+    case "fs.list": return `查看目录 ${base(a.path || ".")}`;
+    case "fs.glob": return `查找文件 ${clip(a.pattern, 32)}`;
+    case "fs.search": return `搜索代码「${clip(a.query ?? a.q ?? a.pattern, 28)}」`;
+    case "kb.search": return `检索知识库「${clip(a.query ?? a.q, 28)}」`;
+    case "plan.update": {
+      const steps = Array.isArray(a.steps) ? a.steps : [];
+      const done = steps.filter((s: any) => s?.status === "done").length;
+      return `更新任务进度（${done}/${steps.length}）`;
+    }
+    case "bot.broadcast": {
+      const ts = Array.isArray(a.targets) ? a.targets.map(String).filter(Boolean) : [];
+      return ts.length ? `并发咨询 ${ts.slice(0, 3).join("、")}${ts.length > 3 ? ` 等 ${ts.length} 位` : ""}` : "并发咨询团队专家";
+    }
+    case "fs.mkdir": return `创建目录 ${base(a.path)}`;
+    case "fs.delete": return `删除 ${base(a.path)}`;
+    case "bash.run": return `执行命令 \`${clip(a.command, 42)}\``;
+    case "web.search": return `联网搜索「${clip(a.query ?? a.q, 32)}」`;
+    case "web.fetch": return `读取网页 ${clip(String(a.url ?? "").replace(/^https?:\/\//, ""), 40)}`;
+    case "browser.open": return a.url ? `打开浏览器 ${clip(String(a.url).replace(/^https?:\/\//, ""), 36)}` : "打开内置浏览器";
+    case "browser.goto": return `访问 ${clip(String(a.url ?? "").replace(/^https?:\/\//, ""), 40)}`;
+    case "browser.snapshot": return "扫描页面可交互元素";
+    case "browser.click": return a.x != null && a.y != null ? `点击页面坐标 (${a.x}, ${a.y})` : `点击元素 ${clip(a.ref ?? a.selector, 24)}`;
+    case "browser.type": return `输入内容到 ${clip(a.ref ?? a.selector, 24)}`;
+    case "browser.hover": return `悬停元素 ${clip(a.ref ?? a.selector, 24)}`;
+    case "browser.select": return `选择下拉项 ${clip(a.label ?? a.value, 24)}`;
+    case "browser.scroll": return `滚动页面（${a.direction || "down"}）`;
+    case "browser.wait": return `等待页面 ${clip(a.text ?? a.selector ?? (a.ms ? `${a.ms}ms` : "加载完成"), 24)}`;
+    case "browser.eval": return "执行页面脚本提取数据";
+    case "browser.keys": return `发送快捷键 ${clip(a.keys, 24)}`;
+    case "browser.fillLogin": return `保险库自动填表 ${clip(a.loginId ?? a.website, 24)}`;
+    case "browser.takeover": return "请用户接管浏览器";
+    case "browser.back": return "浏览器后退";
+    case "browser.forward": return "浏览器前进";
+    case "browser.reload": return "刷新当前网页";
+    case "browser.tabs": return "查看浏览器标签页";
+    case "browser.newTab": return a.url ? `新标签打开 ${clip(String(a.url).replace(/^https?:\/\//, ""), 32)}` : "新建浏览器标签页";
+    case "browser.switchTab": return `切换到标签页 ${clip(a.tabId, 16)}`;
+    case "browser.closeTab": return `关闭标签页 ${clip(a.tabId ?? "当前", 16)}`;
+    case "browser.upload": return "向网页上传本地文件";
+    case "browser.downloads": return "查看浏览器下载文件";
+    case "browser.console": return "查看网页控制台报错日志";
+    case "browser.network": return a.failedOnly ? "排查网页失败网络请求" : "查看网页网络请求日志";
+    case "browser.clearSession": return "清除浏览器登录态";
+    case "browser.stop": return "关闭内置浏览器";
+    case "browser.read": return "读取当前网页正文";
+    case "browser.screenshot": return "截取当前网页画面";
+    case "cli.agent": return `派工 ${a.cli || "Coding CLI"}：${clip(a.task, 32)}`;
+    case "bot.ask": return `询问 ${clip(a.to, 20)}`;
+    case "memory.add": return `记住：${clip(a.content, 30)}`;
+    case "memory.search": return `检索记忆「${clip(a.query, 28)}」`;
+    case "file.send": return `交付文件 ${base(a.path ?? (Array.isArray(a.paths) ? a.paths[0] : ""))}`;
+    default:
+      if (tool.startsWith("mcp:")) return `调用 MCP ${tool.slice(4)}`;
+      if (tool.startsWith("skill:")) return `运行技能「${tool.slice(6)}」`;
+      return tool;
+  }
+}

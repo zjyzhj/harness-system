@@ -30,6 +30,11 @@ describe("cursor stream-json 解析", () => {
     expect(parseStreamLine("cursor", JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "春天" }] } }), acc)).toEqual({});
   });
 
+  test("只有工具调用、没有正文时标 toolUse，不假装有增量", () => {
+    const line = JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Shell", input: {} }] } });
+    expect(parseStreamLine("cursor", line, "先写一句")).toEqual({ toolUse: true });
+  });
+
   test("thinking delta 单独返回", () => {
     const r = parseStreamLine("cursor", JSON.stringify({ type: "thinking", subtype: "delta", text: "正在构思" }), "");
     expect(r).toEqual({ thinking: "正在构思" });

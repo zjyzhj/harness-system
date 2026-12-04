@@ -38,8 +38,10 @@ function main() {
     return;
   }
   if (!existsSync(electronApp)) {
-    console.log("[sign:electron] 未找到 Electron.app，先 bun install");
-    process.exit(0);
+    console.error("[sign:electron] 未找到 Electron.app（node_modules/electron/dist/）。");
+    console.error("  先重新安装依赖；国内网络可加镜像：");
+    console.error("  ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ bun install");
+    process.exit(1);
   }
 
   const before = codesignDv(electronApp);

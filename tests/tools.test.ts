@@ -78,7 +78,44 @@ describe("tool-executor", () => {
     const project = mkdtempSync(join(tmpdir(), "harness-proj-w-"));
     const r = await exe.run("fs.write", { path: join(project, "x.txt"), content: "nope", extraRoots: [project] });
     expect(r.ok).toBe(false);
-    expect(r.output).toMatch(/可写工作区|白名单/);
+    expect(r.output).toMatch(/可写范围|可写工作区|白名单/);
+  });
+
+  test("fs.write 经 writeRoots 可写工程外路径（G15）", async () => {
+    const project = mkdtempSync(join(tmpdir(), "harness-proj-wr-"));
+    const p = join(project, "ok.txt");
+    const r = await exe.run("fs.write", { path: p, content: "native-write", writeRoots: [project] });
+    expect(r.ok).toBe(true);
+    expect(readFileSync(p, "utf8")).toBe("native-write");
+  });
+
+  test("fs.edit 局部替换（G15）", async () => {
+    const project = mkdtempSync(join(tmpdir(), "harness-proj-ed-"));
+    const p = join(project, "a.ts");
+    writeFileSync(p, "const x = 1;\n");
+    const r = await exe.run("fs.edit", { path: p, old: "const x = 1;", new: "const x = 2;", writeRoots: [project] });
+    expect(r.ok).toBe(true);
+    expect(readFileSync(p, "utf8")).toContain("const x = 2;");
+  });
+
+  test("fs.glob / fs.search / fs.mkdir / fs.delete（G16）", async () => {
+    const project = mkdtempSync(join(tmpdir(), "harness-proj-g16-"));
+    writeFileSync(join(project, "hello.ts"), "export const hello = 1;\n");
+    writeFileSync(join(project, "note.md"), "# hi\n");
+    const g = await exe.run("fs.glob", { path: project, pattern: "**/*.ts" });
+    expect(g.ok).toBe(true);
+    expect(g.output).toContain("hello.ts");
+    const s = await exe.run("fs.search", { path: project, query: "export const hello" });
+    expect(s.ok).toBe(true);
+    expect(s.output).toContain("hello.ts");
+    const dir = join(project, "nested", "box");
+    const m = await exe.run("fs.mkdir", { path: dir, writeRoots: [project] });
+    expect(m.ok).toBe(true);
+    expect(existsSync(dir)).toBe(true);
+    const victim = join(project, "note.md");
+    const d = await exe.run("fs.delete", { path: victim, writeRoots: [project] });
+    expect(d.ok).toBe(true);
+    expect(existsSync(victim)).toBe(false);
   });
 
   test("memory.add/search 经工具写入", async () => {

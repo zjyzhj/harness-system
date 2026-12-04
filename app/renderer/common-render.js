@@ -11,6 +11,80 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+/** IPC / Error → 可读短句（G14 InlineError 共用） */
+function errText(e) {
+  return String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
+}
+
+/** 面板开合同时写 aria-hidden，避免只改 class 时读屏状态和画面不一致。 */
+function setPaneHidden(el, hidden) {
+  if (!el) return;
+  el.classList.toggle("hidden", !!hidden);
+  el.setAttribute("aria-hidden", hidden ? "true" : "false");
+}
+
+/** 当前可见的菜单项。折叠在「更多」里、或 aria-hidden 面板里的不算。 */
+function menuItems(menu) {
+  if (!menu) return [];
+  const seen = new Set();
+  return [...menu.querySelectorAll("[role=menuitem], .ctx-item, .menu-item, button, summary")].filter((el) => {
+    if (seen.has(el)) return false;
+    seen.add(el);
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  });
+}
+
+function rememberMenuFocus(menu) {
+  const prev = document.activeElement;
+  if (prev && prev !== document.body && !menu.contains(prev)) menu._restoreFocus = prev;
+}
+
+function restoreMenuFocus(menu) {
+  const back = menu?._restoreFocus;
+  if (back?.isConnected && !menu.contains(back)) back.focus();
+}
+
+function moveMenuFocus(menu, dir) {
+  const items = menuItems(menu);
+  if (!items.length) return;
+  const i = items.indexOf(document.activeElement);
+  let next = 0;
+  if (dir === "first") next = 0;
+  else if (dir === "last") next = items.length - 1;
+  else if (i < 0) next = dir > 0 ? 0 : items.length - 1;
+  else next = (i + dir + items.length) % items.length;
+  items.forEach((el, n) => { el.tabIndex = n === next ? 0 : -1; });
+  items[next].focus();
+}
+
+/** 方向键在菜单条目间移动；Enter 只对非 button 的 menuitem 触发点击。 */
+function bindMenuKeys(menu) {
+  if (!menu || menu.dataset.menuKeys) return;
+  menu.dataset.menuKeys = "1";
+  menu.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); e.stopPropagation(); moveMenuFocus(menu, 1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); e.stopPropagation(); moveMenuFocus(menu, -1); }
+    else if (e.key === "Home") { e.preventDefault(); e.stopPropagation(); moveMenuFocus(menu, "first"); }
+    else if (e.key === "End") { e.preventDefault(); e.stopPropagation(); moveMenuFocus(menu, "last"); }
+    else if ((e.key === "Enter" || e.key === " ") && menu.contains(document.activeElement)) {
+      const el = document.activeElement;
+      if (el.tagName === "BUTTON") return;
+      if (el.tagName === "SUMMARY" || el.getAttribute("role") === "menuitem") {
+        e.preventDefault();
+        el.click();
+      }
+    }
+  });
+}
+
+function focusMenu(menu) {
+  if (!menu) return;
+  bindMenuKeys(menu);
+  rememberMenuFocus(menu);
+  moveMenuFocus(menu, "first");
+}
+
 /** 输入框自适应高度；程序化改 value 不会触发 input，必须手动调一次，否则长文只露出末尾一行 */
 function fitComposerInput() {
   const el = typeof document !== "undefined" ? document.getElementById("input") : null;
@@ -31,20 +105,30 @@ function setComposerInput(text, { focus = false, caret } = {}) {
   else if (caret === "end") el.setSelectionRange(el.value.length, el.value.length);
 }
 
-/** 例行最近一次：执行中 / 成功 / 失败 / 离开较久已暂停 */
+/** 例行最近一次：执行中 / 成功 / 失败 / 没有新内容 / 离开较久已暂停 */
 function routineResultLabel(t) {
   if (t && t.pausedReason === "away" && t.enabled === false) return "已暂停 · 离开较久";
   if (!t || !t.lastResult) return "";
-  if (t.lastResult === "running") return "执行中";
-  if (t.lastResult === "ok") return "成功";
-  if (t.lastResult === "error") return t.lastError ? `失败：${String(t.lastError).slice(0, 40)}` : "失败";
+  if (t.lastResult === "running") return typeof statusLabelOf === "function" ? statusLabelOf("running") : "工作中";
+  if (t.lastResult === "quiet") return "没有新内容";
+  if (t.lastResult === "ok") return "完成";
+  if (t.lastResult === "error") {
+    const lab = typeof statusLabelOf === "function" ? statusLabelOf("error") : "失败";
+    return t.lastError ? `${lab}：${String(t.lastError).slice(0, 40)}` : lab;
+  }
   return "";
 }
 
-/** 一条运行记录：成功 / 失败 */
+/** 一条运行记录：完成 / 失败 / 没有新内容 / 取消 */
 function routineHistLabel(h) {
   if (!h) return "";
-  return h.ok ? "成功" : `失败${h.error ? `：${String(h.error).slice(0, 80)}` : ""}`;
+  if (h.status === "quiet") return "没有新内容";
+  if (h.status === "error" || h.ok === false) {
+    if (h.error && /取消|abort|停止/i.test(h.error)) return `取消：${String(h.error).slice(0, 80)}`;
+    const lab = typeof statusLabelOf === "function" ? statusLabelOf("error") : "失败";
+    return `${lab}${h.error ? `：${String(h.error).slice(0, 80)}` : ""}`;
+  }
+  return "完成";
 }
 
 /** 5 段 cron → 人话（例行 / 定时任务共用） */
@@ -54,13 +138,82 @@ function describeCron(cron) {
   if (!mi) return String(cron || "");
   const t = /^\d+$/.test(h) && /^\d+$/.test(mi) ? `${h.padStart(2, "0")}:${mi.padStart(2, "0")}` : null;
   if (mi === "*" && h === "*" && d === "*" && mo === "*" && w === "*") return "每分钟";
-  if (/^\*\/\d+$/.test(mi) && h === "*" && d === "*" && w === "*") return `每 ${mi.slice(2)} 分钟`;
+  if (/^\*\/(\d+)$/.test(mi) && h === "*" && d === "*" && w === "*") {
+    const n = Number(mi.slice(2));
+    if (n >= 60) return "每小时整点";
+    if (n > 0 && 60 % n !== 0) return `约每 ${n} 分钟（整点前会短一截）`;
+    return `每 ${n} 分钟`;
+  }
   if (/^\d+$/.test(mi) && h === "*" && d === "*" && w === "*") return `每小时第 ${mi} 分`;
   if (t && d === "*" && mo === "*" && w === "*") return `每天 ${t}`;
   if (t && d === "*" && mo === "*" && w === "1-5") return `工作日 ${t}`;
   if (t && d === "*" && mo === "*" && /^\d$/.test(w)) return `每周${WEEK[Number(w) % 7]} ${t}`;
   if (t && /^\d+$/.test(d) && mo === "*" && w === "*") return `每月 ${d} 日 ${t}`;
   return String(cron);
+}
+
+/** 编辑框下面的一句人话。步长 ≥60 只会落在第 0 分，不能按字面理解成「每 N 分钟」。 */
+function cronFieldHint(cron) {
+  const spoken = describeCron(cron);
+  const mi = String(cron || "").trim().split(/\s+/)[0] || "";
+  const step = mi.match(/^\*\/(\d+)$/);
+  if (step && Number(step[1]) >= 60) {
+    return `${spoken}。分钟只有 0–59，不会按 ${step[1]} 分钟滚动。要每小时请写 0 * * * *。`;
+  }
+  return spoken && spoken !== String(cron || "").trim() ? spoken : "";
+}
+
+/** 能被人直接看懂的排期。对不上就留给「其他」。 */
+const ROUTINE_EVERY_MINUTES = [5, 10, 15, 20, 30];
+function parseRoutineSchedule(cron) {
+  const parts = String(cron || "").trim().split(/\s+/);
+  if (parts.length !== 5) return { freq: "cron", cron: String(cron || "").trim() };
+  const [mi, h, d, mo, w] = parts;
+  const step = mi.match(/^\*\/(\d+)$/);
+  if (step && h === "*" && d === "*" && mo === "*" && w === "*") {
+    const n = Number(step[1]);
+    if (ROUTINE_EVERY_MINUTES.includes(n)) return { freq: "every", every: n };
+  }
+  if (/^\d+$/.test(mi) && h === "*" && d === "*" && mo === "*" && w === "*") return { freq: "hour", minute: Number(mi) };
+  if (/^\d+$/.test(mi) && /^\d+$/.test(h)) {
+    const time = `${String(Number(h)).padStart(2, "0")}:${String(Number(mi)).padStart(2, "0")}`;
+    if (d === "*" && mo === "*" && w === "*") return { freq: "day", time };
+    if (d === "*" && mo === "*" && w === "1-5") return { freq: "work", time };
+    if (d === "*" && mo === "*" && /^\d$/.test(w)) return { freq: "week", time, wd: Number(w) };
+    if (/^\d+$/.test(d) && Number(d) >= 1 && Number(d) <= 28 && mo === "*" && w === "*") return { freq: "month", time, md: Number(d) };
+  }
+  return { freq: "cron", cron: parts.join(" ") };
+}
+
+function routineScheduleToCron(s) {
+  const freq = s?.freq || "day";
+  if (freq === "cron") {
+    const cron = String(s.cron || "").trim();
+    if (!cron) throw new Error("写一下时间");
+    return cron;
+  }
+  if (freq === "every") {
+    const n = Number(s.every);
+    if (!ROUTINE_EVERY_MINUTES.includes(n)) throw new Error("间隔用 5、10、15、20 或 30 分钟");
+    return `*/${n} * * * *`;
+  }
+  if (freq === "hour") {
+    const m = Number(s.minute);
+    if (!Number.isInteger(m) || m < 0 || m > 59) throw new Error("分钟要在 0 到 59 之间");
+    return `${m} * * * *`;
+  }
+  const [hh, mm] = String(s.time || "09:00").split(":").map(Number);
+  const minute = Number.isFinite(mm) ? mm : 0;
+  const hour = Number.isFinite(hh) ? hh : 9;
+  if (freq === "day") return `${minute} ${hour} * * *`;
+  if (freq === "work") return `${minute} ${hour} * * 1-5`;
+  if (freq === "week") return `${minute} ${hour} * * ${Number(s.wd) || 0}`;
+  if (freq === "month") {
+    const md = Number(s.md);
+    if (!Number.isInteger(md) || md < 1 || md > 28) throw new Error("日期用 1 到 28 号");
+    return `${minute} ${hour} ${md} * *`;
+  }
+  throw new Error("选一个频率");
 }
 
 function routineWhen(t) {
@@ -117,15 +270,7 @@ function renderBlock(b) {
       const src = b.dataUrl || (b.url || (b.path ? fileUrl(b.path) : ""));
       return src ? `<img class="msg-img" src="${esc(src)}" alt="${esc(b.alt || "image")}" />` : "";
     }
-    case "tool_call": {
-      const args = b.args ? `<div class="tool-args">${esc(JSON.stringify(b.args))}</div>` : "";
-      const status = b.status ? `<span class="tool-status ${esc(b.status)}">${esc(b.status)}</span>` : "";
-      const result = b.result ? `<div class="tool-result">${esc(b.result)}</div>` : "";
-      const demo = typeof b.tool === "string" && b.tool.startsWith("demo.");
-      const icon = demo ? "🎬" : "🛠";
-      const klass = demo ? "tool-card demo-tool" : "tool-card";
-      return `<div class="${klass}"><div class="tool-head">${icon} ${esc(b.tool)} ${status}</div>${args}${result}</div>`;
-    }
+    case "tool_call": return "";
     case "file": return `<div class="file-card">📎 ${esc(b.name || b.path)}${b.size ? ` <span class="hint">${formatBytes(b.size)}</span>` : ""}</div>`;
     case "thinking": return thinkHtml(b);
     default: return "";
@@ -156,8 +301,11 @@ function thinkHtml(b, live) {
   // 正文很长但 ms<1s：多半是旧数据/一次性吐出的错误计时，宁可只显示「已深度思考」也不误导
   if (Number.isFinite(ms) && ms > 0 && ms < 1000 && (b?.text?.length ?? 0) > 80) ms = NaN;
   const hasMs = Number.isFinite(ms) && ms > 0;
-  const label = live ? "正在思考" : `已深度思考${hasMs ? ` ${thinkSecs(ms)}` : ""}`;
-  return `<details class="think-box${live ? " live" : ""}"${live ? " open" : ""}><summary><span class="tb-ico">💭</span><span class="tb-label">${label}</span>${live ? `<span class="dots"></span>` : ""}<span class="tb-arrow">›</span></summary><div class="tb-body">${esc(b.text ?? "")}</div></details>`;
+  const busy = typeof statusLabelOf === "function" ? statusLabelOf("running") : "工作中";
+  const label = live ? busy : `已深度思考${hasMs ? ` ${thinkSecs(ms)}` : ""}`;
+  const ico = typeof svgIcon === "function" ? svgIcon("brain") : "💭";
+  const arrow = typeof svgIcon === "function" ? svgIcon("chevronRight") : "›";
+  return `<details class="think-box${live ? " live" : ""}"${live ? " open" : ""}><summary><span class="tb-ico">${ico}</span><span class="tb-label">${label}</span>${live ? `<span class="dots"></span>` : ""}<span class="tb-arrow">${arrow}</span></summary><div class="tb-body">${esc(b.text ?? "")}</div></details>`;
 }
 
 /** 正文里的 [1] [2] → 指向来源的角标（sources 是本条回复的来源列表） */
@@ -174,29 +322,70 @@ function citeLinks(html, sources) {
 
 /** 软件内引用 [文字](app:类型/标识) → 可点的彩色标签；label / id 已转义 */
 const REF_ICON = { skill: "🧩", bot: "🤖", group: "👥", file: "📄", project: "📁", settings: "⚙️", task: "⏰", memory: "🧠" };
+const REF_SVG = { skill: "sparkle", bot: "command", group: "globe", file: "file", project: "archive", settings: "sliders", task: "clock", memory: "brain" };
 function refHtml(type, id, label) {
-  const icon = REF_ICON[type];
-  if (!icon) return label;
+  const fallback = REF_ICON[type];
+  if (!fallback) return label;
+  const icon = typeof svgIcon === "function" && REF_SVG[type] ? svgIcon(REF_SVG[type]) : fallback;
   return `<a class="ref ref-${type}" data-ref="${type}" data-id="${id}" title="点击打开"><span class="ref-ico">${icon}</span>${label}</a>`;
 }
 
-/** 轻量 markdown 子集：行内 code / 粗斜体 / 链接 / 代码块 / 标题 / 列表 / 引用。src 须已 esc() 转义 */
+/** 轻量无依赖 LaTeX 数学公式渲染（支持 \frac / \sqrt / 上下标 / 希腊字母 / 常用数学符号） */
+const MATH_SYM = {
+  alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ε", theta: "θ", lambda: "λ",
+  mu: "μ", pi: "π", sigma: "σ", tau: "τ", phi: "φ", omega: "ω",
+  Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Pi: "Π", Sigma: "Σ", Omega: "Ω",
+  sum: "∑", prod: "∏", int: "∫", infty: "∞", pm: "±", mp: "∓", times: "×", div: "÷",
+  cdot: "·", le: "≤", leq: "≤", ge: "≥", geq: "≥", ne: "≠", neq: "≠", approx: "≈",
+  equiv: "≡", to: "→", rightarrow: "→", leftarrow: "←", Rightarrow: "⇒", Leftarrow: "⇐",
+  iff: "⇔", forall: "∀", exists: "∃", in: "∈", notin: "∉", subset: "⊂", subseteq: "⊆",
+  cup: "∪", cap: "∩", partial: "∂", nabla: "∇", ldots: "…", cdots: "⋯",
+};
+function formatMathTex(expr) {
+  let s = String(expr || "").trim();
+  // 先处理 \frac{a}{b} 和 \sqrt{a}（允许一层嵌套）
+  for (let pass = 0; pass < 3; pass++) {
+    s = s.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '<span class="math-frac"><span class="mf-n">$1</span><span class="mf-d">$2</span></span>');
+    s = s.replace(/\\sqrt\{([^{}]+)\}/g, '<span class="math-sqrt">√<span class="ms-b">$1</span></span>');
+  }
+  s = s.replace(/\\(?:text|mathrm|mathbf|operatorname)\{([^{}]+)\}/g, '<span class="math-rm">$1</span>');
+  s = s.replace(/\\([a-zA-Z]+)/g, (m, name) => MATH_SYM[name] || (name === "left" || name === "right" ? "" : m));
+  s = s.replace(/\^\{([^{}]+)\}/g, "<sup>$1</sup>").replace(/\^([a-zA-Z0-9])/g, "<sup>$1</sup>");
+  s = s.replace(/_\{([^{}]+)\}/g, "<sub>$1</sub>").replace(/_([a-zA-Z0-9])/g, "<sub>$1</sub>");
+  s = s.replace(/\\[,;! ]/g, " ");
+  return s;
+}
+
+/** 轻量 markdown 子集：行内 code / 数学公式 / 粗斜体 / 链接 / 代码块 / 标题 / 列表 / 引用。src 须已 esc() 转义 */
 function renderMarkdown(src) {
   if (!src) return "";
   const lines = src.split(/\n/);
-  let out = "", i = 0, inCode = false, codeBuf = [], codeLang = "";
+  let out = "", i = 0, inCode = false, codeBuf = [], codeLang = "", inMath = false, mathBuf = [];
   // app:type/id ；也认模型常写的 app:tasks / app:task（无斜杠）
   const appRef = (label, type, id) => {
     const t = type === "tasks" ? "task" : type;
     return refHtml(t, id ?? "", label);
   };
-  const inline = (t) => t
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-    .replace(/\[([^\]]+)\]\(app:([a-z]+)\/([^)]+)\)/g, (_, label, type, id) => appRef(label, type, id))
-    .replace(/\[([^\]]+)\]\(app:(tasks?|settings|skills?|memory|vault|gateway|share|webhooks?|mcp|models?|voice|image|access|notifications|instructions|projects?)\)/g, (_, label, type) => appRef(label, type, type === "tasks" || type === "task" ? "" : type))
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  const inline = (t) => {
+    // 保护行内 code 不被数学/斜体误匹配
+    const codes = [];
+    let s = t.replace(/`([^`]+)`/g, (_, c) => {
+      codes.push(`<code>${c}</code>`);
+      return `\u0000C${codes.length - 1}\u0000`;
+    });
+    // 行内公式 $...$（避开纯金额如 $100）
+    s = s.replace(/\$([^\s$][^$\n]*?[^\s$]|[^\s$0-9])\$/g, (m, expr) => {
+      if (/^\d[\d,.\s]*$/.test(expr)) return m;
+      return `<span class="math-inline">${formatMathTex(expr)}</span>`;
+    });
+    s = s
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+      .replace(/\[([^\]]+)\]\(app:([a-z]+)\/([^)]+)\)/g, (_, label, type, id) => appRef(label, type, id))
+      .replace(/\[([^\]]+)\]\(app:(tasks?|settings|skills?|memory|vault|gateway|share|webhooks?|mcp|models?|voice|image|access|notifications|instructions|projects?)\)/g, (_, label, type) => appRef(label, type, type === "tasks" || type === "task" ? "" : type))
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    return s.replace(/\u0000C(\d+)\u0000/g, (_, idx) => codes[Number(idx)] ?? "");
+  };
   let list = null;
   const closeList = () => { if (list) { out += `</${list}>`; list = null; } };
   const openList = (tag) => { if (list !== tag) { closeList(); out += `<${tag}>`; list = tag; } };
@@ -217,6 +406,22 @@ function renderMarkdown(src) {
       i++; continue;
     }
     if (inCode) { codeBuf.push(line); i++; continue; }
+    // 块级数学公式 $$...$$
+    if (/^\s*\$\$/.test(line)) {
+      closeList();
+      const trimmed = line.trim();
+      if (!inMath && trimmed.length > 4 && trimmed.endsWith("$$")) {
+        out += `<div class="math-block">${formatMathTex(trimmed.slice(2, -2))}</div>`;
+        i++; continue;
+      }
+      if (!inMath) { inMath = true; mathBuf = []; const rest = trimmed.slice(2).trim(); if (rest) mathBuf.push(rest); }
+      else {
+        inMath = false;
+        if (mathBuf.length) out += `<div class="math-block">${formatMathTex(mathBuf.join(" "))}</div>`;
+      }
+      i++; continue;
+    }
+    if (inMath) { mathBuf.push(line); i++; continue; }
     if (line.includes("|") && isTableSep(lines[i + 1])) {
       closeList();
       const head = cells(line);
@@ -279,7 +484,10 @@ function askInput(label, placeholder, defaultValue) {
     mask.querySelector(".ask-input-ok").onclick = () => done(input.value.trim() || null);
     mask.querySelector(".ask-input-cancel").onclick = () => done(null);
     mask.onclick = (e) => { if (e.target === mask) done(null); };
-    input.addEventListener("keydown", (e) => { if (e.key === "Enter") done(input.value.trim() || null); if (e.key === "Escape") done(null); });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") done(input.value.trim() || null);
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(null); }
+    });
     input.focus();
     input.select();
   });

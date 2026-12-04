@@ -53,7 +53,7 @@ describe("coding-agents 注册表", () => {
       { id: "cursor", bin: "cursor-agent", label: "Cursor", installed: true, agent: true, chat: true, ready: true, version: "1.0" },
       { id: "claude", bin: "claude", label: "Claude", installed: true, agent: true, chat: true, ready: false, account: "未登录" },
     ]);
-    expect(line).toContain("可派工");
+    expect(line).toContain("可外包");
     expect(line).toContain("未就绪");
   });
 });

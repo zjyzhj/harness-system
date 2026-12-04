@@ -10,11 +10,11 @@ macOS 本地优先的 **AI 智能体指挥中心**：一句话创建 bot，主�
   <img src="docs/screenshots/02-multi-bot.png" alt="多 Bot 协作主控台" width="920" />
 </p>
 
-<p align="center"><sub>左侧一排专用 bot · 中间统一对话 · 右侧模型 / 工程 / 系统监听</sub></p>
+<p align="center"><sub>左侧一排专用 bot · 中间统一对话 · 右侧模型 / 工程 / 权限</sub></p>
 
 ## 为什么好看也有用
 
-日常工具（Codex / Claude Code / Cursor / 各类 API 中转）配置分散、彼此不通。Harness Bot 把它们收进一个菜单栏应用——**看得见的指挥台，而不是散落的终端窗口**。
+日常工具（Codex / Claude Code / Cursor / 各类 API 中转）配置分散、彼此不通。Harness Bot 把它们收进一个菜单栏应用——**聊天即控制台**（对齐 Grok：在本机电脑上直接做事）。
 
 | 多 bot 接力 | 工具与技能 | Connect 连接层 |
 |:---:|:---:|:---:|
@@ -26,8 +26,8 @@ macOS 本地优先的 **AI 智能体指挥中心**：一句话创建 bot，主�
 - **一句话建 bot** — 名称、角色、模型、性格一次成型；也可导入别人分享的模板
 - **主控面板** — 统一指挥所有智能体；`@` 点名、`bot.ask` 交接、群聊接力
 - **多 bot 协作** — 日报助手喊灵感助手、产包 / 改包流水线可组队
-- **Coding 终端** — 每工程一块常驻 PTY；可切 Claude Code / Cursor / Codex，界面与 bot 同看一屏
-- **系统观察** — 经同意监听本机应用上下文，例行任务自动汇总
+- **本机电脑工具** — `fs.write` / `bash` / 后台终端原生改仓；Coding CLI（Cursor / Claude / Codex）为可选外包
+- **系统观察** — 经同意用 `sys.*` 看本机进程 / 磁盘 / 活动，例行可汇总
 - **Connect** — Cloudflare 短链公网地址、出站 Webhook、本机网关、MCP / CLI 安装入口
 - **桌面宠物** — Live2D / 精灵换装、主动搭话（娱乐侧车，可关）
 - **灵境（实验）** — 私密 Presence：文本对话 + 参考音频音色还原
@@ -45,7 +45,32 @@ bun run dist  # 打 macOS arm64 包（dmg）
 
 要求：macOS（arm64 优先）、[Bun](https://bun.sh)、本机已配置可用的模型 API 或 CLI。
 
+从 GitHub「Download ZIP」解压也可以，和 `git clone` 一样，都要在本机跑通 `bun install`。
+
 可选：`bun run deploy:share-bridge` 部署短链 / 入站 Worker（见 `cloud/share-bridge/`）。
+
+### 排障：找不到 Electron.app / bun start 失败
+
+`electron` 包装上后，还要再下二进制到 `node_modules/electron/dist/Electron.app`。网络不稳或访问 GitHub Releases 失败时，会出现：
+
+```text
+[sign:electron] 未找到 Electron.app …
+找不到 Electron 可执行文件：…/node_modules/electron/dist/Electron.app/…
+```
+
+处理：
+
+```bash
+# 确认二进制是否在
+ls node_modules/electron/dist/Electron.app
+
+# 没有就清掉重装；国内建议加镜像
+rm -rf node_modules/electron
+ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ bun install
+bun start
+```
+
+装好后 `ls` 应能看到 `Electron.app`。通知相关的开发签名见 `bun run sign:electron`（缺证书时会跳过，不影响启动）。
 
 ## 能力概览
 

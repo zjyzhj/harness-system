@@ -13,7 +13,7 @@ describe("actionGrounding facts（模型判断，无词表）", () => {
     const facts = buildActionGroundingFacts({ toolsThisRound: [], priorTools: [], terminal: null });
     expect(facts).toContain("本轮即将调用的工具：（无）");
     expect(facts).toContain("终端现状：未打开或已退出");
-    expect(facts).toContain("点「打开」或 term.open 只起 shell");
+    expect(facts).toContain("term.open 只开后台 shell");
   });
 
   test("shell 开着 ≠ Coding CLI", () => {

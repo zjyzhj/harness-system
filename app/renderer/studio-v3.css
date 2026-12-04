@@ -1,0 +1,960 @@
+/* ==========================================================================
+ * Harness Bot — Studio v3 Comprehensive UI & Interaction System
+ * Activity Rail · Full-Page Studio Hub · Unified Right Stage
+ * macOS Vibrancy · Refined Chat Flow & Timeline · Queue Composer · Top Toast
+ * ========================================================================== */
+
+/* ---- 1. Solid Opaque Studio Shell (zero macOS Metal/vibrancy flicker) ---- */
+html, body {
+  background: var(--bg);
+  font-family: var(--font-sans);
+}
+
+#app {
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+/* ---- 2. Far-Left 52px Activity Rail ---- */
+#activity-rail {
+  width: var(--rail-w, 52px);
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 46px 6px 12px;
+  background: var(--rail-bg);
+  border-right: 1px solid var(--border);
+  z-index: 30;
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.rail-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  -webkit-app-region: no-drag;
+}
+
+.rail-btn {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-ui),
+    color var(--dur-fast) var(--ease-ui),
+    border-color var(--dur-fast) var(--ease-ui),
+    transform var(--dur-fast) var(--ease-ui);
+}
+
+.rail-btn .ui-ico {
+  width: 18px;
+  height: 18px;
+}
+
+.rail-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.rail-btn:active {
+  transform: scale(0.94);
+}
+
+.rail-btn.on {
+  background: var(--surface);
+  color: var(--acc);
+  border-color: var(--border);
+  box-shadow: var(--elev-1);
+}
+
+.rail-btn.on::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--acc);
+}
+
+/* 悬浮气泡标签 */
+.rail-tip {
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%) translateX(-4px);
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow: var(--elev-2);
+  transition: opacity 120ms ease, transform 120ms ease;
+  z-index: 120;
+}
+
+.rail-btn:hover .rail-tip {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
+}
+
+/* ---- 3. Full-Page Studio Hub（替代居中小弹窗） ---- */
+body.hub-open #sidebar,
+body.hub-open #chat,
+body.hub-open #bot-browser,
+body.hub-open #workbench,
+body.hub-open #details,
+body.hub-open .split-resizer {
+  display: none !important;
+}
+
+#studio-hub {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  background: var(--bg);
+  animation: hubFadeIn var(--dur-med) var(--ease-spring);
+}
+
+#studio-hub.hidden {
+  display: none !important;
+}
+
+@keyframes hubFadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.hub-nav {
+  width: 224px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 46px 12px 14px;
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--border);
+  -webkit-app-region: drag;
+}
+
+.hub-nav > * {
+  -webkit-app-region: no-drag;
+}
+
+.hub-nav-head {
+  padding: 4px 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 10px;
+}
+
+.hub-nav-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.hub-nav-sub {
+  font-size: 11.5px;
+  color: var(--dim);
+  margin-top: 3px;
+  line-height: 1.4;
+}
+
+.hub-nav-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hub-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-ui), color var(--dur-fast) var(--ease-ui);
+}
+
+.hub-nav-item:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.hub-nav-item.on {
+  background: var(--surface);
+  color: var(--acc);
+  border-color: var(--border);
+  box-shadow: var(--elev-1);
+}
+
+.hub-nav-ico {
+  display: inline-flex;
+  color: inherit;
+  opacity: 0.85;
+}
+
+.hub-nav-ico .ui-ico {
+  width: 15px;
+  height: 15px;
+}
+
+.hub-nav-foot {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.hub-back-link {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-ui);
+}
+
+.hub-back-link:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+
+.hub-back-link kbd {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--dim);
+}
+
+.hub-main {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  background: var(--bg);
+  padding: 28px 36px 48px;
+}
+
+.hub-canvas {
+  max-width: 920px;
+  margin: 0 auto;
+}
+
+.hub-loading {
+  padding: 48px 0;
+  text-align: center;
+  color: var(--dim);
+  font-size: 13px;
+}
+
+/* 让原有 mx 面板内容在全页画布里自然铺展、无弹窗边框感 */
+.hub-page.mx {
+  width: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  overflow: visible !important;
+  padding: 0 !important;
+}
+
+.hub-page-head.mx-head {
+  padding: 0 0 18px !important;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--border) !important;
+  background: transparent !important;
+  align-items: center;
+}
+
+.hub-page-head .mx-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--acc-soft);
+  color: var(--acc);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+}
+
+.hub-page-head .mx-title b {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.hub-page-body.mx-body {
+  padding: 0 !important;
+  overflow: visible !important;
+  max-height: none !important;
+}
+
+/* ---- 4. 侧栏瘦身与视觉清污 ---- */
+#sidebar {
+  background: var(--sidebar-bg) !important;
+  border-right: 1px solid var(--border) !important;
+  padding: 42px 10px 10px !important;
+}
+
+/* 彻底隐藏冗余的顶部重复 Bot 卡片，让首屏直接呈现干净的 Bot 与群聊列表 */
+#side-hero {
+  display: none !important;
+}
+
+#sidebar .side-top {
+  padding: 0 4px 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.side-brand-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  padding-left: 4px;
+}
+
+.side-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+#app.side-rail .side-brand-title {
+  display: none;
+}
+
+#app.side-rail .side-top-actions {
+  width: 100%;
+  justify-content: center;
+}
+
+#app.side-rail #search-toggle,
+#app.side-rail #new-bot-btn {
+  display: none;
+}
+
+.primary-icon-btn {
+  color: var(--acc) !important;
+  background: var(--acc-soft) !important;
+}
+
+.primary-icon-btn:hover {
+  background: var(--acc) !important;
+  color: #ffffff !important;
+}
+
+/* 侧栏收件箱行精修 */
+.inbox-row {
+  margin: 2px 0 8px;
+}
+
+.inbox-btn {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  border-radius: 9px !important;
+  padding: 7px 10px !important;
+  font-size: 12.5px !important;
+  font-weight: 500;
+  color: var(--text-2);
+  border: 1px solid transparent;
+  transition: all var(--dur-fast) var(--ease-ui);
+}
+
+.inbox-badge {
+  margin-left: auto !important;
+}
+
+.inbox-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.inbox-btn.on {
+  background: var(--surface);
+  color: var(--acc);
+  border-color: var(--border);
+  box-shadow: var(--elev-1);
+}
+
+.inbox-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--dim);
+}
+
+.inbox-btn.on .inbox-ico {
+  color: var(--acc);
+}
+
+/* 侧栏底部紧凑工具条：消灭孤零零漂浮的「添加地点」 */
+#sidebar .side-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+#place-add-solo.place-add-solo {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-ui);
+}
+
+#place-add-solo.place-add-solo:hover {
+  color: var(--text);
+  border-color: var(--acc);
+  background: var(--acc-soft);
+}
+
+#more-btn.foot-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--elev-1);
+}
+
+#more-btn.foot-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.foot-kbd {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--dim);
+}
+
+/* ---- 5. 主画布顶栏 & 直出式右侧协作舞台分段切换器 ---- */
+#chat {
+  background: var(--bg);
+}
+
+#chat-bar {
+  height: var(--topbar-h, 50px) !important;
+  min-height: var(--topbar-h, 50px) !important;
+  padding: 0 16px !important;
+  background: var(--bg) !important;
+  border-bottom: 1px solid var(--border) !important;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#chat-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.stage-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  -webkit-app-region: no-drag;
+}
+
+.stage-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all var(--dur-fast) var(--ease-ui);
+}
+
+.stage-seg-btn .ui-ico {
+  width: 14px;
+  height: 14px;
+}
+
+.stage-seg-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.stage-seg-btn.on {
+  background: var(--surface);
+  color: var(--acc);
+  border-color: var(--border);
+  box-shadow: var(--elev-1);
+}
+
+@media (max-width: 1060px) {
+  .stage-seg-btn span {
+    display: none;
+  }
+  .stage-seg-btn {
+    padding: 0 8px;
+  }
+}
+
+/* 宽屏舞台模式 */
+body.stage-wide #bot-browser.bb-dock-right {
+  width: min(60vw, 760px) !important;
+}
+
+body.stage-wide #workbench:not(.hidden) {
+  width: min(58vw, 740px) !important;
+}
+
+body.stage-wide #details:not(.hidden) {
+  width: 400px !important;
+  flex-basis: 400px !important;
+}
+
+/* ---- 6. 顶置悬浮 Toast（绝不遮挡底部输入栏） ---- */
+#studio-toast.studio-toast {
+  top: 58px !important;
+  bottom: auto !important;
+  left: auto !important;
+  right: 20px !important;
+  transform: translateY(-10px) !important;
+  background: var(--glass-strong);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--elev-2);
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 9999;
+}
+
+#studio-toast.studio-toast::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--acc);
+  flex: none;
+}
+
+#studio-toast.studio-toast.st-err::before {
+  background: var(--danger);
+}
+
+#studio-toast.studio-toast.show {
+  transform: translateY(0) !important;
+}
+
+/* ---- 7. 对话流精修：去公告框感、系统分隔线、精致头像与行动时间线 ---- */
+#messages {
+  padding-top: 18px;
+}
+
+#messages > .msg,
+#messages > .day-sep,
+#messages > .queue-tip {
+  max-width: 780px;
+  margin-left: auto;
+  margin-right: auto;
+  width: 100%;
+}
+
+/* 把笨重的居中系统公告盒改为克制通透的上下文引导条 */
+.msg.sys.group-welcome .bubble {
+  max-width: 620px !important;
+  margin: 4px auto 14px !important;
+  padding: 12px 16px !important;
+  text-align: left !important;
+  background: var(--surface-2) !important;
+  border: 1px solid var(--border) !important;
+  border-left: 3px solid var(--acc) !important;
+  border-radius: 10px !important;
+  font-size: 12.5px !important;
+  line-height: 1.65 !important;
+  color: var(--text-2) !important;
+  box-shadow: none !important;
+}
+
+/* 把「接力结束 / 已停止生成 / 已交给」从误导点击的大药丸按钮改成极细时间线分隔条 */
+.msg.sys .hs-block.hs-compact {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 4px 0 !important;
+  margin: 8px auto !important;
+  max-width: 100% !important;
+  width: 100% !important;
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.msg.sys .hs-block.hs-compact::before,
+.msg.sys .hs-block.hs-compact::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--border-strong), transparent);
+}
+
+.msg.sys .hs-block.hs-compact .hs-body {
+  flex: none;
+  padding: 2px 11px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.msg.sys .hs-block.hs-compact .hs-title {
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  color: var(--dim) !important;
+  letter-spacing: 0.01em;
+}
+
+/* 右栏详情 Hero 按钮禁止折行 */
+#details .d-hero button,
+#details .d-avatar-ops button,
+#d-persona {
+  white-space: nowrap !important;
+  flex: none;
+}
+
+/* 精致头像微质感 */
+.blob-av {
+  filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.14));
+}
+
+.d-avatar.d-avatar-group {
+  background: var(--panel) !important;
+  border: 1px solid var(--border) !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: visible;
+}
+
+.d-avatar.d-avatar-group .g-avs {
+  transform: scale(1.45);
+}
+
+/* Live Agent Timeline（工具行动胶囊升级） */
+.tool-trace {
+  border-radius: 11px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--surface-2) !important;
+  margin: 6px 0 10px !important;
+  overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease-ui);
+}
+
+.tool-trace:hover {
+  border-color: var(--border-strong) !important;
+}
+
+.tool-trace.running {
+  border-color: color-mix(in srgb, var(--acc) 45%, var(--border)) !important;
+  background: color-mix(in srgb, var(--acc-soft) 50%, var(--surface-2)) !important;
+}
+
+.tool-trace-sum {
+  font-size: 12.5px !important;
+  font-weight: 500;
+  padding: 8px 12px !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-trace-list {
+  position: relative;
+  padding: 6px 12px 10px 24px !important;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.tool-trace-list::before {
+  content: "";
+  position: absolute;
+  left: 15px;
+  top: 10px;
+  bottom: 12px;
+  width: 1.5px;
+  background: var(--border-strong);
+  border-radius: 2px;
+}
+
+.tt-row {
+  position: relative;
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+
+.tt-row::before {
+  content: "";
+  position: absolute;
+  left: -12px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--acc);
+  box-shadow: 0 0 0 2px var(--surface-2);
+}
+
+.tt-row.err::before {
+  background: var(--danger);
+}
+
+.tt-row.run::before {
+  background: var(--warn);
+  animation: pulseDot 1.2s ease-in-out infinite;
+}
+
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: translateY(-50%) scale(1); }
+  50% { opacity: 0.45; transform: translateY(-50%) scale(1.25); }
+}
+
+.tt-dur {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- 8. Composer 排队发送按钮 & 待发队列条 ---- */
+.queue-strip {
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.queue-strip.hidden {
+  display: none !important;
+}
+
+.q-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: var(--glass-bg);
+  backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--acc) 30%, var(--border));
+  font-size: 12px;
+  color: var(--text);
+  box-shadow: var(--elev-1);
+}
+
+.q-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--acc);
+  flex: none;
+}
+
+.q-badge {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--acc);
+  background: var(--acc-soft);
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+
+.q-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.q-act {
+  flex: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-ui);
+}
+
+.q-act:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+
+.q-now:hover {
+  color: var(--acc);
+  border-color: var(--acc);
+  background: var(--acc-soft);
+}
+
+.queue-send-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--acc) 45%, var(--border));
+  background: var(--acc-soft);
+  color: var(--acc);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+  transition: all var(--dur-fast) var(--ease-ui);
+}
+
+.queue-send-btn:hover {
+  background: var(--acc);
+  color: #ffffff;
+}
+
+.queue-send-btn.hidden {
+  display: none !important;
+}
+
+/* ---- 9. 内置浏览器 AI 驾驶呼吸条 + 接管完成快捷按钮 ---- */
+#bot-browser.ai-driving .bb-head {
+  position: relative;
+}
+
+#bot-browser.ai-driving .bb-head::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--acc), var(--acc2), transparent);
+  background-size: 200% 100%;
+  animation: aiDriveSweep 1.6s linear infinite;
+}
+
+@keyframes aiDriveSweep {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.bb-hint {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bb-continue-btn {
+  flex: none;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--acc) 45%, var(--border));
+  background: var(--acc-soft);
+  color: var(--acc);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--dur-fast) var(--ease-ui);
+}
+
+.bb-continue-btn:hover {
+  background: var(--acc);
+  color: #ffffff;
+}

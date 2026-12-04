@@ -40,8 +40,8 @@ export class AgentRegistry {
       providerId,
       model: parsed.model,
       systemPrompt: parsed.systemPrompt || buildSystemPrompt(parsed),
-      // 默认上台桌宠：定义靠一句话，不必再去开关「打开宠物」
-      petEnabled: opts?.petEnabled ?? parsed.petEnabled ?? true,
+      // 桌宠不随创建默认上台；要宠物请在详情打开，或一句话里明确说要桌宠
+      petEnabled: opts?.petEnabled ?? parsed.petEnabled ?? false,
       createdAt: Date.now(),
     };
     bot.avatar = defaultAvatar(bot.id);
@@ -98,13 +98,14 @@ export function ruleParse(text: string): ParsedCreateRequest {
   })();
   const hint = ROLE_HINTS[name] || inferRole(text);
   const noPet = /不要宠物|别出台|不要桌宠|关闭宠物|无宠物/.test(text);
+  const wantPet = /(?:打开|要|带|出台).{0,4}(?:桌宠|宠物)/.test(text);
   return {
     name,
     role: hint.role,
     persona: hint.persona,
     model: extractModel(text),
     systemPrompt: hint.systemPrompt,
-    petEnabled: noPet ? false : true,
+    petEnabled: wantPet && !noPet,
   };
 }
 

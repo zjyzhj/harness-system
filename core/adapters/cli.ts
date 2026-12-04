@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { contentText, type ChatMessage, type Provider } from "../types";
-import { CLI_BINS, type BuiltinCliId } from "../cli-bins";
+import { CLI_BINS, resolveCliBin, type BuiltinCliId } from "../cli-bins";
 
 /** cursor-agent 工作目录：空沙箱，避免扫启动目录（harness 仓库）拖慢冷启动 */
 function cliWorkspaceDir(): string {
@@ -27,7 +27,7 @@ export interface CliCapability {
 
 export async function detectCli(name: CliName): Promise<CliCapability> {
   // 探测路径要快：详情栏会调；默认 60s 会把「正在打开…」卡死
-  const v = await runQuiet(CLI_BIN[name], ["--version"], { timeoutMs: 4_000 });
+  const v = await runQuiet(resolveCliBin(CLI_BIN[name]), ["--version"], { timeoutMs: 4_000 });
   if (v.code === 0 && v.stdout.trim()) {
     const account = await cliAccount(name);
     return { installed: true, version: v.stdout.trim().split("\n")[0], chat: true, account };
@@ -84,7 +84,7 @@ export async function completeCli(
   try {
     const args = cliArgs(cli, prompt, system, p.model, outFile);
     const env = mergeCliEnv(cli, p);
-    const r = await runQuiet(CLI_BIN[cli], args, { timeoutMs: 180_000, env });
+    const r = await runQuiet(resolveCliBin(CLI_BIN[cli]), args, { timeoutMs: 180_000, env });
     if (r.code !== 0) {
       throw new Error(formatCliError(cli, r.code, r.stderr.trim().slice(0, 300) || r.stdout.trim().slice(0, 300)));
     }
@@ -98,15 +98,25 @@ export async function completeCli(
 }
 
 /**
- * claude / cursor-agent 流式：stream-json 逐行解析文本增量。
- * claude 用轻量参数跳过 MCP、工具、斜杠命令与会话落盘，降低冷启动；思考强度压到 low。
+ * claude / cursor-agent / agy 流式：stream-json 逐行解析文本增量。
+ * claude 用轻量参数跳过 MCP、工具、斜杠命令与会话落盘，降低冷启动；
+ * agy 的 -p 接收 prompt 参数，因此所有选项放在 -p 之前。
  */
-export function streamCliArgs(cli: "claude" | "cursor", prompt: string, system?: string, model?: string): string[] {
+export function streamCliArgs(cli: "claude" | "cursor" | "agy", prompt: string, system?: string, model?: string): string[] {
+  if (cli === "agy") {
+    return [
+      "--output-format", "stream-json",
+      "--disable-slash-commands",
+      ...(model ? ["--model", model] : []),
+      "-p", prompt,
+    ];
+  }
   if (cli === "cursor") {
-    // 不用 --mode ask：Ask 人设会拒调 Harness 工具、让用户切不存在的 Agent 模式。
-    // 隔离靠空沙箱 workspace + sandbox；改用户工程仍只经 Harness cli.agent / term.*。
+    // 聊天用 ask：只写完整回复。agent 模式会写一句计划就去调自己的 Shell，
+    // 正文停在半句，Harness 还把它当成写完了。改仓库仍走 cli.agent。
     return [
       "-p", "--output-format", "stream-json", "--stream-partial-output",
+      "--mode", "ask",
       "--trust", "--sandbox", "enabled", "--workspace", cliWorkspaceDir(),
       ...(model ? ["--model", model] : []),
       prompt,
@@ -123,9 +133,32 @@ export function streamCliArgs(cli: "claude" | "cursor", prompt: string, system?:
 }
 
 /** 解析一行 stream-json，返回新增文本（cursor 最后会重发一次完整消息，需跳过）与最终结果 */
-export function parseStreamLine(cli: "claude" | "cursor", line: string, acc: string): { delta?: string; result?: string; error?: string; thinking?: string } {
+export function parseStreamLine(cli: "claude" | "cursor" | "agy", line: string, acc: string): { delta?: string; result?: string; error?: string; thinking?: string; toolUse?: boolean } {
   let e: any;
   try { e = JSON.parse(line); } catch { return {}; }
+  if (cli === "agy") {
+    if (e.event === "error") {
+      return { error: String(e.error || e.message || "agy CLI 返回错误") };
+    }
+    if (e.event === "result") {
+      const r = e.result ?? {};
+      const status = String(r.status || "").toUpperCase();
+      if (status && status !== "SUCCESS" && status !== "OK") {
+        return { error: String(r.error || r.message || r.response || `agy 状态: ${r.status}`) };
+      }
+      return { result: typeof r.response === "string" ? r.response : undefined };
+    }
+    if (e.event === "step_update" && e.step_update) {
+      const su = e.step_update;
+      const thinkDelta = su.thinking_delta ?? su.thought_delta;
+      if (typeof thinkDelta === "string" && thinkDelta) return { thinking: thinkDelta };
+      if (typeof su.text_delta === "string" && su.text_delta) return { delta: su.text_delta };
+      if (su.step_type && !["user_input", "agent_response", "thinking", "thought"].includes(String(su.step_type))) {
+        return { toolUse: true };
+      }
+    }
+    return {};
+  }
   if (e.type === "result") {
     if (e.is_error) return { error: String(e.result || e.error || "CLI 返回错误") };
     return { result: typeof e.result === "string" ? e.result : undefined };
@@ -136,14 +169,16 @@ export function parseStreamLine(cli: "claude" | "cursor", line: string, acc: str
     return {};
   }
   if (e.type === "assistant") {
-    const text = (e.message?.content ?? []).filter((c: any) => c?.type === "text").map((c: any) => c.text ?? "").join("");
-    if (!text) return {};
+    const parts = e.message?.content ?? [];
+    const toolUse = parts.some((c: any) => c?.type === "tool_use");
+    const text = parts.filter((c: any) => c?.type === "text").map((c: any) => c.text ?? "").join("");
+    if (!text) return toolUse ? { toolUse: true } : {};
     // --stream-partial-output 下 assistant 多为「本片增量」（春天/是/万物…）；
     // 偶发也会推全文快照或收尾重发。两种都要吃对，不能把短增量当成回退快照丢掉。
-    if (acc && text === acc) return {};
-    if (acc && text.startsWith(acc)) return { delta: text.slice(acc.length) }; // 全文快照：取后缀
-    if (acc && acc.startsWith(text) && text.length < acc.length) return {}; // 更短回退快照
-    return { delta: text }; // 碎片增量：直接追加
+    if (acc && text === acc) return toolUse ? { toolUse: true } : {};
+    if (acc && text.startsWith(acc)) return { delta: text.slice(acc.length), ...(toolUse ? { toolUse: true } : {}) };
+    if (acc && acc.startsWith(text) && text.length < acc.length) return toolUse ? { toolUse: true } : {};
+    return { delta: text, ...(toolUse ? { toolUse: true } : {}) };
   }
   // cursor 思考增量（与正文分流；无 text 的 completed 忽略）
   if (e.type === "thinking" && e.subtype === "delta" && typeof e.text === "string" && e.text) {
@@ -153,7 +188,7 @@ export function parseStreamLine(cli: "claude" | "cursor", line: string, acc: str
 }
 
 function streamCli(
-  cli: "claude" | "cursor",
+  cli: "claude" | "cursor" | "agy",
   p: Provider,
   prompt: string,
   system: string | undefined,
@@ -163,28 +198,30 @@ function streamCli(
 ): Promise<string> {
   const args = streamCliArgs(cli, prompt, system, p.model);
   const env = mergeCliEnv(cli, p);
-  if (cli === "claude") Object.assign(env, { CLAUDE_CODE_EFFORT_LEVEL: "low", CLAUDE_EFFORT: "low" });
+  // 不再强行把 claude 思考强度降为 low，沿用 CLI 默认或用户环境配置
   return new Promise((resolve, reject) => {
     let proc: ReturnType<typeof spawn>;
     try {
-      proc = spawn(CLI_BIN[cli], args, {
+      proc = spawn(resolveCliBin(CLI_BIN[cli]), args, {
         stdio: ["ignore", "pipe", "pipe"],
         env,
-        cwd: cli === "cursor" ? cliWorkspaceDir() : undefined,
+        cwd: cli === "cursor" || cli === "agy" ? cliWorkspaceDir() : undefined,
       });
     } catch (e) {
       reject(new Error(`${cli} CLI 启动失败: ${e}`));
       return;
     }
     let buf = "", acc = "", err = "", result: string | undefined, failure: string | undefined;
-    const to = setTimeout(() => proc.kill(), 180_000);
+    let sawResult = false, sawTool = false, timedOut = false;
+    const to = setTimeout(() => { timedOut = true; proc.kill(); }, 180_000);
     signal?.addEventListener("abort", () => proc.kill(), { once: true });
     const handle = (line: string) => {
       if (!line.trim()) return;
       const r = parseStreamLine(cli, line, acc);
       if (r.thinking) onThinking?.(r.thinking);
+      if (r.toolUse) sawTool = true;
       if (r.delta) { acc += r.delta; onDelta(r.delta); }
-      if (r.result !== undefined) result = r.result;
+      if (r.result !== undefined) { result = r.result; sawResult = true; }
       if (r.error) failure = r.error;
     };
     proc.stdout!.on("data", (d) => {
@@ -200,6 +237,17 @@ function streamCli(
       // cursor 的 result 往往是干净全文；若流式快照拼坏了，以 result 为准并补上缺口
       const final = (result || acc || "").trim();
       const streamed = acc.trim();
+      if (signal?.aborted) {
+        resolve(final);
+        return;
+      }
+      // 超时或只写了开头就去调工具：半段不能当成写完的回复
+      if (timedOut || (!sawResult && sawTool)) {
+        reject(new Error(timedOut
+          ? `${cli} 回复没有写完就被截断了，半段不会当成完整回复。`
+          : `${cli} 只写了开头就去调工具，正文没有写完。`));
+        return;
+      }
       if (failure && !final) return reject(new Error(formatCliError(cli, undefined, failure.slice(0, 300))));
       if (code !== 0 && !final) return reject(new Error(formatCliError(cli, code ?? undefined, err.trim().slice(0, 300))));
       if (!final) return reject(new Error(`${cli} CLI 返回为空`));
@@ -215,20 +263,21 @@ function streamCli(
 
 /** 对话用 cursor：纠正 CLI 默认人设，避免说 Ask/Agent、拒调 Harness 工具 */
 const CURSOR_CHAT_PREAMBLE =
-  "你是 Harness Bot 的对话脑（本机 cursor-agent 只负责生成回复）。本软件没有 Cursor IDE 的 Ask/Agent 切换，不要提、不要让用户去切。" +
+  "你是 Harness Bot 的对话脑。这一轮必须把完整回复写在正文里，不要只写一句计划、下一步或「先去核对」就结束。" +
+  "本软件没有 Cursor IDE 的 Ask/Agent 切换，不要提、不要让用户去切。" +
   "需要看目录、开终端、改用户工程时，按系统设定输出 Harness 工具块（fs.list / term.* / cli.agent 等）；空沙箱里的文件操作对用户工程无效。" +
   "cli.agent 会另起可写的 Coding CLI，那才是改仓库的正路。";
 
 /** CLI 是单轮调用：把最近历史折叠进 prompt；claude 有独立 system 参数，其余 CLI 把 system 也拼进去 */
 function buildPrompt(cli: CliName, user: string, system?: string, history?: ChatMessage[]): string {
   const parts: string[] = [];
-  // cursor 冷启动对超长 system 很敏感：截断到约 6k，保留人设与要点
-  const sys = system && cli === "cursor" && system.length > 6000
-    ? `${system.slice(0, 5500)}\n…（系统说明已截断以加快 CLI 响应）`
+  // cursor 系统提示保留头（角色/现状）+ 尾（工具块与规范），上限放宽至 14k 避免工具说明被硬砍
+  const sys = system && cli === "cursor" && system.length > 14_000
+    ? `${system.slice(0, 6500)}\n…（中间快照已压缩以加快 CLI 响应）\n${system.slice(-6500)}`
     : system;
   if (cli === "cursor") parts.push(`[Harness]\n${CURSOR_CHAT_PREAMBLE}`);
   if (sys && cli !== "claude") parts.push(`[系统设定]\n${sys}`);
-  const histN = cli === "cursor" ? 6 : 10;
+  const histN = cli === "cursor" ? 12 : 14;
   const hist = (history ?? []).slice(-histN).map((m) => `${m.role === "assistant" ? "助手" : "用户"}: ${contentText(m.content)}`);
   if (hist.length) parts.push(`[对话历史]\n${hist.join("\n")}`);
   if (!parts.length) return user;
@@ -313,11 +362,18 @@ function cliEnv(cli: CliName, p: Provider): NodeJS.ProcessEnv | undefined {
 
 export function cliArgs(cli: CliName, prompt: string, system?: string, model?: string, outFile?: string): string[] {
   switch (cli) {
+    case "agy":
+      return [
+        "--output-format", "text",
+        "--disable-slash-commands",
+        ...(model ? ["--model", model] : []),
+        "-p", prompt,
+      ];
     case "codex":
       return ["exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(outFile ? ["-o", outFile] : []), prompt];
     case "cursor":
       return [
-        "-p", "--output-format", "text", "--trust", "--sandbox", "enabled",
+        "-p", "--output-format", "text", "--mode", "ask", "--trust", "--sandbox", "enabled",
         "--workspace", cliWorkspaceDir(),
         ...(model ? ["--model", model] : []),
         prompt,
@@ -351,10 +407,11 @@ function runQuiet(cmd: string, args: string[], opts?: { timeoutMs?: number; env?
         env = { ...strippedCliEnv(), ...env };
         for (const k of STRIP_CLI_ENV) delete env[k];
       }
+      const isolatedCwd = cmd === CLI_BIN.cursor || cmd.endsWith(`/${CLI_BIN.cursor}`) || cmd === CLI_BIN.agy || cmd.endsWith(`/${CLI_BIN.agy}`);
       proc = spawn(cmd, args, {
         stdio: ["ignore", "pipe", "pipe"],
         env,
-        cwd: cmd === CLI_BIN.cursor ? cliWorkspaceDir() : undefined,
+        cwd: isolatedCwd ? cliWorkspaceDir() : undefined,
       });
     } catch (e) {
       resolve({ code: -1, stdout: "", stderr: String(e) });

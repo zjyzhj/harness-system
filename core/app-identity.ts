@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 
 export type AppKind = "app" | "cli" | "system" | "unknown";
 export type BrandId =
-  | "cursor" | "codex" | "claude" | "vscode" | "chrome" | "safari"
+  | "cursor" | "agy" | "codex" | "claude" | "vscode" | "chrome" | "safari"
   | "finder" | "terminal" | "iterm" | "electron" | "wechat" | "feishu"
   | "macos" | "disk" | "usb" | "network" | "shell" | "node" | "python"
   | "unknown";
@@ -35,6 +35,7 @@ export interface VolumeIdentity {
 
 const BRAND_MARK: Record<BrandId, string> = {
   cursor: "Cu",
+  agy: "Ag",
   codex: "Cx",
   claude: "Cl",
   vscode: "VS",
@@ -58,6 +59,7 @@ const BRAND_MARK: Record<BrandId, string> = {
 
 const BRAND_LABEL: Partial<Record<BrandId, string>> = {
   cursor: "Cursor",
+  agy: "Antigravity",
   codex: "Codex",
   claude: "Claude",
   vscode: "VS Code",
@@ -79,6 +81,7 @@ const BRAND_LABEL: Partial<Record<BrandId, string>> = {
 export function detectBrand(raw: string): BrandId {
   const s = raw.toLowerCase();
   if (/cursor/.test(s)) return "cursor";
+  if (/\bagy\b|antigravity/.test(s)) return "agy";
   if (/codex/.test(s)) return "codex";
   if (/claude/.test(s)) return "claude";
   if (/visual studio code|code helper|\/code$|com\.microsoft\.vscode/.test(s)) return "vscode";

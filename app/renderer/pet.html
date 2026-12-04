@@ -4,32 +4,79 @@
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file: blob:; connect-src 'self' file: data: blob:;" />
 <title>Pet</title>
+<link rel="stylesheet" href="./tokens.css" />
 <link rel="stylesheet" href="./pet.css" />
 <link rel="stylesheet" href="./avatar-shapes.css" />
+<script src="./studio-theme.js"></script>
 </head>
 <body>
 <div id="pet">
+  <div id="pet-dock" class="pet-dock" role="toolbar" aria-label="桌宠快捷操作">
+    <button type="button" class="dock-btn" data-dock="chat" title="快聊一句" aria-label="快聊一句">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+    </button>
+    <button type="button" class="dock-btn" data-dock="pat" title="摸摸头" aria-label="摸摸头">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+    </button>
+    <button type="button" class="dock-btn" data-dock="focus" title="番茄专注 25 分钟" aria-label="番茄专注 25 分钟">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+    </button>
+    <button type="button" class="dock-btn" data-dock="stats" title="成长与外观设置" aria-label="成长与外观设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
+    </button>
+    <button type="button" class="dock-btn" data-dock="open" title="打开主窗会话" aria-label="打开主窗会话">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+    </button>
+  </div>
   <div id="pet-avatar">
     <canvas id="pet-live2d" class="hidden"></canvas>
     <span id="pet-sprite"></span>
     <div id="pet-fx" aria-hidden="true"></div>
+    <div id="pet-drop-ring" aria-hidden="true"><span>松手交给桌宠处理</span></div>
   </div>
-  <div id="pet-name"></div>
-  <div id="pet-status" class="status-idle"></div>
+  <div id="pet-shadow" aria-hidden="true"></div>
+  <div id="pet-plate" class="pet-plate">
+    <span id="pet-status" class="status-idle"></span>
+    <span id="pet-name"></span>
+    <span id="pet-lv" class="pet-lv hidden"></span>
+    <span id="pet-focus-badge" class="pet-focus-badge hidden" title="点击结束专注"></span>
+  </div>
 </div>
+
 <div id="bubble" class="bubble hidden">
-  <div id="bubble-text"></div>
-  <div id="bubble-actions" class="bubble-actions hidden">
-    <button id="bubble-open" class="bubble-btn">📂 查看完整会话</button>
-    <button id="bubble-close" class="bubble-btn">✕</button>
+  <div class="bubble-top">
+    <span id="bubble-bot-tag" class="bubble-bot-tag">桌宠快聊</span>
+    <div id="bubble-actions" class="bubble-actions hidden">
+      <button id="bubble-open" class="bubble-btn" title="在主窗口查看完整对话">主窗查看</button>
+      <button id="bubble-close" class="bubble-btn bubble-icon-btn" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <button id="bubble-x" type="button" class="bubble-x" title="收起（Esc）" aria-label="收起">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
   </div>
-  <textarea id="bubble-input" placeholder="试试：放出龟派气功 / 跳一下 / 换成咕嘎…"></textarea>
-  <button id="bubble-send">发送</button>
+  <div id="bubble-text"></div>
+  <div id="bubble-chips" class="bubble-chips hidden">
+    <button type="button" class="b-chip" data-prompt="帮我总结一下今天的重点事项">总结今天</button>
+    <button type="button" class="b-chip" data-prompt="跳一下庆祝">跳个舞</button>
+    <button type="button" class="b-chip" data-action="gallery">换个形象</button>
+    <button type="button" class="b-chip" data-action="focus">专注 25m</button>
+  </div>
+  <div class="bubble-composer">
+    <textarea id="bubble-input" rows="1" placeholder="说点什么，或拖文件给桌宠…"></textarea>
+    <button id="bubble-send" title="发送（Enter）" aria-label="发送">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+    </button>
+  </div>
 </div>
+
 <script src="./vendor/live2dcubismcore.min.js"></script>
 <script src="./vendor/pixi.min.js"></script>
 <script src="./vendor/unsafe-eval.min.js"></script>
 <script src="./vendor/cubism4.min.js"></script>
+<script src="./status-dict.js"></script>
+<script src="./inline-error.js"></script>
 <script src="./common-render.js"></script>
 <script src="./avatar-shapes.js"></script>
 <script src="./pet.js"></script>

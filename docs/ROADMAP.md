@@ -49,3 +49,27 @@ G5 ───────────────────┘
 | G6 打包安全分发 | ✅ | ✅ | ✅ | 🟡 进行中（dist/密钥/日志/关于页；公证与 updater 待接） |
 
 > 后续：任选 Goal 进入实现，完成一行标 ✅ 并回填实施记录。
+
+## G12（2026-11-10）
+
+聊天即控制台，加上电脑、连接应用、手机、部门和地点切换。  
+规格 / 设计 / 任务：[G12-spec](goals/G12-chat-console-spec.md) · [G12-design](goals/G12-chat-console-design.md) · [G12-tasks](goals/G12-chat-console-tasks.md)。  
+第一截：收件箱 + bot 下线程 ✅。第二截：例行不插话 / 群内搁置 / 委派留痕与第二意见 ✅。第三截：反应即回答 / 消息分叉 ✅（F 自改撤销不做）。第四截：线程模型 / 权限档 / 用量 ✅。第五截：例行日历 / 启动补跑 / 记住结论 ✅。第六截：检查器 / 本机电脑面板 / 半双工通话 ✅。第七截：电脑后端 off/host/desktop-local/desktop-cloud（四步 + 无引擎说明 + 云端未接通说明）✅。  
+**G13 UI/UX**：[规格](goals/G13-ui-ux-upgrade-spec.md) ✅ 完成（Cut A–D + §4.2 同步契约 + §6.6 态矩阵）。G12 P2 Q/R/S/T + B5 ✅（Composio / 配对网页 / 部门 Chief / 地点 / resource-lock）；云端/推送/多人为后半截。不调用 OpenMausBot 托管服务。
+
+## G14（2026-11-12）
+
+全软件质感与使用体验（主窗 + 设置 + 宠物 + 配对 + 托盘）。  
+规格 / 任务 / alert 盘点：[G14-spec](goals/G14-craft-experience-spec.md) · [G14-tasks](goals/G14-craft-experience-tasks.md) · [alert 盘点](goals/G14-alert-inventory.md)。  
+**Wave 0–4 ✅**（词典/`--st-*`/reduce-motion · 主路径 InlineError · 收件箱抽屉 · BusyBar · Connect≤3 · 灯箱纸感 · 地图/Host/窗格 · 宠物 B · 本机 QR · 托盘「打开等你」· `smoke-g14-journeys`）。
+
+## G15（2026-11-21）
+
+Chat-first Bot Computer：对齐 Grok——聊天即控制台，本机 Mac 作共享电脑；去掉编码终端 / 系统监听 / 检查器旁栏；`fs.write` 原生改仓，`cli.agent` 可选外包。  
+规格 / 设计 / 任务：[G15-spec](goals/G15-chat-first-bot-spec.md) · [G15-design](goals/G15-chat-first-bot-design.md) · [G15-tasks](goals/G15-chat-first-bot-tasks.md)。  
+**✅ 已实现**（UI 拆除 · 无头 term · `fs.write`/`fs.edit` + `requestFsWrite` · prompt/G10 路径表）。**非目标**：云电脑、合盖续跑、OAuth 市场、Vault Card/支付。
+
+## G16（2026-11-21）
+
+本机电脑工具箱深化：`fs.glob` / `fs.search` / `fs.mkdir` / `fs.delete`；写仓同意对齐 Grok 本机「默认先问」（Auto 仍问，Always/目录信任免问）。  
+规格 / 任务：[G16-spec](goals/G16-computer-toolkit-spec.md) · [G16-tasks](goals/G16-computer-toolkit-tasks.md)。 **✅**

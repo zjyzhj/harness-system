@@ -1,6 +1,6 @@
-// 形状头像：一块带两只眼睛的色块，主面板和桌宠共用
-const BOT_COLORS = ["#1d1d1f", "#94603a", "#ef4444", "#f26b1d", "#f29a1d", "#3dba6a", "#2fae9b", "#3b82f6", "#8b5cf6", "#ec4899", "#8e8e8e"];
-const ORANGE = "#f26b1d";
+// 形状头像：工作室质感微光泽图形徽记，主面板和桌宠共用
+const BOT_COLORS = ["#1e293b", "#926243", "#e04f5f", "#ea6c2d", "#e39424", "#1ea362", "#1c9a8d", "#3478f6", "#7c5cf6", "#db4c8a", "#64748b"];
+const ORANGE = "#ea6c2d";
 
 function starPoints(n, ro, ri, rot = -90) {
   const pts = [];
@@ -46,16 +46,25 @@ function validAvatar(a) {
   return !!a && !!SHAPE_BY_ID[a.shape] && /^#[0-9a-f]{6}$/i.test(a.color || "");
 }
 
-/** 形状头像的 SVG；外层容器加 .busy 时身体跳动、眼睛左右看 */
+/** 形状头像的 SVG；带工作室微立体高光与呼吸眨眼动画；外层容器加 .busy 时身体跳动、眼睛左右看 */
 function blobAvatarSvg(avatar, seed = "") {
   const shape = SHAPE_BY_ID[avatar?.shape] ?? BOT_SHAPES[0];
   const color = shape.color ?? (/^#[0-9a-f]{6}$/i.test(avatar?.color || "") ? avatar.color : BOT_COLORS[9]);
   const [dx, dy] = shape.eye ?? [0, 0];
   let h = 0;
   for (const c of String(seed)) h = (h * 31 + c.charCodeAt(0)) % 997;
+  const uid = `av-${shape.id}-${h}-${color.slice(1)}`;
   const body = shape.rot ? `<g transform="rotate(${shape.rot} 50 50)">${shape.body}</g>` : shape.body;
   return `<svg class="blob-av" viewBox="-4 -4 108 108" style="color:${color};--blink-delay:-${(h % 50) / 10}s" aria-hidden="true">`
+    + `<defs>`
+    + `<linearGradient id="${uid}-shine" x1="15%" y1="8%" x2="85%" y2="92%">`
+    + `<stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>`
+    + `<stop offset="48%" stop-color="#ffffff" stop-opacity="0.03"/>`
+    + `<stop offset="100%" stop-color="#000000" stop-opacity="0.16"/>`
+    + `</linearGradient>`
+    + `</defs>`
     + `<g class="blob-body" fill="currentColor">${body}</g>`
+    + `<g class="blob-gloss" fill="url(#${uid}-shine)" pointer-events="none">${body}</g>`
     + `<g class="blob-eyes" fill="#fff"><rect x="${34 + dx}" y="${44 + dy}" width="10" height="20" rx="5"/><rect x="${56 + dx}" y="${44 + dy}" width="10" height="20" rx="5"/></g>`
     + `</svg>`;
 }

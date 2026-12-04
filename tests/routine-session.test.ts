@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { canPostRoutineToSession, pickRoutineTranscriptSessionId } from "../core/routine-session";
+import { canPostRoutineToSession, isQuietRoutineReply, pickRoutineTranscriptSessionId, stripRoutineToolNoise } from "../core/routine-session";
 
 describe("例行结果进对话会话挑选", () => {
   test("排除群 / b2b / 内部会话", () => {
@@ -38,5 +38,21 @@ describe("例行结果进对话会话挑选", () => {
         recentSessions: [{ id: "b2b-a-b" }, { id: "group-1" }],
       }),
     ).toBeNull();
+  });
+});
+
+describe("安静例行（C4）", () => {
+  test("空 / 短 / 套话视为安静", () => {
+    expect(isQuietRoutineReply("")).toBe(true);
+    expect(isQuietRoutineReply("```tool\n{}\n```")).toBe(true);
+    expect(isQuietRoutineReply("ok")).toBe(true);
+    expect(isQuietRoutineReply("没有新内容")).toBe(true);
+    expect(isQuietRoutineReply("暂无更新。")).toBe(true);
+    expect(isQuietRoutineReply("nothing new today")).toBe(true);
+  });
+
+  test("有实质内容不算安静", () => {
+    expect(isQuietRoutineReply("今日汇总：邮件 3 封待回，会议在下午两点。")).toBe(false);
+    expect(stripRoutineToolNoise("你好```tool\n{}\n```世界")).toBe("你好世界");
   });
 });

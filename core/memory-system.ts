@@ -199,8 +199,9 @@ export class MemorySystem {
       const vec = e.vector ?? [];
       const sim = vec.length && qv.length ? cosine(vec, qv) : 0;
       const kw = keywordScore(e.content, query);
+      const bg = Math.min(1, bigramHits(e.content, query) / Math.max(2, Math.min(8, query.trim().length - 1)));
       const recency = e.updatedAt / Date.now();
-      return { e, score: sim * 4 + kw * 2 + recency * 0.5 };
+      return { e, score: sim * 3.5 + kw * 2.2 + bg * 2.5 + recency * 0.5 };
     });
     ranked.sort((a, b) => b.score - a.score);
     return ranked.slice(0, limit).map((x) => x.e);

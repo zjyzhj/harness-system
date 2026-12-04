@@ -31,3 +31,20 @@ export function pickRoutineTranscriptSessionId(args: {
     (args.recentSessions.find((s) => canPostRoutineToSession(s.id))?.id ?? null)
   );
 }
+
+/** 去掉工具块后的可见正文 */
+export function stripRoutineToolNoise(text: string): string {
+  return text.replace(/```tool[\s\S]*?```/g, "").trim();
+}
+
+/**
+ * 无新内容的安静运行：空回复、极短套话、或明确「没有新内容」。
+ * 这类运行不进用户对话、不亮未读。
+ */
+export function isQuietRoutineReply(text: string): boolean {
+  const t = stripRoutineToolNoise(text);
+  if (!t) return true;
+  if (t.length < 8) return true;
+  return /^(没有新内容|没什么新|无更新|暂无|没什么要说|暂无更新|nothing new|no updates?|all clear)\b/i.test(t)
+    || /^(没有新内容|没什么要说|暂无更新|无更新)[。.!！]?$/i.test(t);
+}

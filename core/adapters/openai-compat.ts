@@ -13,6 +13,8 @@ export interface CompletionRequest {
   temperature?: number;
   /** 流式回调：每次增量块（text/tool_call） */
   _onChunk?: (b: ContentBlock) => void;
+  /** 瞬态失败即将重试（检查器用；不进气泡） */
+  _onRetry?: (info: { attempt: number; retries: number; waitMs: number; error: string }) => void;
   /** 中止信号：用户点「停止生成」时取消请求 */
   signal?: AbortSignal;
   /** 失败重试次数（默认 API_TIMING.retries；连通性测试传 0） */
@@ -84,13 +86,13 @@ export async function detectWireApi(p: Provider): Promise<"chat" | "responses"> 
  */
 export async function completeOpenAICompat(p: Provider, req: CompletionRequest): Promise<CompletionResult> {
   if (!p.baseUrl) throw new Error(`provider ${p.name} 缺少 baseUrl`);
-  const wire = req.stream ? "chat" : await detectWireApi(p);
-  if (wire === "responses" && !req.stream) {
+  const wire = await detectWireApi(p);
+  if (wire === "responses") {
     try {
-      return await completeResponses(p, req);
-    } catch (e) {
+      return await completeResponses(p, req, !!req.stream);
+    } catch {
       // 探测/实现误判时自动降级 chat/completions（覆盖面最广）
-      return completeChat(p, req, false);
+      return completeChat(p, req, !!req.stream);
     }
   }
   return completeChat(p, req, !!req.stream);
@@ -116,14 +118,18 @@ async function completeChat(p: Provider, req: CompletionRequest, stream: boolean
   const reqStart = Date.now();
   let res: Response;
   try {
-    res = await postJSON(p, url, body, req.signal, req.retries);
+    res = await postJSON(p, url, body, req.signal, req.retries, req._onRetry);
   } catch (e) {
     const msg = e instanceof Error ? e.message : "";
     if (body.stream_options && /^API (400|422)\b/.test(msg) && (/stream_options|include_usage/i.test(msg) || !body.tools)) {
       NO_STREAM_USAGE.add(usageKey);
       return completeChat(p, req, stream);
     }
-    if (!body.tools || !/^API (400|404|422)\b/.test(e instanceof Error ? e.message : "")) throw e;
+    if (!body.tools || !/^API (400|404|422)\b/.test(msg)) throw e;
+    // 部分中转限制 tools 数量时先降级为单函数 call_tool；其余直接退回文本块
+    if (req.tools && req.tools.length > 1 && /too many tools|max.*tools|exceed.*tools|tools.*limit/i.test(msg)) {
+      return completeChat(p, { ...req, tools: req.tools.slice(0, 1) }, stream);
+    }
     NO_NATIVE_TOOLS.add(toolsKey(p, req.model));
     return completeChat(p, { ...req, tools: undefined, tail: req.tail ? flattenTail(req.tail) : undefined }, stream);
   }
@@ -224,8 +230,8 @@ async function streamChat(res: Response, req: CompletionRequest, reqStart = Date
   return { text, content, usage: Object.keys(usageAcc).length ? usageAcc : undefined };
 }
 
-/** responses API 实现（CC Switch wire_api=responses） */
-async function completeResponses(p: Provider, req: CompletionRequest): Promise<CompletionResult> {
+/** responses API 实现（支持非流式与 SSE 流式） */
+async function completeResponses(p: Provider, req: CompletionRequest, stream = false): Promise<CompletionResult> {
   if (!p.baseUrl) throw new Error(`provider ${p.name} 缺少 baseUrl`);
   const base = p.baseUrl.replace(/\/+$/, "");
   const url = `${base}/responses`;
@@ -236,8 +242,13 @@ async function completeResponses(p: Provider, req: CompletionRequest): Promise<C
   };
   if (req.system) body.instructions = req.system;
   if (req.tools?.length) body.tools = req.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema ?? { type: "object", properties: {} } }));
+  if (stream) body.stream = true;
 
-  const res = await postJSON(p, url, body, req.signal, req.retries);
+  const reqStart = Date.now();
+  const res = await postJSON(p, url, body, req.signal, req.retries, req._onRetry);
+  if (stream) {
+    return streamResponses(res, req, reqStart);
+  }
   const data = (await res.json()) as any;
   const content: ContentBlock[] = [];
   const out = data?.output ?? [];
@@ -259,6 +270,48 @@ async function completeResponses(p: Provider, req: CompletionRequest): Promise<C
   if (!text && content.every((b) => b.type !== "tool_call")) throw new Error("API 返回为空（responses output 无内容）");
   const usage = data?.usage ? { inputTokens: data.usage.input_tokens, outputTokens: data.usage.output_tokens, cachedTokens: data.usage.input_tokens_details?.cached_tokens } : undefined;
   return { text, raw: data, content, usage };
+}
+
+/** Responses API SSE 流式解析 */
+async function streamResponses(res: Response, req: CompletionRequest, reqStart = Date.now()): Promise<CompletionResult> {
+  let text = "", thinking = "", sawThinking = false, thinkMs = 0;
+  let usage: CompletionResult["usage"];
+  const calls = new Map<string, { id: string; name: string; args: string }>();
+  const { complete } = await consumeSSE(res, (ev) => {
+    const t = ev?.type;
+    if (t === "response.output_text.delta" && typeof ev.delta === "string") {
+      if (sawThinking && !thinkMs) thinkMs = Date.now() - reqStart;
+      text += ev.delta;
+      onChunk(req, { type: "text", text: ev.delta });
+    } else if ((t === "response.reasoning_summary_text.delta" || t === "response.reasoning.delta") && typeof ev.delta === "string") {
+      sawThinking = true;
+      thinking += ev.delta;
+      onChunk(req, { type: "thinking", text: ev.delta });
+    } else if (t === "response.output_item.added" && ev.item?.type === "function_call") {
+      const key = String(ev.item.id || ev.item.call_id || calls.size);
+      calls.set(key, { id: String(ev.item.call_id || ev.item.id || `call_${Date.now()}`), name: String(ev.item.name || ""), args: String(ev.item.arguments || "") });
+    } else if (t === "response.function_call_arguments.delta" && typeof ev.delta === "string") {
+      const key = String(ev.item_id || "");
+      const cur = calls.get(key) ?? [...calls.values()].at(-1);
+      if (cur) cur.args += ev.delta;
+    } else if (t === "response.completed" && ev.response?.usage) {
+      const u = ev.response.usage;
+      usage = { inputTokens: u.input_tokens, outputTokens: u.output_tokens, cachedTokens: u.input_tokens_details?.cached_tokens };
+    }
+  });
+  if (!complete && !req.signal?.aborted && text) {
+    const note = "\n\n（⚠️ 和模型的连接中途断开，这条回复可能不完整）";
+    text += note;
+    onChunk(req, { type: "text", text: note });
+  }
+  if (sawThinking && !thinkMs) thinkMs = Date.now() - reqStart;
+  const content: ContentBlock[] = [];
+  if (thinking.trim()) content.push({ type: "thinking", text: thinking.trim(), ms: thinkMs });
+  content.push({ type: "text", text });
+  for (const c of calls.values()) {
+    if (c.name) content.push({ type: "tool_call", callId: c.id, tool: c.name, args: safeParse(c.args) });
+  }
+  return { text, content, usage };
 }
 
 // ---- 工具 ----
@@ -291,7 +344,14 @@ function retryAfterMs(res: Response): number | null {
  * 发请求：等响应头有超时（流式正文另有空闲超时），429 / 5xx / 网络错误自动退避重试。
  * 返回的 res.body 仍受用户的停止信号控制。
  */
-async function postJSON(p: Provider, url: string, body: Record<string, unknown>, signal?: AbortSignal, retries = API_TIMING.retries): Promise<Response> {
+async function postJSON(
+  p: Provider,
+  url: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+  retries = API_TIMING.retries,
+  onRetry?: CompletionRequest["_onRetry"],
+): Promise<Response> {
   let lastErr: Error = new Error("API 请求失败");
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (signal?.aborted) throw new Error("已停止");
@@ -326,7 +386,11 @@ async function postJSON(p: Provider, url: string, body: Record<string, unknown>,
     } finally {
       if (!keepListener) signal?.removeEventListener("abort", onAbort);
     }
-    if (attempt < retries) await sleep(wait ?? API_TIMING.backoffMs[attempt] ?? 4000, signal);
+    if (attempt < retries) {
+      const waitMs = wait ?? API_TIMING.backoffMs[attempt] ?? 4000;
+      onRetry?.({ attempt: attempt + 1, retries, waitMs, error: lastErr.message });
+      await sleep(waitMs, signal);
+    }
   }
   throw lastErr;
 }
@@ -444,10 +508,18 @@ function contentToWire(content: string | ContentBlock[]): string | Array<Record<
 function buildMessages(req: CompletionRequest) {
   const msgs: WireMessage[] = [];
   if (req.system) msgs.push({ role: "system", content: req.system });
-  for (const m of req.history ?? []) {
+  const hist = req.history ?? [];
+  // 保留历史中最近 2 条含图片消息的多模态数据，连续看图追问不失明
+  const imageIdx = new Set<number>();
+  for (let i = hist.length - 1; i >= 0 && imageIdx.size < 2; i--) {
+    const c = hist[i]!.content;
+    if (Array.isArray(c) && c.some((b) => b.type === "image" && (b.dataUrl || b.url || b.path))) imageIdx.add(i);
+  }
+  for (let i = 0; i < hist.length; i++) {
+    const m = hist[i]!;
     const role = m.role === "assistant" ? "assistant" : "user";
-    // 历史保持文本（当前轮次图片已足够；历史多模态后续升级）
-    msgs.push({ role, content: m.meta?.inline ? contentToWire(m.content) : contentText(m.content) || (Array.isArray(m.content) ? "[图片]" : "") });
+    const keepMultimodal = m.meta?.inline || (role === "user" && imageIdx.has(i));
+    msgs.push({ role, content: keepMultimodal ? contentToWire(m.content) : contentText(m.content) || (Array.isArray(m.content) ? "[图片]" : "") });
   }
   msgs.push({ role: "user", content: contentToWire(req.user ?? "") });
   for (const t of req.tail ?? []) {

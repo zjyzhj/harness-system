@@ -63,7 +63,8 @@ describe("对话里管理 Webhook", () => {
       cron: "0 9 * * *",
       webhook: true,
     }, "s1");
-    expect(r.output).toMatch(/入站 Webhook 已开通/);
+    expect(r.output).toMatch(/已创建 Webhook 例行「外触发」/);
+    expect(r.output).toMatch(/仅 Webhook 触发|例行面板.*复制 URL/);
     expect(r.blocks?.some((b) => b.type === "routine" && b.name === "外触发")).toBe(true);
     expect(tasks.list().some((t) => t.name === "外触发" && !!t.webhookToken)).toBe(true);
   });

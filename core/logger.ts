@@ -36,7 +36,7 @@ export class FileLogger {
     for (const level of ["log", "warn", "error"] as const) {
       const orig = console[level].bind(console);
       console[level] = (...args: unknown[]) => {
-        orig(...args);
+        try { orig(...args); } catch { /* 标准输出管道断了时不能再抛，否则未捕获处理会把自己转成死循环 */ }
         this.write(level === "log" ? "info" : level, ...args);
       };
     }

@@ -12,7 +12,92 @@ const bubbleInput = document.getElementById("bubble-input");
 const bubbleSend = document.getElementById("bubble-send");
 const bubbleOpen = document.getElementById("bubble-open");
 const bubbleClose = document.getElementById("bubble-close");
+const bubbleX = document.getElementById("bubble-x");
 const bubbleActions = document.getElementById("bubble-actions");
+const bubbleChips = document.getElementById("bubble-chips");
+const bubbleBotTag = document.getElementById("bubble-bot-tag");
+const petLvEl = document.getElementById("pet-lv");
+const petFocusBadge = document.getElementById("pet-focus-badge");
+
+function syncPanelOpenClass() {
+  const open =
+    !bubble.classList.contains("hidden") ||
+    !!document.getElementById("pet-hud") ||
+    !!document.getElementById("pet-gallery") ||
+    !!document.getElementById("pet-panel") ||
+    !!document.getElementById("pet-menu");
+  document.body.classList.toggle("panel-open", open);
+}
+
+// ---- 桌宠外观偏好：缩放 & 透明度持久化 ----
+function getPetScale() {
+  const v = Number(localStorage.getItem(`harness.petScale.${botId}`));
+  return v === 0.8 || v === 1 || v === 1.2 ? v : 1;
+}
+function setPetScale(v) {
+  const n = v === 0.8 || v === 1.2 ? v : 1;
+  try { localStorage.setItem(`harness.petScale.${botId}`, String(n)); } catch {}
+  document.documentElement.style.setProperty("--pet-scale", String(n));
+}
+function getPetAlpha() {
+  const v = Number(localStorage.getItem(`harness.petAlpha.${botId}`));
+  return v === 0.7 || v === 0.85 || v === 1 ? v : 1;
+}
+function setPetAlpha(v) {
+  const n = v === 0.7 || v === 0.85 ? v : 1;
+  try { localStorage.setItem(`harness.petAlpha.${botId}`, String(n)); } catch {}
+  document.documentElement.style.setProperty("--pet-alpha", String(n));
+}
+
+// ---- 番茄专注陪伴倒计时（默认 25 分钟） ----
+let focusTimer = null;
+let focusEndsAt = 0;
+function fmtCountdown(ms) {
+  const sec = Math.max(0, Math.ceil(ms / 1000));
+  const m = String(Math.floor(sec / 60)).padStart(2, "0");
+  const s = String(sec % 60).padStart(2, "0");
+  return `${m}:${s}`;
+}
+function stopFocusTimer(completed = false) {
+  if (focusTimer) { clearInterval(focusTimer); focusTimer = null; }
+  focusEndsAt = 0;
+  petFocusBadge?.classList.add("hidden");
+  document.querySelector('[data-dock="focus"]')?.classList.remove("on");
+  if (completed) {
+    setAction("celebrate", { hold: 4 });
+    setMood("happy", { seconds: 6 });
+    playFx({ overlay: "burst", color: "#f5a623", label: "专注完成!", durationMs: 2200 });
+    bounce();
+    showBubble("25 分钟专注完成啦！起来喝口水、活动下肩颈吧～", { title: "专注完成" });
+  } else {
+    setAction("idle");
+  }
+}
+function toggleFocusTimer(minutes = 25) {
+  if (focusTimer) {
+    stopFocusTimer(false);
+    showBubble("已结束本次专注，随时可以再来一轮～", { title: "专注陪伴" });
+    setTimeout(hideBubble, 2200);
+    return;
+  }
+  focusEndsAt = Date.now() + minutes * 60_000;
+  document.querySelector('[data-dock="focus"]')?.classList.add("on");
+  setAction("work", { hold: 0 });
+  setMood("working");
+  const tick = () => {
+    const left = focusEndsAt - Date.now();
+    if (left <= 0) return stopFocusTimer(true);
+    if (petFocusBadge) {
+      petFocusBadge.textContent = `🍅 ${fmtCountdown(left)}`;
+      petFocusBadge.classList.remove("hidden");
+    }
+  };
+  tick();
+  focusTimer = setInterval(tick, 1000);
+  playFx({ overlay: "aura", color: "#34a862", label: `专注 ${minutes}m`, durationMs: 1600 });
+  showBubble(`开始 ${minutes} 分钟番茄专注！我会安安静静陪着你，到点叫你休息。`, { title: "专注陪伴" });
+  setTimeout(hideBubble, 2800);
+}
 
 let bot = null;
 let saying = false;
@@ -24,8 +109,30 @@ let action = "idle";       // 动作：idle/walk/jump/sleep/celebrate/work/think
 let actionTimer = null;
 let frameIndex = 0;
 let lastReplySession = null;
+let petSessionId = null;
 let renderMode = "emoji";  // live2d | sprite | emoji
 let animTimer = null;
+
+function motionReduced() {
+  return !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+
+/** 减少动态：停掉待机帧循环和 Live2D 呼吸/视线，点击和状态仍在 */
+function applyMotionPreference() {
+  const reduced = motionReduced();
+  if (reduced) {
+    clearTimeout(animTimer);
+    animTimer = null;
+    try { l2d.app?.ticker?.stop(); } catch { /* 模型还没起来 */ }
+  } else {
+    try { l2d.app?.ticker?.start(); } catch { /* */ }
+    scheduleNext();
+  }
+  if (petEl) {
+    petEl.dataset.motion = reduced ? "reduce" : "full";
+    petEl.dataset.ticker = l2d.app?.ticker ? (l2d.app.ticker.started ? "on" : "off") : "none";
+  }
+}
 
 const DEFAULT_SKIN_ID = "live2d-hiyori";
 // 动作 → 主情绪映射（驱动 data-mood，不再在宠物旁挂 emoji 徽章）
@@ -173,7 +280,7 @@ function spriteAdvance() {
 function scheduleNext() {
   clearTimeout(animTimer);
   animTimer = null;
-  if (document.hidden || renderMode === "live2d") return;
+  if (document.hidden || renderMode === "live2d" || motionReduced()) return;
   const delay = renderMode === "sprite" ? spriteFrameDuration() : 1000 / (currentSkin()?.fps || 2);
   animTimer = setTimeout(() => {
     if (renderMode === "sprite") spriteAdvance(); else frameIndex++;
@@ -266,11 +373,12 @@ async function loadLive2D(sk) {
   });
   if (!l2d.offCursor) {
     l2d.offCursor = api.onPetCursor((p) => {
-      if (!l2d.model) return;
+      if (!l2d.model || motionReduced()) return;
       const r = canvas.getBoundingClientRect();
       l2d.model.focus(p.x - r.left, p.y - r.top);
     });
   }
+  applyMotionPreference();
 }
 
 function live2dMotion(group) {
@@ -364,15 +472,61 @@ function setMood(m, { seconds } = {}) {
 }
 
 function setStatus(state) {
+  // G14：映射主窗显示态词（waiting/running/error/idle）
+  const map = { wait: "waiting", busy: "running", fail: "error", ok: "idle" };
+  const st = map[state] || state || "idle";
+  const wasWaiting = statusEl.classList.contains("status-waiting");
   statusEl.className = "";
   void statusEl.offsetWidth;
-  statusEl.classList.add(`status-${state}`);
-  if (state === "running") setAction("work", { hold: 0 });
-  else if (state === "error") { setMood("tired", { seconds: 6 }); setAction("think", { hold: 6 }); }
+  statusEl.classList.add(`status-${st}`);
+  statusEl.title = (typeof statusLabelOf === "function" ? statusLabelOf(st) : "") || st;
+  statusEl.setAttribute("aria-label", statusEl.title);
+  if (st === "running") setAction("work", { hold: 0 });
+  else if (st === "waiting") setAction("think", { hold: 0 });
+  else if (st === "error") { setMood("tired", { seconds: 6 }); setAction("think", { hold: 6 }); }
   else setAction("idle");
+  if (st === "waiting" && !wasWaiting) showNeedsYou();
+  else if (st !== "waiting" && bubble?.dataset.needs === "1") {
+    delete bubble.dataset.needs;
+    if (bubbleOpen) bubbleOpen.textContent = "查看完整会话";
+    hideBubble();
+  }
 }
+let petStatus = null;
+let petOverlay = "";
+function petShownState() {
+  const signals = [petStatus?.state, petOverlay].filter(Boolean);
+  if (typeof mergeDisplayStates === "function") return mergeDisplayStates(signals);
+  return petOverlay || petStatus?.state || "idle";
+}
+function paintPetStatus() {
+  setStatus(petShownState() || "idle");
+}
+function applyPetStatus(st) {
+  if (!st || st.botId !== botId) return;
+  if (st.overlay) petOverlay = st.state && st.state !== "idle" ? st.state : "";
+  else petStatus = st;
+  paintPetStatus();
+}
+if (typeof api.onStatus === "function") api.onStatus(applyPetStatus);
+api.status?.list?.().then((rows) => {
+  const mine = (rows || []).find((s) => s.botId === botId);
+  if (mine) applyPetStatus(mine);
+}).catch(() => { /* 没读到就保持窗上已有的态 */ });
+if (statusEl) setStatus(statusEl.className.replace("status-", "") || "idle");
 
 // ---- 富渲染气泡（T3.2 共用渲染器 + T3.5 工具卡） ----
+function showNeedsYou() {
+  const lab = typeof statusLabelOf === "function" ? statusLabelOf("waiting") : "等你";
+  bubbleText.innerHTML = `<div class="bubble-title">${esc(lab)}</div><div class="pet-trust">有一件事等你决定。不点就停着，软件不会自己授权。</div>`;
+  bubble.dataset.needs = "1";
+  bubbleActions.classList.remove("hidden");
+  bubbleOpen.textContent = "去主窗处理";
+  bubbleOpen.style.display = "";
+  bubbleClose.style.display = "";
+  bubble.classList.remove("hidden");
+}
+
 function showBubble(text, { title, rich, sessionId, actions, model, xp } = {}) {
   const parts = [];
   const badge = [];
@@ -383,17 +537,26 @@ function showBubble(text, { title, rich, sessionId, actions, model, xp } = {}) {
   if (rich) parts.push(renderBlocks(rich));
   else if (text) parts.push(renderBlocks([{ type: "text", text }]));
   bubbleText.innerHTML = parts.join("");
+  delete bubble.dataset.needs;
+  if (bubbleOpen) bubbleOpen.textContent = "查看完整会话";
   bubbleActions.classList.toggle("hidden", !sessionId);
   bubbleOpen.style.display = sessionId ? "" : "none";
   bubbleClose.style.display = sessionId ? "" : "none";
   if (sessionId) lastReplySession = sessionId;
+  bubbleChips?.classList.toggle("hidden", !!text || !!rich || !!title);
   bubble.classList.remove("hidden");
   bubble.classList.remove("arrive");
   void bubble.offsetWidth;
   bubble.classList.add("arrive");
+  syncPanelOpenClass();
 }
 
-function hideBubble() { bubble.classList.add("hidden"); }
+function hideBubble() {
+  bubble.classList.add("hidden");
+  bubbleChips?.classList.add("hidden");
+  if (typeof clearInlineError === "function") clearInlineError(bubble);
+  syncPanelOpenClass();
+}
 
 function bounce() {
   petEl.classList.remove("bounce");
@@ -406,11 +569,43 @@ function pop() {
   petEl.classList.add("pop");
 }
 
+function petOwnSession(id) {
+  return typeof id === "string" && !!id && !/^(plan|sched|group|b2b)-/.test(id);
+}
+
+async function latestOwnSession() {
+  const listed = await api.sessions.list(bot.id).catch(() => null);
+  const rows = Array.isArray(listed) ? listed : [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const id = typeof rows[i] === "string" ? rows[i] : rows[i]?.id;
+    if (petOwnSession(id)) return id;
+  }
+  const one = await api.pets.getLastSession?.(bot.id).catch(() => null);
+  return petOwnSession(one) ? one : null;
+}
+
+async function petThreadId() {
+  if (!petOwnSession(petSessionId)) petSessionId = null;
+  if (petSessionId) return petSessionId;
+  const remembered = petOwnSession(lastReplySession) ? lastReplySession : null;
+  const last = remembered || (await latestOwnSession());
+  if (!petOwnSession(last)) return undefined;
+  const s = await api.sessions.get(last).catch(() => null);
+  if (s && (s.botId === bot.id || s.botId == null)) {
+    petSessionId = last;
+    return last;
+  }
+  return undefined;
+}
+
 async function send(text) {
   if (saying) return;
   saying = true;
+  const wasBusy = petStatus?.state === "running";
   setStatus("running");
-  bubbleText.innerHTML = '<span class="typing-dots">…思考中</span>';
+  if (typeof clearInlineError === "function") clearInlineError(bubble);
+  const lab = wasBusy ? "主窗正在处理上一条，已排队等待" : ((typeof statusLabelOf === "function" ? statusLabelOf("running") : "工作中"));
+  bubbleText.innerHTML = `<span class="typing-dots">${esc(lab)}</span>`;
   bubble.classList.remove("hidden");
   // 一句话改宠物：命中意图则本地执行，不走整轮闲聊
   try {
@@ -435,17 +630,23 @@ async function send(text) {
     /* 解析失败则走普通对话 */
   }
   let acc = "";
-  const off = api.onChatStream((chunk) => {
+  const off = !wasBusy ? api.onChatStream((chunk) => {
+    if (chunk.botId && chunk.botId !== bot.id) return;
+    if (chunk.sessionId && petSessionId && chunk.sessionId !== petSessionId) return;
     if (chunk.type === "text" && chunk.text) {
       acc += chunk.text;
       live2dTalk(Math.min(4000, 400 + chunk.text.length * 60));
       bubbleText.innerHTML = renderBlocks([{ type: "text", text: acc }]);
       bubble.classList.add("arrive");
     }
-  });
+  }) : () => {};
   try {
-    const r = await api.chat.sendStream(bot.id, text);
+    const sid = await petThreadId();
+    // 桌宠默认走 sendWhenIdle 排队发送：不静默打断主窗正在执行的任务
+    const sender = api.chat.sendWhenIdle || api.chat.sendStream;
+    const r = await sender(bot.id, text, sid);
     off();
+    petSessionId = r.sessionId || petSessionId;
     const content = r.result?.text || acc || "（无回复）";
     const blocks = r.result?.content;
     if (blocks?.length) {
@@ -463,7 +664,9 @@ async function send(text) {
     setTimeout(() => petEl.classList.remove("pop"), 350);
   } catch (e) {
     off();
-    bubbleText.innerHTML = renderBlocks([{ type: "text", text: "❌ " + (e.message || e) }]);
+    const msg = typeof errText === "function" ? errText(e) : String(e?.message || e);
+    if (typeof showInlineError === "function") showInlineError(bubble, msg);
+    else bubbleText.textContent = msg;
     setStatus("error");
   }
   saying = false;
@@ -471,7 +674,12 @@ async function send(text) {
 
 // 宠物事件（任务完成/失败/回复/形象更新/主动搭话）
 api.onPetEvent(async (ev) => {
+  if (ev.botId && ev.botId !== botId) return;
   if (ev.type === "reply") {
+    if (petOwnSession(ev.sessionId)) {
+      petSessionId = ev.sessionId;
+      lastReplySession = ev.sessionId;
+    }
     if (saying) {
       const blocks = [{ type: "text", text: ev.text }];
       if (ev.rich) blocks.push(...ev.rich);
@@ -493,7 +701,7 @@ api.onPetEvent(async (ev) => {
     const list = await api.bots.list();
     const fresh = list.find((b) => b.id === botId);
     if (fresh) { bot = fresh; refreshAppearance(); }
-    showBubble(`形象已更新：${ev.text || ""}`, { title: ev.title || "新形象 ✨" });
+    showBubble(`形象已更新：${ev.text || ""}`, { title: ev.title || "新形象" });
     pop();
   } else if (ev.type === "proactive" || ev.type === "companion" || ev.type === "companion-work" || ev.type === "companion-appear" || ev.type === "say") {
     showBubble(ev.text || "", { title: ev.title || bot?.name || "宠物", sessionId: ev.sessionId });
@@ -524,6 +732,12 @@ api.onPetEvent(async (ev) => {
   }
 });
 
+function petEventTitle(ev) {
+  if (ev?.title) return ev.title;
+  if (ev?.type === "task-error") return (typeof statusLabelOf === "function" ? statusLabelOf("error") : "") || "失败";
+  return "完成";
+}
+
 function poke() {
   if (queueTimer || saying) return;
   queueTimer = setInterval(() => {
@@ -534,7 +748,7 @@ function poke() {
     }
     const ev = eventQueue.shift();
     if (ev) {
-      showBubble(ev.text || "", { title: ev.title || (ev.type === "task-error" ? "任务失败 ❌" : "任务完成 ✅"), rich: ev.rich, sessionId: ev.sessionId, model: ev.model, xp: ev.xp });
+      showBubble(ev.text || "", { title: petEventTitle(ev), rich: ev.rich, sessionId: ev.sessionId, model: ev.model, xp: ev.xp });
       setStatus(ev.type === "task-error" ? "error" : "idle");
       setAction(ev.type === "task-error" ? "think" : "celebrate", { hold: 3 });
       bounce();
@@ -545,8 +759,15 @@ function poke() {
 
 // 检查 XP 是否跨级 → 播进化特效（只在等级提升时）
 let lastKnownLevel = null;
+function paintLevelBadge(xp) {
+  if (!petLvEl || xp == null) return;
+  const lv = levelFromXp(xp);
+  petLvEl.textContent = `Lv.${lv}`;
+  petLvEl.classList.remove("hidden");
+}
 function maybeEvolve(xp) {
   if (xp == null) return;
+  paintLevelBadge(xp);
   const lv = levelFromXp(xp);
   if (lastKnownLevel != null && lv > lastKnownLevel) {
     const stage = evoStage(lv);
@@ -559,6 +780,7 @@ function maybeEvolve(xp) {
 function refreshAppearance() {
   if (!bot) return;
   nameEl.textContent = bot.name;
+  if (bubbleBotTag) bubbleBotTag.textContent = bot.name;
   return updateSkin();
 }
 
@@ -593,13 +815,31 @@ async function updateSkin() {
   await applyRenderMode();
 }
 
-// ---- 彩蛋交互（T3.7）：摸摸/双击 ----
+// ---- 彩蛋交互（T3.7）：连击摸头 / 双击 ----
+let patCombo = 0;
+let patResetTimer = null;
 function pat() {
-  setAction("celebrate", { hold: 2 });
-  spriteEl.style.transform = "scale(1.25)";
-  setTimeout(() => (spriteEl.style.transform = ""), 300);
-  showBubble("呼噜呼噜～再摸摸我嘛 🐾", {});
-  setTimeout(hideBubble, 2500);
+  patCombo += 1;
+  clearTimeout(patResetTimer);
+  patResetTimer = setTimeout(() => { patCombo = 0; }, 4500);
+  setAction(patCombo >= 3 ? "jump" : "celebrate", { hold: 2.5 });
+  setMood(patCombo >= 2 ? "excited" : "happy", { seconds: 4 });
+  if (renderMode === "live2d") live2dExpression();
+  bounce();
+  pop();
+  if (patCombo === 1) {
+    playFx({ overlay: "hearts", color: "#fb7185", durationMs: 1400 });
+    showBubble("呼噜呼噜～摸头很舒服，再摸摸我嘛", {});
+  } else if (patCombo === 2) {
+    playFx({ overlay: "hearts", color: "#f472b6", label: "好开心!", durationMs: 1600 });
+    showBubble("嘿嘿～元气满满，有什么任务随时交给我！", {});
+  } else {
+    playFx({ overlay: "burst", color: "#f59e0b", label: `连击 ×${patCombo}`, durationMs: 1800 });
+    showBubble(`摸头连击 ×${patCombo}！今天也要一起高能输出 ✨`, {});
+  }
+  setTimeout(() => {
+    if (!saying && bubbleInput && document.activeElement !== bubbleInput) hideBubble();
+  }, 2600);
 }
 
 async function doubleClickAction() {
@@ -607,7 +847,7 @@ async function doubleClickAction() {
   pop();
   const mem = await api.memory.retrieve(bot.id, "今天有什么开心或要紧的事");
   if (mem?.length) {
-    showBubble(`我记得呢：${mem[0].content.slice(0, 60)}…`, { title: "🧠 记忆" });
+    showBubble(`我记得呢：${mem[0].content.slice(0, 60)}…`, { title: "记忆" });
   } else {
     showBubble("你在叫我吗？双击我可以换个形象哦 🎨", {});
     setTimeout(hideBubble, 3000);
@@ -618,27 +858,34 @@ async function doubleClickAction() {
 function buildContextMenu() {
   const menu = document.createElement("div");
   menu.id = "pet-menu";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "宠物");
   const live2dSkins = SKINS.filter((s) => s.live2d);
   const spriteSkins = SKINS.filter((s) => s.sprite);
   const shapeSkins = SKINS.filter((s) => s.shape);
   const activeId = activeSkinId();
-  const skinGroup = (list) => list.map((s) => `<div class="menu-item" data-act="skin" data-skin="${s.id}"><span class="skin-dot" style="background:${s.color || "#888"}"></span> ${s.name}${activeId === s.id ? " ✓" : ""}</div>`).join("");
+  const skinGroup = (list) => list.map((s) => `<div class="menu-item" role="menuitem" data-act="skin" data-skin="${s.id}"><span class="skin-dot" style="background:${s.color || "#888"}"></span> ${s.name}${activeId === s.id ? " ✓" : ""}</div>`).join("");
   // 异步 prefs 稍后再填勾选；先占位
   menu.innerHTML = `
-    <div class="menu-item" data-act="design">✨ 一句话设计…</div>
-    <div class="menu-item" data-act="chat">💬 对话</div>
-    <div class="menu-item" data-act="gallery">🌟 形象库</div>
-    <div class="menu-item" data-act="open">📂 打开会话</div>
-    <div class="menu-sep">🎀 Live2D</div>
-    ${skinGroup(live2dSkins)}
-    ${shapeSkins.length ? `<div class="menu-sep">🎨 代码形状</div>${skinGroup(shapeSkins)}` : ""}
-    ${spriteSkins.length ? `<div class="menu-sep">🌟 已下载</div>${skinGroup(spriteSkins)}` : ""}
-    <div class="menu-item" data-act="visit">🏠 去拜访伙伴…</div>
-    <div class="menu-item" data-act="visit-log">📒 拜访记录</div>
-    <div class="menu-item" data-act="evolve-log">🌱 进化历史</div>
-    <div class="menu-item" data-act="stats">📊 状态</div>
-    <div class="menu-item" data-act="hide">🙈 暂时藏起来</div>`;
+    <div class="menu-item" role="menuitem" data-act="chat">快聊一句</div>
+    <div class="menu-item" role="menuitem" data-act="pat">摸摸头</div>
+    <div class="menu-item" role="menuitem" data-act="focus">${focusTimer ? "结束番茄专注" : "专注陪伴 25m"}</div>
+    <div class="menu-item" role="menuitem" data-act="stats">成长与外观</div>
+    <div class="menu-item" role="menuitem" data-act="open">打开主窗会话</div>
+    <details class="menu-more">
+      <summary>更多设置与形象</summary>
+      <div class="menu-item" role="menuitem" data-act="design">一句话设计</div>
+      <div class="menu-item" role="menuitem" data-act="gallery">形象库（5000+）</div>
+      ${live2dSkins.length ? `<div class="menu-sep">Live2D 形象</div>${skinGroup(live2dSkins)}` : ""}
+      ${shapeSkins.length ? `<div class="menu-sep">几何形状</div>${skinGroup(shapeSkins)}` : ""}
+      ${spriteSkins.length ? `<div class="menu-sep">已下载皮肤</div>${skinGroup(spriteSkins)}` : ""}
+      <div class="menu-item" role="menuitem" data-act="visit">去拜访伙伴</div>
+      <div class="menu-item" role="menuitem" data-act="visit-log">拜访记录</div>
+      <div class="menu-item" role="menuitem" data-act="evolve-log">进化历史</div>
+      <div class="menu-item danger" role="menuitem" data-act="hide">暂时藏起来</div>
+    </details>`;
   document.body.appendChild(menu);
+  if (typeof focusMenu === "function") focusMenu(menu);
   menu.querySelectorAll(".menu-item").forEach((item) => {
     item.onclick = async () => {
       const act = item.dataset.act;
@@ -654,10 +901,11 @@ function buildContextMenu() {
         bubbleInput.value = "";
         await send(line.trim());
       } else if (act === "chat") {
-        bubble.classList.remove("hidden");
-        bubbleText.innerHTML = "直接说你想要的就行<br/><span style=\"opacity:.7;font-size:12px\">换成咕嘎 · 安静一点 · 提醒我…</span>";
-        setMood("excited", { seconds: 3 });
-        setTimeout(() => bubbleInput.focus(), 50);
+        openQuickChat();
+      } else if (act === "pat") {
+        pat();
+      } else if (act === "focus") {
+        toggleFocusTimer(25);
       } else if (act === "open") {
         await openMainSession();
       } else if (act === "visit") {
@@ -690,26 +938,46 @@ function buildContextMenu() {
   return menu;
 }
 
+function petEmpty(title, sub) {
+  return `<div class="g-hint"><b>${esc(title)}</b><span>${esc(sub)}</span></div>`;
+}
+
 async function openVisitPicker() {
   document.getElementById("pet-panel")?.remove();
-  const peers = await api.pets.peers(bot.id).catch(() => []);
+  let peers = [];
+  let failed = "";
+  try {
+    peers = await api.pets.peers(bot.id);
+  } catch (e) {
+    failed = e?.message || String(e);
+  }
   const box = document.createElement("div");
   box.id = "pet-panel";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-label", "去拜访");
   box.innerHTML = `
-    <div class="g-head"><span>🏠 去拜访</span><span class="g-close">✕</span></div>
-    <div class="g-list">${peers.length
+    <div class="g-head"><span>去拜访</span><span class="g-close">✕</span></div>
+    <div class="g-list">${failed ? "" : peers.length
       ? peers.map((p) => `<div class="g-item" data-id="${esc(p.id)}"><span>${esc(p.name)}</span><span class="g-tag">拜访</span></div>`).join("")
-      : '<div class="g-hint">还没有其他上台的桌宠。先给另一个 bot 打开桌面宠物，或让我「再做一个伙伴」。</div>'}</div>
+      : petEmpty("还没有其他上台的桌宠", "先给另一个 bot 打开桌面宠物。")}</div>
     <div class="g-hint">点名字就会跑过去串门一会儿</div>`;
   document.body.appendChild(box);
   box.querySelector(".g-close").onclick = () => box.remove();
+  if (failed && typeof showInlineError === "function") {
+    showInlineError(box.querySelector(".g-list"), failed, { actionLabel: "再试", action: () => openVisitPicker() });
+  }
   box.querySelectorAll(".g-item").forEach((el) => {
     el.onclick = async () => {
       box.remove();
       try {
         await api.pets.visit(bot.id, el.dataset.id);
       } catch (e) {
-        showBubble("拜访失败：" + (e.message || e));
+        const msg = "拜访没成：" + (e?.message || e);
+        bubble.classList.remove("hidden");
+        if (typeof showInlineError === "function") {
+          const el = showInlineError(bubble, msg);
+          if (el) bubbleInput.before(el);
+        } else showBubble(msg);
       }
     };
   });
@@ -717,12 +985,20 @@ async function openVisitPicker() {
 
 async function openVisitHistory() {
   document.getElementById("pet-panel")?.remove();
-  const rows = await api.pets.visitHistory(bot.id).catch(() => []);
+  let rows = [];
+  let failed = "";
+  try {
+    rows = await api.pets.visitHistory(bot.id);
+  } catch (e) {
+    failed = e?.message || String(e);
+  }
   const box = document.createElement("div");
   box.id = "pet-panel";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-label", "拜访记录");
   box.innerHTML = `
-    <div class="g-head"><span>📒 拜访记录</span><span class="g-close">✕</span></div>
-    <div class="g-list">${rows.length
+    <div class="g-head"><span>拜访记录</span><span class="g-close">✕</span></div>
+    <div class="g-list">${failed ? "" : rows.length
       ? rows.map((r) => {
           const mine = r.fromId === bot.id;
           const peer = mine ? r.toName : r.fromName;
@@ -734,81 +1010,151 @@ async function openVisitHistory() {
             <span class="g-tag">${mine ? "出门" : "接待"}</span>
           </div>`;
         }).join("")
-      : '<div class="g-hint">还没有拜访。右键「去拜访伙伴」，或等空闲时自动串门。</div>'}</div>`;
+      : petEmpty("还没有拜访", "右键「去拜访伙伴」，或等空闲时自动串门。")}</div>`;
   document.body.appendChild(box);
   box.querySelector(".g-close").onclick = () => box.remove();
+  if (failed && typeof showInlineError === "function") {
+    showInlineError(box.querySelector(".g-list"), failed, { actionLabel: "再试", action: () => openVisitHistory() });
+  }
 }
 
 async function openEvolveHistory() {
   document.getElementById("pet-panel")?.remove();
-  const rows = await api.pet.evolveHistory(bot.id).catch(() => []);
+  let rows = [];
+  let failed = "";
+  try {
+    rows = await api.pet.evolveHistory(bot.id);
+  } catch (e) {
+    failed = e?.message || String(e);
+  }
   const statusLabel = { pending: "待确认", accepted: "已接受", rejected: "已拒绝" };
   const box = document.createElement("div");
   box.id = "pet-panel";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-label", "进化历史");
   box.innerHTML = `
-    <div class="g-head"><span>🌱 进化历史</span><span class="g-close">✕</span></div>
-    <div class="g-list">${rows.length
+    <div class="g-head"><span>进化历史</span><span class="g-close">✕</span></div>
+    <div class="g-list">${failed ? "" : rows.length
       ? rows.map((r) => `<div class="g-item g-hist" data-id="${esc(r.id)}" data-st="${esc(r.status)}">
           <span class="g-left"><span>${esc(r.title)}</span>
           <span class="g-sub">${esc(r.detail || "").slice(0, 72)}${(r.detail || "").length > 72 ? "…" : ""}</span></span>
           <span class="g-tag ${r.status === "accepted" ? "ok" : ""}">${statusLabel[r.status] || r.status}</span>
         </div>`).join("")
-      : '<div class="g-hint">还没有进化记录。多聊、纠正我、或升级后，我会来问你要不要变一点。</div>'}</div>
-    <div class="g-hint">待确认的回「好」接受、「不要」算了</div>`;
+      : petEmpty("还没有进化记录", "多聊、纠正我、或升级后，我会来问你要不要变一点。")}</div>
+    <div class="g-hint">待确认的点「好」或「不要」。不点就停着。</div>`;
   document.body.appendChild(box);
   box.querySelector(".g-close").onclick = () => box.remove();
+  if (failed && typeof showInlineError === "function") {
+    showInlineError(box.querySelector(".g-list"), failed, { actionLabel: "再试", action: () => openEvolveHistory() });
+  }
   box.querySelectorAll(".g-hist[data-st=pending]").forEach((el) => {
-    el.onclick = async () => {
-      const ok = confirm("接受这条进化提议？");
-      box.remove();
-      await send(ok ? "好" : "不要");
+    el.onclick = () => {
+      if (el.querySelector(".evo-acts")) return;
+      const acts = document.createElement("div");
+      acts.className = "evo-acts";
+      acts.innerHTML = `<span class="g-sub">选了才写进对话。</span><button type="button" data-evo="yes">好</button><button type="button" data-evo="no">不要</button>`;
+      el.appendChild(acts);
+      acts.querySelector("[data-evo=yes]").onclick = async (ev) => {
+        ev.stopPropagation();
+        box.remove();
+        await send("好");
+      };
+      acts.querySelector("[data-evo=no]").onclick = async (ev) => {
+        ev.stopPropagation();
+        box.remove();
+        await send("不要");
+      };
     };
   });
 }
 
-// 打开主面板并选中会话
-// 状态 HUD 卡（借鉴 AgentPet 右键 stats card）：bot 数据 + 记忆 + 任务 + 成长
+function openQuickChat() {
+  document.getElementById("pet-hud")?.remove();
+  document.getElementById("pet-gallery")?.remove();
+  document.getElementById("pet-panel")?.remove();
+  bubble.classList.remove("hidden");
+  delete bubble.dataset.needs;
+  bubbleActions.classList.add("hidden");
+  bubbleText.innerHTML = `<span style="color:var(--pet-muted)">你好，我在 👋 直接说任务，或拖文件给我分析。</span>`;
+  bubbleChips?.classList.remove("hidden");
+  bubble.classList.remove("arrive");
+  void bubble.offsetWidth;
+  bubble.classList.add("arrive");
+  syncPanelOpenClass();
+  setTimeout(() => bubbleInput.focus(), 40);
+}
+
+// 状态 HUD 卡：成长进度 + KPI + 实时缩放/透明度调节 + 快捷跳转
 async function showStatsHud() {
-  const [mem, tasks, statuses] = await Promise.all([
+  document.getElementById("pet-hud")?.remove();
+  hideBubble();
+  const [mem, tasks, pets] = await Promise.all([
     api.memory.list(bot.id).catch(() => []),
     api.tasks.list(bot.id).catch(() => []),
-    api.status.list().catch(() => []),
+    api.pets.list().catch(() => []),
   ]);
-  const st = statuses.find((x) => x.botId === bot.id);
   const card = document.createElement("div");
   card.id = "pet-hud";
-  const petState = (await api.pets.list().catch(() => [])).find((x) => x.botId === bot.id);
+  card.setAttribute("role", "dialog");
+  card.setAttribute("aria-label", "成长与外观");
+  const petState = (pets || []).find((x) => x.botId === bot.id);
   const xp = (petState?.xp || 0);
   const level = levelFromXp(xp);
   const stage = evoStage(level);
   const next = evoStageNext(level);
-  const nextAt = next ? next.min : level * level * 100;
-  const barPct = next ? Math.min(100, ((xp - stage.min) / (next.min - stage.min)) * 100) : 100;
+  const barPct = next ? Math.min(100, Math.max(4, ((xp - stage.min) / (next.min - stage.min)) * 100)) : 100;
+  const curScale = getPetScale();
+  const curAlpha = getPetAlpha();
   card.innerHTML = `
     <div class="hud-head">
       <span class="hud-name">${esc(bot.name)}</span>
       <span class="hud-stage">${stage.name}</span>
     </div>
-    <div class="hud-row"><span>等级</span><b>Lv.${level}</b></div>
+    <div class="hud-kpis">
+      <div class="hud-kpi"><b>Lv.${level}</b><span>当前等级</span></div>
+      <div class="hud-kpi"><b>${mem.length}</b><span>长期记忆</span></div>
+      <div class="hud-kpi"><b>${tasks.filter((t) => t.enabled).length}</b><span>启用例行</span></div>
+    </div>
     <div class="hud-bar"><div class="hud-bar-fill" style="width:${barPct}%"></div></div>
-    <div class="hud-row"><span>经验</span><b>${xp}${next ? " / " + next.min : "（满级）"}</b></div>
-    <div class="hud-row"><span>皮肤</span><b>${esc(SKINS.find((s) => s.id === bot.skinId)?.name || "默认")}</b></div>
-    <div class="hud-row"><span>状态</span><b>${st ? esc(st.state) : "idle"}</b></div>
-    <div class="hud-row"><span>记忆</span><b>${mem.length} 条</b></div>
-    <div class="hud-row"><span>定时任务</span><b>${tasks.filter((t) => t.enabled).length} 个</b></div>
+    <div class="hud-row"><span>成长经验</span><b>${xp}${next ? " / " + next.min : "（满级）"}</b></div>
+    <div class="hud-row"><span>当前形象</span><b>${esc(SKINS.find((s) => s.id === bot.skinId)?.name || "默认 Live2D")}</b></div>
+    <div class="hud-row"><span>运行状态</span><b data-hud="state">${esc(typeof statusLabelOf === "function" ? (statusLabelOf(petShownState()) || statusLabelOf("idle")) : "空闲")}</b></div>
+    <div class="hud-ctrl">
+      <span style="color:var(--pet-muted);font-size:12px">桌宠大小</span>
+      <div class="hud-seg" data-seg="scale">
+        <button type="button" data-val="0.8" class="${curScale === 0.8 ? "on" : ""}">小</button>
+        <button type="button" data-val="1" class="${curScale === 1 ? "on" : ""}">中</button>
+        <button type="button" data-val="1.2" class="${curScale === 1.2 ? "on" : ""}">大</button>
+      </div>
+    </div>
+    <div class="hud-ctrl">
+      <span style="color:var(--pet-muted);font-size:12px">透明度</span>
+      <div class="hud-seg" data-seg="alpha">
+        <button type="button" data-val="1" class="${curAlpha === 1 ? "on" : ""}">100%</button>
+        <button type="button" data-val="0.85" class="${curAlpha === 0.85 ? "on" : ""}">85%</button>
+        <button type="button" data-val="0.7" class="${curAlpha === 0.7 ? "on" : ""}">70%</button>
+      </div>
+    </div>
     <div class="hud-actions">
-      <button class="hud-btn hud-evolve">🌱 进化</button>
-      <button class="hud-btn hud-open">📂 会话</button>
+      <button class="hud-btn hud-gallery">换形象</button>
+      <button class="hud-btn hud-evolve">进化记录</button>
       <button class="hud-btn hud-close">关闭</button>
     </div>
-    <div class="hud-foot">右键：拜访伙伴 · 进化历史 · 形象库</div>`;
+    <div class="hud-foot">提示：支持直接拖文件到桌宠身上分析 · Esc 关闭</div>`;
   document.body.appendChild(card);
-  const close = () => card.remove();
+  syncPanelOpenClass();
+  const close = () => { card.remove(); syncPanelOpenClass(); };
+  card.querySelectorAll('[data-seg="scale"] button').forEach((b) => (b.onclick = () => {
+    setPetScale(Number(b.dataset.val));
+    card.querySelectorAll('[data-seg="scale"] button').forEach((x) => x.classList.toggle("on", x === b));
+  }));
+  card.querySelectorAll('[data-seg="alpha"] button').forEach((b) => (b.onclick = () => {
+    setPetAlpha(Number(b.dataset.val));
+    card.querySelectorAll('[data-seg="alpha"] button').forEach((x) => x.classList.toggle("on", x === b));
+  }));
+  card.querySelector(".hud-gallery").onclick = () => { close(); openGallery(); };
   card.querySelector(".hud-evolve").onclick = () => { close(); openEvolveHistory(); };
-  card.querySelector(".hud-open").onclick = () => { close(); openMainSession(); };
   card.querySelector(".hud-close").onclick = close;
-  card.addEventListener("mouseleave", close);
-  setTimeout(() => { if (document.getElementById("pet-hud")) card.remove(); }, 20000);
   return card;
 }
 
@@ -869,10 +1215,12 @@ async function openGallery() {
   document.getElementById("pet-gallery")?.remove();
   const box = document.createElement("div");
   box.id = "pet-gallery";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-label", "形象库");
   box.innerHTML = `
-    <div class="g-head"><span>🌟 形象库</span><span class="g-close">✕</span></div>
+    <div class="g-head"><span>形象库</span><span class="g-close">✕</span></div>
     <input placeholder="搜索 petdex 社区 5000+ 形象，如 doro / 咕嘎 / 初音" />
-    <div class="g-list"><div class="g-hint">加载中…</div></div>
+    <div class="g-list"><div class="g-hint">载入中</div></div>
     <div class="g-hint">来自 petdex.dev 社区作品，点选即下载并换上 · 输入关键词搜全库</div>`;
   document.body.appendChild(box);
   const list = box.querySelector(".g-list");
@@ -887,7 +1235,7 @@ async function openGallery() {
   const renderRecommended = async () => {
     const rec = await api.skins.recommended();
     if (!rec.length) {
-      list.innerHTML = '<div class="g-hint">推荐列表为空，试试搜索 doro / 咕嘎</div>';
+      list.innerHTML = '<div class="g-hint"><b>推荐列表是空的</b><span>试试搜索 doro 或咕嘎。</span></div>';
       return;
     }
     const groups = {};
@@ -903,15 +1251,18 @@ async function openGallery() {
     const q = e.target.value.trim();
     searchTimer = setTimeout(async () => {
       if (!q) return renderRecommended();
-      list.innerHTML = '<div class="g-hint">正在搜 petdex 全库…</div>';
+      list.innerHTML = '<div class="g-hint">载入中</div>';
       try {
         const rs = await api.skins.catalog(q);
         const ids = new Set(SKINS.map((s) => s.id));
         list.innerHTML = rs.length
           ? rs.map((r) => item(r.slug, r.id, r.displayName, ids.has(r.id), r.thumb)).join("")
-          : `<div class="g-hint">没找到「${esc(q)}」，换 doro / miku / clawd 试试</div>`;
+          : `<div class="g-hint"><b>没找到「${esc(q)}」</b><span>换 doro、miku 或 clawd 试试。</span></div>`;
       } catch (err) {
-        list.innerHTML = `<div class="g-hint">搜索失败：${esc(err.message || err)}（需能访问 petdex.dev）</div>`;
+        list.innerHTML = "";
+        const msg = `${err?.message || err}。需要能访问 petdex.dev。`;
+        if (typeof showInlineError === "function") showInlineError(list, msg);
+        else list.innerHTML = `<div class="g-hint is-error" role="alert"><b>没搜到</b><span>${esc(msg)}</span></div>`;
       }
     }, 300);
   });
@@ -942,7 +1293,7 @@ async function openGallery() {
     }
   });
   box.querySelector(".g-close").onclick = () => box.remove();
-  renderRecommended().catch((err) => (list.innerHTML = `<div class="g-hint">加载失败：${esc(err.message || err)}</div>`));
+  renderRecommended().catch((err) => (list.innerHTML = `<div class="g-hint is-error"><b>推荐没载入</b><span>${esc(err.message || err)}</span></div>`));
   setTimeout(() => input.focus(), 50);
 }
 function activeSkinId() { return bot?.skinId || DEFAULT_SKIN_ID; }
@@ -993,7 +1344,7 @@ function celebrateEvo(level, stageName) {
   setAction("celebrate", { hold: 4 });
   bounce();
   pop();
-  showBubble(`✨ 娱乐成长！Lv.${level} ${stageName}`, {});
+  showBubble(`✨ 升级进化！Lv.${level} ${stageName}`, { title: "成长升级" });
   setTimeout(hideBubble, 4000);
   // 洒落粒子
   for (let i = 0; i < 8; i++) {
@@ -1008,7 +1359,8 @@ function celebrateEvo(level, stageName) {
 }
 
 async function openMainSession() {
-  const sid = lastReplySession || (await api.pets.getLastSession?.(bot.id)) || null;
+  const remembered = petOwnSession(lastReplySession) ? lastReplySession : null;
+  const sid = remembered || (await latestOwnSession());
   await api.window.openSession(sid);
   if (!sid) {
     showBubble("还没有可打开的会话，先聊一句吧～", {});
@@ -1021,30 +1373,163 @@ async function init() {
   bot = bots.find((b) => b.id === botId);
   SKINS = skins;
   if (!bot) return;
-  // 初始化当前等级（避免重启后首次回复误触发进化特效）
+  // 初始化外观缩放、透明度与等级徽章
+  setPetScale(getPetScale());
+  setPetAlpha(getPetAlpha());
   const petInit = pets.find((x) => x.botId === botId);
-  if (petInit?.xp) lastKnownLevel = levelFromXp(petInit.xp);
+  if (petInit?.xp != null) {
+    lastKnownLevel = levelFromXp(petInit.xp);
+    paintLevelBadge(petInit.xp);
+  }
   setupLayout();
   await refreshAppearance();
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) { refreshFrame(); scheduleNext(); }
   });
 
-  petEl.onclick = (e) => {
+  // 悬浮快捷动作条按钮绑定
+  document.querySelectorAll("#pet-dock .dock-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const act = btn.dataset.dock;
+      if (act === "chat") {
+        if (bubble.classList.contains("hidden")) openQuickChat();
+        else hideBubble();
+      } else if (act === "pat") pat();
+      else if (act === "focus") toggleFocusTimer(25);
+      else if (act === "stats") void showStatsHud();
+      else if (act === "open") void openMainSession();
+    });
+  });
+  petFocusBadge?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleFocusTimer(25);
+  });
+
+  // 气泡快捷提示芯片
+  bubbleChips?.querySelectorAll(".b-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      if (chip.dataset.action === "gallery") { hideBubble(); void openGallery(); return; }
+      if (chip.dataset.action === "focus") { hideBubble(); toggleFocusTimer(25); return; }
+      const p = chip.dataset.prompt;
+      if (p) {
+        bubbleInput.value = "";
+        bubbleChips.classList.add("hidden");
+        void send(p);
+      }
+    });
+  });
+
+  // 文件拖拽直接丢给桌宠分析
+  let dragDepth = 0;
+  petEl.addEventListener("dragenter", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepth += 1;
+    petEl.classList.add("drop-over");
+  });
+  petEl.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  });
+  petEl.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) petEl.classList.remove("drop-over");
+  });
+  petEl.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    petEl.classList.remove("drop-over");
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+    const paths = files.map((f) => f.path || f.name).filter(Boolean);
+    playFx({ overlay: "spark", color: "#34a862", label: "收到文件!", durationMs: 1400 });
+    bounce();
+    openQuickChat();
+    bubbleChips?.classList.add("hidden");
+    bubbleText.innerHTML = `<div class="bubble-title">已收到 ${paths.length} 个文件</div><div>${paths.map((p) => `<code>${esc(p.split("/").pop() || p)}</code>`).join(" ")}</div>`;
+    bubbleInput.value = paths.length === 1 ? `请帮我分析这个文件：${paths[0]}` : `请帮我分析这 ${paths.length} 个文件：\n${paths.join("\n")}`;
+    bubbleInput.focus();
+  });
+
+  // 单击 / 双击无冲突分流：单击开关快聊气泡，双击触发彩蛋弹跳与记忆回溯
+  let clickTimer = null;
+  petEl.addEventListener("click", (e) => {
+    if (e.target.closest("#pet-dock, #pet-focus-badge")) return;
     if (saying) return;
-    if (renderMode === "live2d" && live2dTap(e.clientX, e.clientY) && !bubble.classList.contains("hidden")) return;
-    bubble.classList.toggle("hidden");
-    if (!bubble.classList.contains("hidden")) bubbleText.innerHTML = "你好，我在 👋";
-  };
+    if (clickTimer) {
+      clearTimeout(clickTimer);
+      clickTimer = null;
+      e.stopPropagation();
+      e.preventDefault();
+      void doubleClickAction();
+      return;
+    }
+    const cx = e.clientX;
+    const cy = e.clientY;
+    clickTimer = setTimeout(() => {
+      clickTimer = null;
+      if (renderMode === "live2d" && live2dTap(cx, cy) && !bubble.classList.contains("hidden")) return;
+      if (statusEl.classList.contains("status-waiting")) {
+        if (bubble.classList.contains("hidden") || bubble.dataset.needs !== "1") showNeedsYou();
+        else hideBubble();
+        return;
+      }
+      if (bubble.classList.contains("hidden")) openQuickChat();
+      else hideBubble();
+    }, 220);
+  });
+
   bubbleSend.onclick = async () => {
     const text = bubbleInput.value.trim();
-    if (!text) return;
+    if (!text) {
+      if (typeof showInlineError === "function") {
+        const el = showInlineError(bubble, "先写一句再发送");
+        if (el) bubbleInput.closest(".bubble-composer")?.before(el);
+      }
+      bubbleInput.focus();
+      return;
+    }
     bubbleInput.value = "";
+    bubbleInput.style.height = "";
+    bubbleChips?.classList.add("hidden");
     await send(text);
   };
-  bubbleInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); bubbleSend.click(); } });
+  bubbleInput.addEventListener("input", () => {
+    if (typeof clearInlineError === "function") clearInlineError(bubble);
+    bubbleInput.style.height = "auto";
+    bubbleInput.style.height = Math.min(bubbleInput.scrollHeight, 84) + "px";
+  });
+  bubbleInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      bubbleSend.click();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const ask = document.querySelector(".ask-input-mask");
+    if (ask) { ask.querySelector(".ask-input-cancel")?.click(); e.preventDefault(); return; }
+    const menu = document.getElementById("pet-menu");
+    if (menu) {
+      if (typeof restoreMenuFocus === "function") restoreMenuFocus(menu);
+      menu.remove();
+      syncPanelOpenClass();
+      e.preventDefault();
+      return;
+    }
+    const hud = document.getElementById("pet-hud");
+    if (hud) { hud.remove(); syncPanelOpenClass(); e.preventDefault(); return; }
+    const gallery = document.getElementById("pet-gallery");
+    if (gallery) { gallery.remove(); syncPanelOpenClass(); e.preventDefault(); return; }
+    const panel = document.getElementById("pet-panel");
+    if (panel) { panel.remove(); syncPanelOpenClass(); e.preventDefault(); return; }
+    if (!bubble.classList.contains("hidden")) { hideBubble(); e.preventDefault(); }
+  });
   bubbleOpen.onclick = () => openMainSession();
   bubbleClose.onclick = () => hideBubble();
+  bubbleX?.addEventListener("click", () => hideBubble());
 
   // 右键快捷菜单
   petEl.addEventListener("contextmenu", (e) => {
@@ -1052,32 +1537,19 @@ async function init() {
     const old = document.getElementById("pet-menu");
     if (old) old.remove();
     const menu = buildContextMenu();
-    menu.style.left = Math.min(e.clientX, window.innerWidth - 150) + "px";
+    syncPanelOpenClass();
+    menu.style.left = Math.min(e.clientX, window.innerWidth - 172) + "px";
     menu.style.top = Math.min(e.clientY, window.innerHeight - 40) + "px";
-    // 菜单比窗口高时上移，保证顶部可见（内容由 CSS max-height 滚动）
     const mh = menu.offsetHeight;
-    if (mh > 0) menu.style.top = Math.max(0, Math.min(parseFloat(menu.style.top), window.innerHeight - mh)) + "px";
+    if (mh > 0) menu.style.top = Math.max(4, Math.min(parseFloat(menu.style.top), window.innerHeight - mh - 4)) + "px";
   });
 
-  // 彩蛋：双击 = 摸头 / 弹跳
-  let lastTap = 0;
-  petEl.addEventListener("click", (e) => {
-    if (saying) return;
-    const now = Date.now();
-    if (now - lastTap < 350) { // 双击
-      e.stopPropagation();
-      e.preventDefault();
-      lastTap = 0;
-      doubleClickAction();
-    } else {
-      lastTap = now;
-      setTimeout(() => (lastTap = 0), 400);
-    }
-  });
-
-  // 空闲时随机小动作 + 情绪
+  // 空闲时随机小动作 + 情绪。减少动态时不播。
+  const reduceMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  reduceMq.addEventListener?.("change", applyMotionPreference);
+  applyMotionPreference();
   setInterval(() => {
-    if (saying || document.hidden) return;
+    if (saying || document.hidden || motionReduced()) return;
     if (renderMode !== "live2d" && Math.random() < 0.3) {
       if (Math.random() < 0.5) bounce(); else pop();
     }

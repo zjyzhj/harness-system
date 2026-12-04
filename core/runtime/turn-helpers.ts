@@ -30,7 +30,7 @@ export function canonicalizeTool(tool: string): string {
   return TOOL_ALIASES[t] ?? TOOL_ALIASES[t.toLowerCase()] ?? t;
 }
 
-export const CONTINUE_HINT = "[继续：根据上面工具执行结果生成最终回复或再次调用工具；还要调用工具时先用一句话说明下一步]";
+export const CONTINUE_HINT = "[继续：根据上面工具执行结果给出最终回复或继续调用工具]";
 export const THINK_PROMPT = "【深度思考】先在 <think> 和 </think> 之间一步步分析：拆解问题、列出关键事实、比较可能的方案、检查漏洞；然后在标签外给出清晰的最终回答。";
 
 /** 模型偶尔漏掉 ```tool 围栏，单独一行写 {"tool":...}（兼容旧测试 / 简单场景） */
@@ -186,6 +186,13 @@ export function thinkingModelOf(p: Provider): string | null {
   return null;
 }
 
+/** 该模型本身已内置原生深度推理能力：无需再额外前置烧一轮 preThink */
+export function hasNativeReasoning(p: Provider, model?: string): boolean {
+  const m = `${model ?? p.model ?? ""}`.toLowerCase();
+  if (!m) return false;
+  return /reasoner|\br1\b|qwq|o1\b|o3\b|o4\b|claude-(3-7|sonnet-4|opus-4)|gemini-(2\.5|3|4)|grok-(3-mini|4)|thinking/.test(m);
+}
+
 export const PLAN_HINT = /规划|计划|方案|拆解|拆成|分解|设计|架构|分析|评估|对比|权衡|为什么|怎么做|策略|路线|排期|步骤|优化|重构|调研|编排|梳理|复盘/;
 
 /** 这条消息要不要走「推理模型先想 → 执行 → 自检」的复杂任务路线 */
@@ -210,14 +217,15 @@ export function contextWindowOf(p: Provider, model?: string): number {
   return 16_000;
 }
 
-/** 对话历史预算：窗口的 35%，至少 8k、最多 24k（再大主要是多花钱，收益很小） */
+/** 对话历史预算：窗口的 35%，至少 8k，按大窗口模型梯度释放至最高 96k */
 export function historyBudgetOf(window: number): number {
-  return Math.max(8000, Math.min(24_000, Math.floor(window * 0.35)));
+  const cap = window >= 500_000 ? 96_000 : window >= 180_000 ? 64_000 : window >= 100_000 ? 44_000 : 24_000;
+  return Math.max(8000, Math.min(cap, Math.floor(window * 0.35)));
 }
 
-/** 一轮工具往来的预算：窗口的 40%，至少 6k、最多 48k */
+/** 一轮工具往来的预算：窗口的 40%，至少 6k、最多 72k */
 export function turnBudgetOf(window: number): number {
-  return Math.max(6000, Math.min(48_000, Math.floor(window * 0.4)));
+  return Math.max(6000, Math.min(72_000, Math.floor(window * 0.4)));
 }
 
 /**
@@ -264,9 +272,14 @@ export function claimsSkillWrite(text: string): boolean {
 
 /** 高风险副作用工具：出现时才值得跑 actionGrounding（闲聊跳过） */
 export const GROUNDING_RISK_TOOLS = new Set([
-  "cli.agent", "group.send", "skill.save", "skill.update", "skill.delete",
+  "cli.agent", "fs.write", "fs.edit", "fs.mkdir", "fs.delete", "group.send", "skill.save", "skill.update", "skill.delete",
   "term.open", "bot.ask", "memory.add", "memory.update",
 ]);
+
+/**
+ * 回复里是否包含“宣称已完成副作用操作”的语句（用于精准门控 actionGrounding，避免每条日常长回复都多烧一次 30s 判官）。
+ */
+const ACTION_CLAIM_RE = /(?:已(?:经)?|成功|帮你|替你|刚刚?)\s*(?:在[^。\n]{0,16})?(?:改好|修改|改完|写入|写好|创建|新建|删除|移除|发到|发进|发出|发送|更新|保存|切到|切换|打开|启动|运行|执行|安装|配置|提交|推送|建好|搞定)|(?:文件|代码|配置|技能|规则|群消息|命令|终端|Cursor|Claude|Codex|Coding CLI)[^。\n]{0,12}(?:已(?:经)?|成功)(?:写入|修改|改好|创建|删除|发送|保存|更新|执行|完成|生效)/i;
 
 /** 是否值得花一轮模型做动作落地核对 */
 export function shouldActionGround(textReply: string, toolsThisRound: string[], priorTools: string[]): boolean {
@@ -274,8 +287,8 @@ export function shouldActionGround(textReply: string, toolsThisRound: string[], 
   if (!text) return false;
   const hit = (t: string) => GROUNDING_RISK_TOOLS.has(t);
   if (toolsThisRound.some(hit) || priorTools.some(hit)) return true;
-  // 收尾轮：过短寒暄跳过；其余仍核对（防空口完成态）
-  if (!toolsThisRound.length && text.length >= 24) return true;
+  // 收尾轮：仅当回复包含“声称已执行/完成副作用操作”时才核对，日常问答与闲聊零额外延迟直出
+  if (!toolsThisRound.length && text.length >= 16 && ACTION_CLAIM_RE.test(text)) return true;
   return false;
 }
 
@@ -304,12 +317,12 @@ export function buildActionGroundingFacts(input: {
     `本轮即将调用的工具：${round}`,
     `本回合此前已调用的工具：${prior}`,
     `终端现状：${term}${note}${others}`,
-    "说明：点「打开」或 term.open 只起 shell，不等于已进入 Cursor/Claude/Codex；进 Coding CLI 必须成功调用 cli.agent。",
+    "说明：term.open 只开后台 shell；改文件须有 fs.write / fs.edit 成功结果；进 Coding CLI 必须成功调用 cli.agent。空口说「已写入 / 已改好」不算。",
   ].join("\n");
 }
 
 export const ACTION_GROUNDING_SYSTEM =
-  "你是动作落地核对员。对照【事实】检查【待发出的回复】：是否把尚未发生、或事实不支持的事说成已经完成（例如已进 Cursor/Coding CLI、已发到群、技能已建好）。" +
+  "你是动作落地核对员。对照【事实】检查【待发出的回复】：是否把尚未发生、或事实不支持的事说成已经完成（例如已写入文件、已进 Cursor/Coding CLI、已发到群、技能已建好）。" +
   "提议、询问、计划、假设不算违规。措辞风格不论。" +
   "只输出 JSON：{\"ok\":true} 或 {\"ok\":false,\"issues\":[\"具体哪句与事实不符\"]}";
 

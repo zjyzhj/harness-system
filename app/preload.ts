@@ -19,6 +19,8 @@ const api = {
       pinned?: boolean; hidden?: boolean; section?: string | null; disabledSkills?: string[] | null;
       avatar?: { shape: string; color: string }; reasoning?: string; agentCwd?: string | null; dropAgentCwd?: string | null;
       agentCli?: string | null; agentResume?: "auto" | "always" | "once" | null;
+      computer?: "off" | "host" | "desktop-local" | "desktop-cloud" | null;
+      chiefOfStaff?: boolean; managedSections?: string[] | null; syncThreadModels?: boolean;
     }) => ipcRenderer.invoke("bots:update", id, patch),
     setPet: (id: string, enabled: boolean) => ipcRenderer.invoke("bots:setPet", id, enabled),
     setSkin: (id: string, skinId: string) => ipcRenderer.invoke("bots:setSkin", id, skinId),
@@ -51,6 +53,8 @@ const api = {
   chat: {
     send: (botId: string, text: string, sessionId?: string) => ipcRenderer.invoke("chat:send", botId, text, sessionId),
     sendStream: (botId: string, content: unknown, sessionId?: string, opts?: { think?: boolean; projectId?: string | null }) => ipcRenderer.invoke("chat:sendStream", botId, content, sessionId, opts),
+    sendWhenIdle: (botId: string, content: unknown, sessionId?: string, opts?: { think?: boolean; projectId?: string | null }) =>
+      ipcRenderer.invoke("chat:sendWhenIdle", botId, content, sessionId, opts),
     sendRich: (botId: string, content: unknown[], sessionId?: string) => ipcRenderer.invoke("chat:sendStream", botId, content, sessionId),
     cancel: (sessionId: string) => ipcRenderer.invoke("chat:cancel", sessionId),
   },
@@ -69,6 +73,8 @@ const api = {
     gaze: (groupId: string, sessionId: string | null) => ipcRenderer.invoke("groups:gaze", groupId, sessionId),
     peek: (sessionId: string) => ipcRenderer.invoke("groups:peek", sessionId),
     board: (sessionId: string) => ipcRenderer.invoke("groups:board", sessionId),
+    boardUpdate: (sessionId: string, patch: { add?: string; remove?: string; clear?: boolean }) =>
+      ipcRenderer.invoke("groups:boardUpdate", sessionId, patch) as Promise<string[]>,
     interject: (groupId: string, sessionId: string, content: unknown) => ipcRenderer.invoke("groups:interject", groupId, sessionId, content),
     update: (groupId: string, patch: unknown) => ipcRenderer.invoke("groups:update", groupId, patch),
     taskDone: (sessionId: string, msgId: number, index: number, done: boolean) => ipcRenderer.invoke("groups:taskDone", sessionId, msgId, index, done),
@@ -79,7 +85,8 @@ const api = {
     grant: (botId: string, cap: string, opts?: any) => ipcRenderer.invoke("consent:grant", botId, cap, opts),
     revoke: (botId: string, cap?: string) => ipcRenderer.invoke("consent:revoke", botId, cap),
     caps: () => ipcRenderer.invoke("consent:caps"),
-    respond: (id: string, decision: string) => ipcRenderer.invoke("consent:respond", id, decision),
+    respond: (id: string, decision: string, meta?: { viaVoice?: boolean }) => ipcRenderer.invoke("consent:respond", id, decision, meta),
+    parseSpoken: (text: string) => ipcRenderer.invoke("consent:parseSpoken", text) as Promise<"allow-once" | "deny" | null>,
     rules: () => ipcRenderer.invoke("consent:rules"),
     setRule: (botId: string, command: string, decision: string) => ipcRenderer.invoke("consent:setRule", botId, command, decision),
     removeRule: (botId: string, command: string) => ipcRenderer.invoke("consent:removeRule", botId, command),
@@ -118,7 +125,18 @@ const api = {
     bounds: (botId: string, bounds: { x: number; y: number; width: number; height: number }) =>
       ipcRenderer.invoke("browser:bounds", botId, bounds),
     back: (botId: string) => ipcRenderer.invoke("browser:back", botId),
+    forward: (botId: string) => ipcRenderer.invoke("browser:forward", botId),
     reload: (botId: string) => ipcRenderer.invoke("browser:reload", botId),
+    tabs: (botId: string) => ipcRenderer.invoke("browser:tabs", botId),
+    newTab: (botId: string, url?: string) => ipcRenderer.invoke("browser:newTab", botId, url),
+    switchTab: (botId: string, tabId: string) => ipcRenderer.invoke("browser:switchTab", botId, tabId),
+    closeTab: (botId: string, tabId?: string) => ipcRenderer.invoke("browser:closeTab", botId, tabId),
+    consoleLogs: (botId: string, opts?: any) => ipcRenderer.invoke("browser:console", botId, opts),
+    networkLogs: (botId: string, opts?: any) => ipcRenderer.invoke("browser:network", botId, opts),
+    downloads: (botId: string) => ipcRenderer.invoke("browser:downloads", botId),
+    screenshot: (botId: string) => ipcRenderer.invoke("browser:screenshot", botId),
+    clearSession: (botId: string) => ipcRenderer.invoke("browser:clearSession", botId),
+    openExternal: (url: string) => ipcRenderer.invoke("browser:openExternal", url),
   },
   audit: {
     list: (opts?: any) => ipcRenderer.invoke("audit:list", opts),
@@ -166,6 +184,7 @@ const api = {
     save: (p: { botId: string; x: number; y: number; visible: boolean }) => ipcRenderer.invoke("pets:save", p),
     addXp: (botId: string, n: number) => ipcRenderer.invoke("pets:addXp", botId, n),
     getLastSession: (botId: string) => ipcRenderer.invoke("pets:getLastSession", botId),
+    showStatus: (botId: string, state: string) => ipcRenderer.invoke("pets:showStatus", botId, state),
     hide: (botId?: string) => ipcRenderer.invoke("pets:hide", botId),
     show: (botId?: string) => ipcRenderer.invoke("pets:show", botId),
     visit: (fromId: string, toId: string) => ipcRenderer.invoke("pets:visit", fromId, toId),
@@ -182,6 +201,89 @@ const api = {
     get: (sessionId: string) => ipcRenderer.invoke("sessions:get", sessionId),
     rename: (sessionId: string, title: string) => ipcRenderer.invoke("sessions:rename", sessionId, title),
     export: (sessionId: string) => ipcRenderer.invoke("sessions:export", sessionId),
+    usage: (sessionId: string) => ipcRenderer.invoke("sessions:usage", sessionId) as Promise<{
+      input: number; output: number; cached: number; cacheKnown: boolean; calls: number; tip: string;
+    }>,
+    contextStats: (sessionId: string) => ipcRenderer.invoke("sessions:contextStats", sessionId) as Promise<{
+      sessionId: string; liveTokens: number; summaryTokens: number; budgetTokens: number; windowTokens: number;
+      ratio: number; totalMessages: number; liveMessages: number; compactedMessages: number; hasSummary: boolean; canCompact: boolean;
+    }>,
+    compact: (sessionId: string) => ipcRenderer.invoke("sessions:compact", sessionId) as Promise<{
+      ok: boolean; reason?: string; compactedMessages?: number; beforeTokens?: number; afterTokens?: number; savedTokens?: number; summaryPreview?: string;
+    }>,
+    models: (sessionId: string) => ipcRenderer.invoke("sessions:models", sessionId) as Promise<{
+      resolved: { providerId: string; model?: string; label: string; usingBot: boolean; fallback: boolean } | null;
+      botModel: { providerId: string; model?: string };
+      permissionMode: "ask" | "auto" | "always" | null;
+      botPermissionMode: "ask" | "auto" | "always";
+      options: Array<{ id: string; name: string; model?: string; usable: boolean; reason: string }>;
+    }>,
+  },
+  threads: {
+    list: (botId: string) => ipcRenderer.invoke("threads:list", botId) as Promise<{
+      threads: Array<{ id: string; title: string; updatedAt: number; folderId?: string | null; runState: string; live: boolean }>;
+      folders: Array<{ id: string; name: string }>;
+      liveCount: number;
+    }>,
+    create: (botId: string, opts?: { title?: string; folderId?: string | null }) => ipcRenderer.invoke("threads:create", botId, opts),
+    branch: (sessionId: string, rootMsgId: number, newText: string) =>
+      ipcRenderer.invoke("threads:branch", sessionId, rootMsgId, newText) as Promise<{ id: string; botId: string; text: string }>,
+    forkFrom: (sessionId: string, msgId: number) =>
+      ipcRenderer.invoke("threads:forkFrom", sessionId, msgId) as Promise<{ id: string; botId: string; title: string; count: number }>,
+    patch: (sessionId: string, patch: Record<string, unknown>) => ipcRenderer.invoke("threads:patch", sessionId, patch),
+    createFolder: (botId: string, name: string) => ipcRenderer.invoke("threads:folders:create", botId, name),
+    renameFolder: (id: string, name: string) => ipcRenderer.invoke("threads:folders:rename", id, name),
+    deleteFolder: (id: string) => ipcRenderer.invoke("threads:folders:delete", id),
+  },
+  inbox: {
+    list: () => ipcRenderer.invoke("inbox:list") as Promise<{ needs: any[]; info: any[]; done: any[] }>,
+    markDone: (id: string) => ipcRenderer.invoke("inbox:markDone", id),
+  },
+  composio: {
+    status: () => ipcRenderer.invoke("composio:status"),
+    setAllowedHosts: (hosts: string[]) => ipcRenderer.invoke("composio:setAllowedHosts", hosts),
+    ensureSession: () => ipcRenderer.invoke("composio:ensureSession"),
+    connectToolkit: (toolkit: string) => ipcRenderer.invoke("composio:connectToolkit", toolkit),
+    confirmAccount: (input: { toolkit: string; label?: string }) => ipcRenderer.invoke("composio:confirmAccount", input),
+    syncAccounts: () => ipcRenderer.invoke("composio:syncAccounts"),
+    removeAccount: (id: string) => ipcRenderer.invoke("composio:removeAccount", id),
+    checkMcpUrl: (url: string) => ipcRenderer.invoke("composio:checkMcpUrl", url),
+    openUrl: (url: string) => ipcRenderer.invoke("composio:openUrl", url),
+  },
+  pair: {
+    list: () => ipcRenderer.invoke("pair:list"),
+    create: (label?: string) => ipcRenderer.invoke("pair:create", label),
+    revoke: (id: string) => ipcRenderer.invoke("pair:revoke", id),
+    status: () => ipcRenderer.invoke("pair:status"),
+  },
+  sections: {
+    rename: (from: string, to: string) => ipcRenderer.invoke("sections:rename", from, to),
+    remove: (name: string) => ipcRenderer.invoke("sections:delete", name),
+  },
+  chief: {
+    faults: (chiefId: string) => ipcRenderer.invoke("chief:faults", chiefId),
+    proposeConfig: (chiefId: string, targetBotId: string, proposal: string) =>
+      ipcRenderer.invoke("chief:proposeConfig", chiefId, targetBotId, proposal),
+    retryThread: (chiefId: string, sessionId: string) =>
+      ipcRenderer.invoke("chief:retryThread", chiefId, sessionId),
+  },
+  places: {
+    list: () => ipcRenderer.invoke("places:list") as Promise<{
+      places: Array<{ id: string; name: string; color: string; kind: string; pending: number; active?: boolean }>;
+      show: boolean;
+      activeId: string;
+    }>,
+    add: (input: { name: string; kind: "profile" | "remote"; path?: string; url?: string; token?: string; color?: string }) =>
+      ipcRenderer.invoke("places:add", input),
+    remove: (id: string) => ipcRenderer.invoke("places:remove", id),
+    switch: (id: string) => ipcRenderer.invoke("places:switch", id) as Promise<{
+      ok: boolean; kind: string; message?: string; needsRelaunch?: boolean; path?: string | null; openUrl?: string | null;
+    }>,
+    relaunch: (id: string) => ipcRenderer.invoke("places:relaunch", id),
+    openUrl: (url: string) => ipcRenderer.invoke("places:openUrl", url),
+  },
+  resources: {
+    list: () => ipcRenderer.invoke("resources:list"),
   },
   messages: {
     list: (sessionId: string) => ipcRenderer.invoke("messages:list", sessionId),
@@ -191,6 +293,15 @@ const api = {
     answer: (sessionId: string, id: number, choiceId: string, answer: string) => ipcRenderer.invoke("messages:answer", sessionId, id, choiceId, answer),
     formAnswer: (sessionId: string, id: number, formId: string, answer: Record<string, string>) =>
       ipcRenderer.invoke("messages:formAnswer", sessionId, id, formId, answer),
+    react: (sessionId: string, id: number, emoji: string) =>
+      ipcRenderer.invoke("messages:react", sessionId, id, emoji) as Promise<{
+        ok: boolean;
+        reaction?: string;
+        sendText?: string;
+        queued?: boolean;
+        cancelled?: boolean;
+        error?: string;
+      }>,
   },
   secrets: {
     save: (sessionId: string, id: number, name: string, value: string, label?: string) => ipcRenderer.invoke("secrets:save", sessionId, id, name, value, label),
@@ -225,8 +336,12 @@ const api = {
   },
   voice: {
     config: (cfg?: { baseUrl: string; apiKey: string; model: string }) => ipcRenderer.invoke("voice:config", cfg),
+    ttsConfig: (cfg?: { baseUrl: string; apiKey: string; model: string; voice: string }) => ipcRenderer.invoke("voice:ttsConfig", cfg),
+    synthesize: (text: string) => ipcRenderer.invoke("voice:synthesize", text) as Promise<{ ok: boolean; dataUrl?: string; fallback?: boolean; error?: string }>,
     micAccess: () => ipcRenderer.invoke("voice:micAccess"),
     transcribe: (audio: ArrayBuffer, mime: string) => ipcRenderer.invoke("voice:transcribe", audio, mime),
+    pickAudio: () => ipcRenderer.invoke("voice:pickAudio") as Promise<string | null>,
+    transcribeFile: (filePath: string) => ipcRenderer.invoke("voice:transcribeFile", filePath) as Promise<{ ok: boolean; text: string; fileName: string; engine: string }>,
   },
   realm: {
     consentText: () => ipcRenderer.invoke("realm:consentText") as Promise<string>,
@@ -296,9 +411,9 @@ const api = {
     status: () => ipcRenderer.invoke("systemObserve:status"),
   },
   systemWatch: {
-    get: (botId) => ipcRenderer.invoke("systemWatch:get", botId),
-    set: (botId, patch) => ipcRenderer.invoke("systemWatch:set", botId, patch),
-    status: (botId) => ipcRenderer.invoke("systemWatch:status", botId),
+    get: (botId: string) => ipcRenderer.invoke("systemWatch:get", botId),
+    set: (botId: string, patch: unknown) => ipcRenderer.invoke("systemWatch:set", botId, patch),
+    status: (botId: string) => ipcRenderer.invoke("systemWatch:status", botId),
     installedApps: () => ipcRenderer.invoke("systemWatch:installedApps"),
   },
   computerUse: {
@@ -310,6 +425,41 @@ const api = {
       ipcRenderer.on("computerUse:progress", listener);
       return () => ipcRenderer.removeListener("computerUse:progress", listener);
     },
+  },
+  inspector: {
+    list: (sessionId: string) => ipcRenderer.invoke("inspector:list", sessionId),
+    page: (sessionId: string, limit?: number) =>
+      ipcRenderer.invoke("inspector:page", sessionId, limit) as Promise<{
+        events: Array<{
+          id: string; botId: string; kind: string; title: string; detail?: string; status?: string; createdAt?: number; at?: number;
+        }>;
+        total: number;
+        truncated: boolean;
+      }>,
+    clear: (sessionId: string) => ipcRenderer.invoke("inspector:clear", sessionId),
+  },
+  host: {
+    status: (botId?: string) => ipcRenderer.invoke("host:status", botId),
+    frame: (botId?: string) => ipcRenderer.invoke("host:frame", botId) as Promise<{ ok: boolean; dataUrl?: string; label?: string; error?: string }>,
+    takeover: (botId?: string) => ipcRenderer.invoke("host:takeover", botId),
+    release: (opts?: { botId?: string; user?: boolean }) => ipcRenderer.invoke("host:release", opts),
+  },
+  desktop: {
+    status: (botId: string) => ipcRenderer.invoke("desktop:status", botId),
+    start: (botId: string) => ipcRenderer.invoke("desktop:start", botId),
+    stop: (botId: string) => ipcRenderer.invoke("desktop:stop", botId),
+    setPlacement: (botId: string, placement: "off" | "host" | "desktop-local" | "desktop-cloud") =>
+      ipcRenderer.invoke("desktop:setPlacement", botId, placement),
+  },
+  call: {
+    summary: (input: {
+      sessionId: string;
+      botId: string;
+      durationMs: number;
+      steps?: string[];
+      decisions?: Array<{ action: string; decision: string; viaVoice?: boolean }>;
+      connected?: boolean;
+    }) => ipcRenderer.invoke("call:summary", input),
   },
   files: {
     ingest: (paths: string[]) => ipcRenderer.invoke("files:ingest", paths),
@@ -343,6 +493,12 @@ const api = {
   },
   tasks: {
     list: (botId?: string) => ipcRenderer.invoke("tasks:list", botId),
+    calendar: (opts?: { view?: "day" | "three" | "week"; botId?: string | null; day?: number }) =>
+      ipcRenderer.invoke("tasks:calendar", opts) as Promise<{
+        view: string;
+        start: number;
+        events: Array<{ taskId: string; botId: string; name: string; at: number; status: string; statusLabel: string }>;
+      }>,
     create: (input: any) => ipcRenderer.invoke("tasks:create", input),
     update: (id: string, patch: any) => ipcRenderer.invoke("tasks:update", id, patch),
     remove: (id: string) => ipcRenderer.invoke("tasks:delete", id),
@@ -380,6 +536,42 @@ const api = {
       ipcRenderer.invoke("connect:provisionShareBridge", input),
     listShareLinks: () => ipcRenderer.invoke("connect:listShareLinks"),
     deleteShareLink: (id: string) => ipcRenderer.invoke("connect:deleteShareLink", id),
+  },
+  checkpoints: {
+    list: (sessionId?: string) => ipcRenderer.invoke("checkpoints:list", sessionId),
+    undo: (id: string) => ipcRenderer.invoke("checkpoints:undo", id) as Promise<{ ok: boolean; path?: string; action?: "restored" | "deleted"; error?: string }>,
+    undoBatch: (ids: string[]) => ipcRenderer.invoke("checkpoints:undoBatch", ids) as Promise<{ ok: boolean; results: Array<{ id: string; ok: boolean; path?: string; action?: string; error?: string }> }>,
+  },
+  plan: {
+    get: (sessionId: string) => ipcRenderer.invoke("plan:get", sessionId),
+    clear: (sessionId: string) => ipcRenderer.invoke("plan:clear", sessionId),
+  },
+  channels: {
+    list: () => ipcRenderer.invoke("channels:list"),
+    upsert: (input: { id?: string; kind: "telegram" | "feishu" | "wecom" | "slack"; name: string; botId: string; enabled?: boolean; botToken?: string; allowedChatIds?: string[]; webhookUrl?: string; signSecret?: string }) =>
+      ipcRenderer.invoke("channels:upsert", input),
+    setEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke("channels:setEnabled", id, enabled),
+    remove: (id: string) => ipcRenderer.invoke("channels:remove", id),
+    test: (id: string, text?: string) => ipcRenderer.invoke("channels:test", id, text) as Promise<{ ok: boolean; error?: string }>,
+  },
+  kb: {
+    list: (projectId?: string) => ipcRenderer.invoke("kb:list", projectId),
+    addFolder: (folderPath: string, opts?: { name?: string; projectId?: string }) => ipcRenderer.invoke("kb:addFolder", folderPath, opts),
+    removeFolder: (id: string) => ipcRenderer.invoke("kb:removeFolder", id),
+    reindex: (id?: string) => ipcRenderer.invoke("kb:reindex", id),
+    search: (query: string, opts?: { limit?: number; folderId?: string; projectId?: string }) => ipcRenderer.invoke("kb:search", query, opts),
+    pickFolder: () => ipcRenderer.invoke("kb:pickFolder") as Promise<string | null>,
+  },
+  quickbar: {
+    toggle: () => ipcRenderer.invoke("quickbar:toggle"),
+    hide: () => ipcRenderer.invoke("quickbar:hide"),
+    resize: (height: number) => ipcRenderer.invoke("quickbar:resize", height),
+    clipboard: () => ipcRenderer.invoke("quickbar:clipboard") as Promise<string>,
+    clipboardHistory: () => ipcRenderer.invoke("quickbar:clipboardHistory") as Promise<Array<{ id: string; text: string; at: number }>>,
+    clearClipboardHistory: () => ipcRenderer.invoke("quickbar:clearClipboardHistory"),
+    captureRegion: () => ipcRenderer.invoke("quickbar:captureRegion") as Promise<{ path?: string; dataUrl?: string; cancelled?: boolean } | null>,
+    captureScreen: () => ipcRenderer.invoke("quickbar:captureScreen") as Promise<{ path: string; dataUrl: string } | null>,
+    openInMain: (botId: string, sessionId?: string | null) => ipcRenderer.invoke("quickbar:openInMain", botId, sessionId),
   },
 };
 
@@ -450,12 +642,25 @@ const on = (channel: string) => (cb: (p: any) => void) => {
 };
 contextBridge.exposeInMainWorld("harness", {
   ...api, onPetEvent, onChatStream, onOpenSession, onBotCreated, onPetCursor, onB2bStream, onNewMessage, onStatus, onAppChanged,
-  onConsentRequest: on("consent:request"), onConsentResolved: on("consent:resolved"), onGroupProgress: on("group:progress"), onNotifyState: on("notify:state"),
+  onConsentRequest: on("consent:request"), onConsentResolved: on("consent:resolved"), onGroupProgress: on("group:progress"),   onNotifyState: on("notify:state"),
+  onNotifyChip: on("notify:chip"),
+  onReactionDeliver: on("reaction:deliver"),
+  onInboxChanged: on("inbox:changed"),
+  onInboxOpenNeeds: on("inbox:openNeeds"),
+  onThreadsChanged: on("threads:changed"),
   onSuggestions: on("chat:suggestions"), onFileChanged: on("files:changed"), onImportLink: on("bots:importLink"),
   onOpenAbout: on("app:openAbout"),
   onCodingScreen: on("coding:screen"),
   onCodingBytes: on("coding:bytes"),
   onBrowserState: on("browser:state"),
+  onInspectorEvent: on("inspector:event"),
+  onHostChanged: on("host:changed"),
+  onPlacesChanged: on("places:changed"),
+  onPlanState: on("plan:state"),
+  theme: {
+    set: (mode: "auto" | "light" | "dark") => ipcRenderer.send("theme:set", mode),
+  },
+  onThemeChanged: on("theme:changed"),
 });
 export type { StreamBlock };
 export type HarnessApi = typeof api;

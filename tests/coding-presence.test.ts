@@ -5,7 +5,7 @@ import { mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliAgentRequest } from "../core/cli-agent";
-import { CodingPresence, decodeTermKeys, dropCodingDir, formatCodingDirLine, formatPresenceLine, gazeCodingDir, presenceTaskLine, terminalPosture } from "../core/coding-presence";
+import { CodingPresence, decodeTermKeys, dropCodingDir, formatCodingDirLine, formatPresenceLine, gazeCodingDir, presenceTaskLine, terminalPosture, agentTurnSettled } from "../core/coding-presence";
 import { FrameDecoder, TermScreen, encodeFrame } from "../core/term-screen";
 
 function req(over: Partial<CliAgentRequest> & { spawnImpl?: unknown }): CliAgentRequest {
@@ -61,6 +61,13 @@ function presence(over?: { idleMs?: number }) {
 }
 
 describe("终端屏幕", () => {
+  test("长任务安静时还不算结束，回到空输入行才算", () => {
+    expect(agentTurnSettled("正在编译\nesc to interrupt")).toBe(false);
+    expect(agentTurnSettled("跑完了\nAdd a follow-up")).toBe(true);
+    expect(agentTurnSettled("输出停了一会儿\n>")).toBe(true);
+    expect(agentTurnSettled("xcodebuild 还在写 DerivedData")).toBe(false);
+  });
+
   test("普通输入、回车和清屏", () => {
     const s = new TermScreen(20, 6);
     s.feed("hello");

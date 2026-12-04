@@ -11,8 +11,8 @@ describe("ActionRuleStore", () => {
     const store = new ActionRuleStore(home);
     store.add("webhook", "allow");
     store.add("发外部", "ask_first");
-    expect(store.match(actionSummary("webhook.post", "发外部邮件")).decision).toBe("ask_first");
-    expect(store.match(actionSummary("webhook.post", "推送状态")).decision).toBe("allow");
+    expect(store.match(actionSummary("webhook.post", "发外部邮件"))?.decision).toBe("ask_first");
+    expect(store.match(actionSummary("webhook.post", "推送状态"))?.decision).toBe("allow");
     expect(store.match(actionSummary("fs.read", "读文件"))).toBeNull();
   });
 
@@ -33,7 +33,7 @@ describe("ConsentCenter + ActionRule", () => {
     let asked = 0;
     c.decider = async () => {
       asked++;
-      return "allow-once";
+      return "allow-once" as const;
     };
     const r = await c.request("b1", "webhook:out", "发 webhook.post", { tool: "webhook.post" });
     expect(r.granted).toBe(true);
@@ -47,7 +47,7 @@ describe("ConsentCenter + ActionRule", () => {
     let asked = 0;
     c.decider = async () => {
       asked++;
-      return "deny";
+      return "deny" as const;
     };
     const r = await c.requestBrowserOpen("b1", "打开内部浏览器", { tool: "browser.open" });
     expect(r.granted).toBe(true);
@@ -69,7 +69,7 @@ describe("ConsentCenter + ActionRule", () => {
     c.decider = async (req) => {
       asked++;
       expect(req.suggestAllowRule).toBe("/Volumes/zjySD/lg");
-      return "allow-command";
+      return "allow-command" as const;
     };
     const first = await c.requestCommand("b1", "ls", "执行命令: ls -lt /Volumes/zjySD/lg", {
       onceOnly: true,
@@ -83,7 +83,7 @@ describe("ConsentCenter + ActionRule", () => {
     asked = 0;
     c.decider = async () => {
       asked++;
-      return "deny";
+      return "deny" as const;
     };
     const second = await c.requestCommand("b1", "ls", "执行命令: ls /Volumes/zjySD/lg/Foo", {
       onceOnly: true,

@@ -125,9 +125,15 @@ export function parseAgentOutput(raw: string, exitCode: number): ParsedAgentOutp
     if (!chunk.startsWith("{")) continue;
     try {
       const j = JSON.parse(chunk) as Record<string, unknown>;
-      const id = firstString(j, ["session_id", "sessionId", "chatId", "chat_id", "thread_id", "threadId"]);
+      const nested = j.result && typeof j.result === "object" && !Array.isArray(j.result)
+        ? (j.result as Record<string, unknown>)
+        : undefined;
+      const id = firstString(j, ["conversation_id", "conversationId", "session_id", "sessionId", "chatId", "chat_id", "thread_id", "threadId"])
+        ?? (nested ? firstString(nested, ["conversation_id", "conversationId", "session_id", "sessionId"]) : undefined);
       if (id) ids.push(id);
       if (typeof j.result === "string") texts.push(j.result);
+      if (typeof j.response === "string") texts.push(j.response);
+      if (typeof nested?.response === "string") texts.push(nested.response);
       const item = j.item as { type?: string; text?: string } | undefined;
       if (j.type === "item.completed" && item?.type === "agent_message" && typeof item.text === "string") texts.push(item.text);
     } catch {

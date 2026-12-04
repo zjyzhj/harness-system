@@ -21,8 +21,8 @@ function renderPending() {
     $("#composer").insertBefore(row, $(".composer-box"));
   }
   row.innerHTML = pendingAtt.map((b, i) => b.type === "image"
-    ? `<div class="att img" title="${esc(b.alt || "")}"><img src="${esc(imgSrc(b))}" /><button data-i="${i}" title="移除">✕</button></div>`
-    : `<div class="att" title="${esc(b.name)}"><span class="att-ico">${fileIcon(b.name)}</span><span class="att-main"><span class="att-name">${esc(b.name)}</span><span class="att-sub">${b.error ? "读不出内容" : b.chars ? `${b.chars.toLocaleString()} 字` : formatBytes(b.size ?? 0)}</span></span><button data-i="${i}" title="移除">✕</button></div>`).join("");
+    ? `<div class="att img" title="${esc(b.alt || "")}"><img src="${esc(imgSrc(b))}" /><button type="button" data-i="${i}" title="移除" aria-label="移除">✕</button></div>`
+    : `<div class="att" title="${esc(b.name)}"><span class="att-ico">${fileIcon(b.name)}</span><span class="att-main"><span class="att-name">${esc(b.name)}</span><span class="att-sub">${b.error ? "读不出内容" : b.chars ? `${b.chars.toLocaleString()} 字` : formatBytes(b.size ?? 0)}</span></span><button type="button" data-i="${i}" title="移除" aria-label="移除">✕</button></div>`).join("");
   row.querySelectorAll("button[data-i]").forEach((btn) => (btn.onclick = () => { pendingAtt.splice(Number(btn.dataset.i), 1); renderPending(); }));
 }
 
@@ -37,7 +37,7 @@ async function attachPaths(paths) {
   try {
     (await api.files.ingest(paths)).forEach((b) => pendingAtt.push(b));
   } catch (e) {
-    alert(`添加附件失败：${errText(e)}`);
+    inlineAlert(`添加附件失败：${errText(e)}`);
   } finally {
     hint.remove();
     renderPending();
@@ -101,20 +101,83 @@ $("#search-input").addEventListener("input", async (e) => {
   const v = e.target.value.trim();
   const box = $("#search-results");
   if (!v) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  box.classList.remove("hidden");
+  box.innerHTML = `<div class="sr sr-loading" role="status">正在查找…</div>`;
   searchTimer = setTimeout(async () => {
-    const hits = await api.messages.search({ q: v, limit: 20 });
+    if ($("#search-input")?.value.trim() !== v) return;
+    let hits = [];
+    try {
+      hits = await api.messages.search({ q: v, limit: 20 });
+    } catch (e) {
+      box.innerHTML = typeof errorHtml === "function" ? errorHtml(typeof errText === "function" ? errText(e) : "搜索失败") : `<div class="inline-error" role="alert"><span class="ie-text">搜索失败</span></div>`;
+      box.classList.remove("hidden");
+      return;
+    }
     box.innerHTML = "";
-    if (!hits.length) { box.innerHTML = `<div class="sr"><span class="sr-bot">无结果</span></div>`; box.classList.remove("hidden"); return; }
-    for (const h of hits) {
+    if (!hits.length) {
+      box.innerHTML = typeof emptyHtml === "function"
+        ? emptyHtml("没有匹配的消息", "换个词，或搜一只 bot 的名字。")
+        : `<div class="sr"><span class="sr-bot">没有匹配的消息</span></div>`;
+      box.classList.remove("hidden");
+      return;
+    }
+    hits.forEach((h, i) => {
       const el = document.createElement("div");
       el.className = "sr";
+      el.tabIndex = 0;
+      el.dataset.sid = h.sessionId;
       const bot = bots.find((b) => b.id === h.botId);
-      el.innerHTML = `<div class="sr-bot">${esc(bot?.name || h.botId)} · ${esc(new Date(h.createdAt).toLocaleString())}</div><div class="sr-snippet">${esc(h.snippet)}</div>`;
+      const st = typeof liveStatus !== "undefined" ? liveStatus[h.botId] : null;
+      const state = (typeof displayStateOf === "function" ? displayStateOf(h.botId) : "") || st?.state || "idle";
+      const lab = typeof statusLabelOf === "function" ? (statusLabelOf(state) || statusLabelOf("idle")) : "";
+      const pill = typeof statusPillHtml === "function"
+        ? statusPillHtml(state, lab)
+        : (lab ? `<span class="st-pill" data-st="${esc(state)}">${esc(lab)}</span>` : "");
+      el.innerHTML = `<div class="sr-bot">${esc(bot?.name || h.botId)} ${pill} · ${esc(new Date(h.createdAt).toLocaleString())}</div><div class="sr-snippet">${esc(h.snippet)}</div>`;
       el.onclick = () => openSessionById(h.sessionId);
+      el.onkeydown = (ev) => {
+        const rows = [...box.querySelectorAll(".sr")];
+        const idx = rows.indexOf(el);
+        if (ev.key === "ArrowDown") { ev.preventDefault(); rows[Math.min(rows.length - 1, idx + 1)]?.focus(); }
+        else if (ev.key === "ArrowUp") { ev.preventDefault(); (idx <= 0 ? $("#search-input") : rows[idx - 1])?.focus(); }
+        else if (ev.key === "Enter") { ev.preventDefault(); openSessionById(h.sessionId); }
+        else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          box.classList.add("hidden");
+          box.innerHTML = "";
+          const input = $("#search-input");
+          if (input) input.value = "";
+          if (typeof setPaneHidden === "function") setPaneHidden($("#search-box"), true);
+          else $("#search-box")?.classList.add("hidden");
+        }
+      };
+      if (i === 0) el.classList.add("sr-first");
       box.appendChild(el);
-    }
+    });
     box.classList.remove("hidden");
   }, 250);
+});
+$("#search-input").addEventListener("keydown", (e) => {
+  const box = $("#search-results");
+  const rows = [...box.querySelectorAll(".sr[data-sid]")];
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    e.target.value = "";
+    if (typeof setPaneHidden === "function") setPaneHidden($("#search-box"), true);
+    else $("#search-box")?.classList.add("hidden");
+    return;
+  }
+  if (e.key === "ArrowDown" && rows.length) {
+    e.preventDefault();
+    rows[0].focus();
+  } else if (e.key === "Enter" && rows.length) {
+    e.preventDefault();
+    rows[0].click();
+  }
 });
 document.addEventListener("click", (e) => { if (!e.target.closest("#search-box")) $("#search-results")?.classList.add("hidden"); });
 
@@ -131,10 +194,19 @@ async function openSessionById(sid, botId) {
     markActiveBot(bot);
     return;
   }
+  // §4.2：切 session 前存旧草稿，再换键
+  if (typeof saveCurrentChatDraft === "function") saveCurrentChatDraft();
+  const leaving = currentGroup;
+  const switching = !!leaving || currentBot?.id !== bot.id;
+  if (leaving) api.groups.gaze(leaving.id, null);
+  if (switching && typeof bumpView === "function") bumpView();
   currentBot = bot;
   currentGroup = null;
   currentSession = sid;
   markActiveBot(bot);
+  if (typeof renderRelayBar === "function") renderRelayBar();
+  if (typeof applyChatDraft === "function") applyChatDraft(sid);
+  if (typeof scheduleDetails === "function") scheduleDetails(bot);
   // 不先 clearMessages：loadSessionMessages(initial) 拉完后 replaceChildren，避免空白间隙
   await loadSessionMessages(sid, true);
 }
@@ -152,20 +224,21 @@ $("#messages").addEventListener("contextmenu", async (e) => {
   }
   const menu = document.createElement("div");
   menu.className = "ctx-menu";
-  menu.style.cssText = "position:fixed;z-index:99;background:#17171c;border:1px solid #333;border-radius:8px;padding:4px;min-width:140px;font-size:12.5px;box-shadow:0 8px 30px rgba(0,0,0,.5)";
-  menu.style.left = Math.min(e.clientX, window.innerWidth - 160) + "px";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "会话");
+  menu.style.position = "fixed";
+  menu.style.zIndex = "99";
+  menu.style.left = Math.min(e.clientX, window.innerWidth - 180) + "px";
   menu.style.top = Math.min(e.clientY, window.innerHeight - 120) + "px";
   const archived = s?.archived;
   menu.innerHTML = `
-    <div class="ctx-item" data-act="${archived ? "unarchive" : "archive"}">${archived ? "↩ 取消归档" : "🗂 归档会话"}</div>
-    <div class="ctx-item danger" data-act="delete">🗑 删除会话</div>`;
-  Object.assign(menu.style, {});
+    <div class="ctx-item" role="menuitem" data-act="${archived ? "unarchive" : "archive"}">${archived ? "取消归档" : "归档这条会话"}</div>
+    <div class="ctx-item danger" role="menuitem" data-act="delete">删除这条会话</div>`;
   document.body.appendChild(menu);
+  if (typeof focusMenu === "function") focusMenu(menu);
   menu.querySelectorAll(".ctx-item").forEach((it) => {
-    it.style.cssText = "padding:7px 12px;border-radius:6px;cursor:pointer";
-    it.onmouseenter = () => it.style.background = "#23232a";
-    it.onmouseleave = () => it.style.background = "transparent";
     it.onclick = async () => {
+      if (typeof restoreMenuFocus === "function") restoreMenuFocus(menu);
       menu.remove();
       const act = it.dataset.act;
       if (act === "archive" || act === "unarchive") {
@@ -204,7 +277,7 @@ $("#bot-list").addEventListener("dblclick", (e) => {
 
 // G3：宠物「打开完整会话」→ 主面板聚焦并跳转
 api.onOpenSession(async (sid) => {
-  if (!sid) { alert("没有可打开的会话，先和宠物聊一句吧"); return; }
+  if (!sid) { inlineAlert("没有可打开的会话，先和宠物聊一句吧"); return; }
   await openSessionById(sid);
 });
 
@@ -231,6 +304,7 @@ function toggleDetails(show) {
   const on = show ?? panel.classList.contains("hidden");
   detailsPinned = on;
   panel.classList.toggle("hidden", !on);
+  panel.setAttribute("aria-hidden", on ? "false" : "true");
   document.body.classList.toggle("details-open", on);
   // 右栏始终占 flex 位挤窄会话，不再叠层遮罩
   $("#details-mask")?.classList.add("hidden");
@@ -240,7 +314,7 @@ function toggleDetails(show) {
 }
 
 async function exportSession(sid) {
-  if (!sid) return alert("当前没有会话可导出");
+  if (!sid) return inlineAlert("当前没有会话可导出");
   const path = await api.sessions.export(sid);
   if (path) api.system.reveal(path);
 }
@@ -265,7 +339,7 @@ function libraryBucket(at) {
   return "older";
 }
 function libraryHtml(items, botId) {
-  if (!items.length) return `<div class="d-sec"><div class="d-empty">还没有产出物。bot 用 file.send 交付的图片和文件会汇总在这里</div></div>`;
+  if (!items.length) return `<div class="d-sec">${typeof emptyLine === "function" ? emptyLine("还没有产出", "bot 交给你的图片和文件会汇总在这里。") : ""}</div>`;
   const pins = new Set(libraryPins(botId));
   const keyOf = (x) => x.path || x.url || x.name || "";
   const pinned = items.filter((x) => pins.has(keyOf(x)));
@@ -281,7 +355,7 @@ function libraryHtml(items, botId) {
     const on = pins.has(k);
     if (x.type === "image") {
       return `<div class="lib-row"><button class="lib-img" data-i="${i}" title="${esc(x.alt || "")}"><img src="${esc(imgSrc(x))}" loading="lazy" /></button>
-        <button class="ghost-btn lib-pin" data-pin="${esc(k)}" title="${on ? "取消钉住" : "钉住"}">${on ? "📌" : "📍"}</button></div>`;
+        <button type="button" class="ghost-btn lib-pin${on ? " on" : ""}" data-pin="${esc(k)}" title="${on ? "取消钉住" : "钉住"}" aria-label="${on ? "取消钉住" : "钉住"}" aria-pressed="${on}">📌</button></div>`;
     }
     return `<div class="lib-row" data-file="${esc(k)}"></div>`;
   };
@@ -296,7 +370,7 @@ function libraryHtml(items, botId) {
         const k = keyOf(x);
         const on = pins.has(k);
         return `<div class="lib-cell"><button class="lib-img" data-i="${idx}" title="${esc(x.alt || "")}"><img src="${esc(imgSrc(x))}" loading="lazy" /></button>
-          <button class="ghost-btn lib-pin" data-pin="${esc(k)}">${on ? "📌" : "📍"}</button></div>`;
+          <button type="button" class="ghost-btn lib-pin${on ? " on" : ""}" data-pin="${esc(k)}" title="${on ? "取消钉住" : "钉住"}" aria-label="${on ? "取消钉住" : "钉住"}" aria-pressed="${on}">📌</button></div>`;
       }).join("")}</div>` : ""}
       ${files.length ? `<div class="lib-files" data-files="${esc(id)}"></div>` : ""}
     </div>`;
@@ -318,9 +392,14 @@ function bindLibrary(panel, items, botId) {
       const wrap = document.createElement("div");
       wrap.className = "lib-row";
       const pin = document.createElement("button");
-      pin.className = "ghost-btn lib-pin";
+      const on = pins.has(keyOf(f));
+      pin.type = "button";
+      pin.className = "ghost-btn lib-pin" + (on ? " on" : "");
       pin.dataset.pin = keyOf(f);
-      pin.textContent = pins.has(keyOf(f)) ? "📌" : "📍";
+      pin.textContent = "📌";
+      pin.title = on ? "取消钉住" : "钉住";
+      pin.setAttribute("aria-label", pin.title);
+      pin.setAttribute("aria-pressed", on ? "true" : "false");
       wrap.appendChild(fileCard(f));
       wrap.appendChild(pin);
       box.appendChild(wrap);
@@ -344,23 +423,27 @@ function bindLibrary(panel, items, botId) {
 
 /* ---- 工作区：工作目录 + 最近操作 + 当前状态 + 已存密钥 ---- */
 function workspaceHtml(ws, b) {
-  if (!ws) return `<div class="d-sec"><div class="d-empty">工作区不可用</div></div>`;
+  if (!ws) return `<div class="d-sec">${typeof errorLine === "function" ? errorLine("工作区还不可用", "重新构建应用壳之后再打开。") : ""}</div>`;
   const running = ws.status?.state === "running";
   const files = ws.files.filter((f) => !f.dir).slice(0, 60);
   return `
     <div class="d-sec"><h4>状态</h4>
-      <div class="d-card"><span class="ws-dot ${running ? "on" : ""}"></span><div class="c-main"><div class="c-title">${running ? "正在处理" : "空闲"}</div><div class="c-sub">${esc(running ? ws.status.currentTask || "" : ws.status?.lastRunAt ? `上次活动 ${fmtTime(ws.status.lastRunAt)}` : "还没有活动")}</div></div></div>
+      <div class="d-card"><span class="ws-dot ${running ? "on" : ""}"></span><div class="c-main"><div class="c-title">${running ? statusLabelOf("running") : statusLabelOf("idle")}</div><div class="c-sub">${esc(running ? (typeof plainChrome === "function" ? plainChrome(ws.status.currentTask || "") : (ws.status.currentTask || "")) : ws.status?.lastRunAt ? `上次活动 ${fmtTime(ws.status.lastRunAt)}` : "还没有活动")}</div></div></div>
     </div>
-    <div class="d-sec"><h4>工作目录 <button class="list-add" id="ws-open" title="在 Finder 中打开">↗</button></h4>
+    <div class="d-sec"><h4>工作目录 <button class="list-add" id="ws-open" title="在访达中打开">↗</button></h4>
       <div class="ws-path" title="${esc(ws.dir || "")}">${esc((ws.dir || "").replace(/^\/Users\/[^/]+/, "~"))}</div>
-      ${files.length ? `<div class="ws-files">${files.map((f) => `<div class="ws-file" data-path="${esc(f.path)}"><span>${fileIcon(f.rel)}</span><span class="ws-name">${esc(f.rel)}</span><span class="ws-meta">${formatBytes(f.size)}</span></div>`).join("")}</div>` : `<div class="d-empty">目录是空的。${esc(b.name)} 用 fs.write 生成的文件会出现在这里</div>`}
+      ${files.length ? `<div class="ws-files">${files.map((f) => `<div class="ws-file" data-path="${esc(f.path)}"><span>${fileIcon(f.rel)}</span><span class="ws-name">${esc(f.rel)}</span><span class="ws-meta">${formatBytes(f.size)}</span></div>`).join("")}</div>` : (typeof emptyLine === "function" ? emptyLine("目录是空的", `${b.name} 写下的文件会出现在这里。`) : "")}
     </div>
     <div class="d-sec"><h4>最近操作</h4>
-      ${ws.activity.length ? `<div class="ws-acts">${ws.activity.map((a) => { const t = toolLabel(a); return `<div class="ws-act ${a.status === "error" ? "err" : ""}" data-sid="${esc(a.sessionId)}" title="${esc(a.result || "")}"><span>${t.icon}</span><span class="ws-name">${esc(t.label)}${t.arg ? ` · ${esc(t.arg)}` : ""}</span><span class="ws-meta">${esc(fmtTime(a.at))}</span></div>`; }).join("")}</div>` : `<div class="d-empty">还没有调用过工具</div>`}
+      ${ws.activity.length ? `<div class="ws-acts">${ws.activity.map((a) => {
+        const icon = typeof toolTraceIcon === "function" ? toolTraceIcon(a.tool, a.status) : "";
+        const label = typeof toolTraceSummary === "function" ? toolTraceSummary(a) : (a.tool || "执行操作");
+        return `<div class="ws-act ${a.status === "error" ? "err" : ""}" data-sid="${esc(a.sessionId)}" title="${esc(a.result || "")}"><span class="ws-ico">${icon}</span><span class="ws-name">${esc(label)}</span><span class="ws-meta">${esc(fmtTime(a.at))}</span></div>`;
+      }).join("")}</div>` : (typeof emptyLine === "function" ? emptyLine("还没有工具记录", "调用过的工具会按时间留在这里。") : "")}
     </div>
     ${ws.env?.length || ws.secrets.length ? `<div class="d-sec"><h4>它记得的配置 <a class="ref" data-ref="settings" data-id="env">管理</a></h4>
-      ${(ws.env || []).map((e) => `<div class="d-card"><div class="c-main"><div class="c-title">⚙️ ${esc(e.label || e.key)}</div><div class="c-sub">$${esc(e.key)} = ${esc(e.value.length > 60 ? `${e.value.slice(0, 60)}…` : e.value)}${e.botId ? "" : " · 共用"}</div></div></div>`).join("")}
-      ${ws.secrets.map((x) => `<div class="d-card"><div class="c-main"><div class="c-title">🔑 ${esc(x.label || x.name)}</div><div class="c-sub">$${esc(x.name)} · 加密 · 全员可用 · ${esc(fmtTime(x.savedAt))}</div></div><button class="ghost-btn" data-secret-del="${esc(x.name)}">删除</button></div>`).join("")}</div>` : ""}`;
+      ${(ws.env || []).map((e) => `<div class="d-card"><div class="c-main"><div class="c-title">配 ${esc(e.label || e.key)}</div><div class="c-sub">$${esc(e.key)} = ${esc(e.value.length > 60 ? `${e.value.slice(0, 60)}…` : e.value)}${e.botId ? "" : " · 共用"}</div></div></div>`).join("")}
+      ${ws.secrets.map((x) => `<div class="d-card"><div class="c-main"><div class="c-title">钥 ${esc(x.label || x.name)}</div><div class="c-sub">$${esc(x.name)} · 加密 · 全员可用 · ${esc(fmtTime(x.savedAt))}</div></div><button class="ghost-btn" data-secret-del="${esc(x.name)}">删除</button></div>`).join("")}</div>` : ""}`;
 }
 function bindWorkspace(panel, ws, b) {
   if (!ws) return;
@@ -384,17 +467,22 @@ function bindWorkspace(panel, ws, b) {
 /* ---- 技能编辑器（名称 / 描述 / 指令 / 可见范围 / 启用） ---- */
 function skillEditor(skill, bot, onDone) {
   const isNew = !skill;
-  const modal = openModal(`
-    <div class="sk-head">
-      <div class="sk-icon">🧩</div>
-      <div class="sk-title"><b>${esc(skill?.name || "新技能")}</b><span class="hint">${skill ? (skill.owner ? `私有技能 · 仅 ${esc(botById(skill.owner)?.name || "所属 bot")} 可用` : "共享技能 · 所有 bot 可用") : `默认只给 ${esc(bot.name)} 用`}</span></div>
-      ${isNew ? "" : `<button class="danger-btn" id="sk-del">删除技能</button>`}
-    </div>
+  const scope = skill
+    ? (skill.owner ? "私有技能，只给所属 bot 用" : "共享技能，所有 bot 可用")
+    : "默认只给当前 bot 用";
+  const modal = sheet({
+    icon: "技",
+    title: isNew ? "新技能" : "技能",
+    sub: scope,
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  body.innerHTML = `
     <label class="sk-label">名称</label><input id="sk-name" value="${esc(skill?.name || "")}" placeholder="App Store 商店图规范" />
     <label class="sk-label">描述 <span class="hint">（何时使用：bot 靠它决定什么时候调用）</span></label>
     <textarea id="sk-desc" rows="2" placeholder="生成 App Store 商店截图时使用：先满足官方规格…">${esc(skill?.description || "")}</textarea>
-    <label class="sk-label">指令 <span class="hint">（Grok 六段：何时使用 / 所需输入与权限 / 工作步骤 / 如何验收 / 交回什么 / 需要批准；缺段保存时会自动补）</span></label>
-    <div class="hint sk-miss" id="sk-miss" style="display:none;color:#b45309"></div>
+    <label class="sk-label">指令 <span class="hint">（何时使用 / 所需输入与权限 / 工作步骤 / 如何验收 / 交回什么 / 需要批准；缺段保存时会自动补）</span></label>
+    <div class="hint sk-miss" id="sk-miss" style="display:none;color:var(--st-running-ink)"></div>
     <textarea id="sk-body" class="sk-body" rows="16" placeholder="# 技能名&#10;## 何时使用&#10;- …&#10;## 所需输入与权限&#10;- …&#10;## 工作步骤&#10;1. …&#10;## 如何验收&#10;- …&#10;## 交回什么&#10;- …&#10;## 需要批准&#10;- …">${esc(skill?.body || "")}</textarea>
     <div class="sk-row">
       <label class="sk-label" style="margin:0">可见范围</label>
@@ -404,8 +492,11 @@ function skillEditor(skill, bot, onDone) {
       </select>
       <label class="switch" title="启用"><input type="checkbox" id="sk-on" ${skill?.enabled === false ? "" : "checked"}/><span></span></label>
     </div>
-    <div class="actions"><button class="ghost-btn" id="sk-cancel">取消</button><button class="primary-btn" id="sk-save" disabled>保存</button></div>`);
-  modal.classList.add("wide");
+    <div class="actions">
+      ${isNew ? "" : `<button class="danger-btn" id="sk-del" type="button">删除技能</button>`}
+      <button class="ghost-btn" id="sk-cancel" type="button">取消</button>
+      <button class="primary-btn" id="sk-save" type="button" disabled>保存</button>
+    </div>`;
   const save = modal.querySelector("#sk-save");
   const missEl = modal.querySelector("#sk-miss");
   const SECTIONS = ["何时使用", "所需输入与权限", "工作步骤", "如何验收", "交回什么", "需要批准"];
@@ -421,10 +512,12 @@ function skillEditor(skill, bot, onDone) {
   modal.querySelector("#sk-on").addEventListener("change", () => (save.disabled = false));
   modal.querySelector("#sk-cancel").onclick = closeModal;
   save.onclick = async () => {
+    const name = modal.querySelector("#sk-name").value.trim();
+    if (!name) return inlineAlert("填写技能名");
     try {
       await api.skills.save({
         key: skill?.key,
-        name: modal.querySelector("#sk-name").value,
+        name,
         description: modal.querySelector("#sk-desc").value,
         body: modal.querySelector("#sk-body").value,
         owner: modal.querySelector("#sk-owner").value,
@@ -434,7 +527,7 @@ function skillEditor(skill, bot, onDone) {
       if (currentBot) renderDetails(currentBot);
       onDone?.();
     } catch (e) {
-      alert(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""));
+      inlineAlert(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""));
     }
   };
   const del = modal.querySelector("#sk-del");
@@ -454,7 +547,9 @@ async function refreshGroup(gid) {
   const g = groupList.find((x) => x.id === gid);
   if (g && currentGroup?.id === gid) {
     currentGroup = g;
-    $("#chat-title").innerHTML = `<span class="t-avatar">👥</span>${esc(g.name)}`;
+    const ms = g.members.map(botById).filter(Boolean);
+    const av = typeof groupAvatarsHtml === "function" && ms.length ? groupAvatarsHtml(ms) : `<span class="t-avatar">群</span>`;
+    $("#chat-title").innerHTML = `${av}<span class="t-name">${esc(g.name)}</span>`;
     renderGroupDetails(g);
   }
   return g;
@@ -518,18 +613,24 @@ async function renderGroupDetails(g) {
           <div class="c-main"><div class="c-title">${sessionTitle(x, g.id)}</div>
             <div class="c-sub">${esc(fmtTime(x.updatedAt))} · ${x.messageCount ?? 0} 条</div></div>
           <span class="sess-ops">
-            <button title="重命名" data-op="rename">✎</button>
-            <button title="${groupArchived ? "取消归档" : "归档"}" data-op="archive">${groupArchived ? "↩" : "🗂"}</button>
-            <button title="删除" data-op="delete">🗑</button>
+            <button type="button" title="重命名" aria-label="重命名" data-op="rename">${typeof svgIcon === "function" ? svgIcon("edit") : "✎"}</button>
+            <button type="button" title="${groupArchived ? "取消归档" : "归档"}" aria-label="${groupArchived ? "取消归档" : "归档"}" data-op="archive">${typeof svgIcon === "function" ? svgIcon(groupArchived ? "quote" : "archive") : (groupArchived ? "↩" : "📦")}</button>
+            <button type="button" title="删除" aria-label="删除" data-op="delete">${typeof svgIcon === "function" ? svgIcon("trash") : "🗑"}</button>
           </span>
-        </div>`).join("") : `<div class="d-empty">${groupArchived ? "没有归档的会话" : "还没有会话"}</div>`}
+        </div>`).join("") : (typeof emptyLine === "function" ? emptyLine(groupArchived ? "没有归档的会话" : "还没有会话", groupArchived ? "归档的会话会留在这里。" : "从群里发一句，就会出现在这里。") : `<div class="d-empty">${groupArchived ? "没有归档的会话" : "还没有会话"}</div>`)}
     </div>` : libraryHtml(library, g.id);
   panel.innerHTML = `
-    <button class="icon-btn d-close" title="关闭">✕</button>
-    <button class="icon-btn d-share" title="分享 / 导入 bot">⇪</button>
+    <button class="icon-btn d-close" title="关闭" aria-label="关闭">${typeof svgIcon === "function" ? svgIcon("close") : "✕"}</button>
     <div class="d-hero">
-      <div class="d-avatar">👥</div>
-      <div class="d-name gd-name" title="点击改群名">${esc(g.name)} <span class="gd-edit">✎</span></div>
+      <div class="d-avatar d-avatar-group">${typeof groupAvatarsHtml === "function" && members.length ? groupAvatarsHtml(members) : "群"}</div>
+      <div class="d-name gd-name" title="点击改群名">${esc(g.name)} <span class="gd-edit">${typeof svgIcon === "function" ? svgIcon("edit") : "✎"}</span></div>
+      <div class="d-status" data-st="${esc((typeof groupRelayOf === "function" && groupRelayOf(g.id)) ? (groupRelayOf(g.id).state === "paused" ? "held" : "running") : "idle")}">${esc((() => {
+        const relay = typeof groupRelayOf === "function" ? groupRelayOf(g.id) : null;
+        if (!relay) return typeof statusLabelOf === "function" ? statusLabelOf("idle") : "空闲";
+        const who = relay.speaker || "成员";
+        const lab = typeof statusLabelOf === "function" ? statusLabelOf(relay.state === "paused" ? "held" : "running") : "工作中";
+        return `${who} · ${lab}`;
+      })())}</div>
       <div class="d-role">${members.length} 位成员${st.goal ? ` · ${esc(st.goal.slice(0, 24))}${st.goal.length > 24 ? "…" : ""}` : ""}</div>
     </div>
     <div class="d-tabs">
@@ -540,7 +641,6 @@ async function renderGroupDetails(g) {
     </div>
     ${tabBody}`;
   panel.querySelector(".d-close").onclick = () => toggleDetails(false);
-  panel.querySelector(".d-share").onclick = (e) => { e.stopPropagation(); shareBotMenu(e.currentTarget, b); };
   panel.querySelectorAll(".d-tabs button").forEach((btn) => (btn.onclick = () => { groupTab = btn.dataset.tab; renderGroupDetails(g); }));
   panel.querySelector(".gd-name").onclick = async () => {
     const name = await askInput("群名", "", g.name);
@@ -558,7 +658,7 @@ async function renderGroupDetails(g) {
       return setMembers(ids);
     }
     if (btn?.hasAttribute("data-rm")) {
-      if (ids.length <= 1) return alert("群里至少要留一个成员");
+      if (ids.length <= 1) return inlineAlert("群里至少要留一个成员");
       if (!confirm(`把 ${botById(id)?.name ?? id} 移出群聊？`)) return;
       return setMembers(ids.filter((x) => x !== id));
     }
@@ -567,9 +667,9 @@ async function renderGroupDetails(g) {
   }));
   const add = panel.querySelector("#gm-add");
   if (add) add.onclick = async () => {
-    if (g.members.length >= 6) return alert("一个群最多 6 个成员");
+    if (g.members.length >= 6) return inlineAlert("一个群最多 6 个成员");
     try { await setMembers([...g.members, panel.querySelector("#gm-pick").value]); }
-    catch (e) { alert(e?.message || String(e)); }
+    catch (e) { inlineAlert(e?.message || String(e)); }
   };
   const exp = panel.querySelector("#g-export");
   if (exp) exp.onclick = () => exportSession(currentSession);
@@ -649,17 +749,6 @@ async function renderGroupDetails(g) {
   if (groupTab === "library") bindLibrary(panel, library, g.id);
 }
 
-function termFace(p) {
-  if (!p || p.phase === "exited") return { key: "off", label: p?.exitReason ? "没打开" : "已关掉" };
-  if (p.phase === "starting" && (p.exitReason || !p.pid)) return { key: "off", label: "没打开" };
-  const prog = p.program?.kind === "shell" || p.cli === "shell" ? "shell" : (p.cli || "agent");
-  if (p.phase === "starting") return { key: "run", label: `${prog}·打开中` };
-  if (p.posture === "composing") return { key: "wait", label: `${prog}·等送出` };
-  if (p.posture === "prompt") return { key: "idle", label: `${prog}·空闲` };
-  if (p.posture === "running" || p.phase === "busy") return { key: "run", label: `${prog}·正在跑` };
-  return { key: "idle", label: `${prog}·空闲` };
-}
-
 function botCodingDirs(b) {
   const out = [];
   const push = (raw) => {
@@ -676,7 +765,7 @@ function dirFace(cwd, presence, lives) {
   const pools = [presence, ...(presence?.others || []), ...(Array.isArray(lives) ? lives : [])];
   const hit = pools.find((p) => p && p.cwd === cwd && live(p));
   if (hit) return termFace(hit).label;
-  return "未打开";
+  return typeof statusLabelOf === "function" ? statusLabelOf("idle") : "空闲";
 }
 
 function emptyDetailsAdv() {
@@ -689,13 +778,12 @@ function emptyDetailsAdv() {
     codingCaps: {},
     presence: null,
     termLives: [],
-    watchSt: null,
     pending: true,
   };
 }
 
 async function fetchDetailsAdvanced(botId) {
-  const [grants, caps, cmd, cliPaths, termPaths, codingCaps, presence, termLives, watchSt] = await Promise.all([
+  const [grants, caps, cmd, cliPaths, termPaths, codingCaps, presence, termLives] = await Promise.all([
     api.consent.list(botId).catch(() => []),
     api.consent.caps().catch(() => []),
     api.consent.rules().catch(() => ({ rules: [], trusted: [], modes: {} })),
@@ -704,9 +792,8 @@ async function fetchDetailsAdvanced(botId) {
     api.providers.capabilities().catch(() => ({})),
     api.coding?.presence ? api.coding.presence(botId).catch(() => null) : Promise.resolve(null),
     api.coding?.list ? api.coding.list(botId).catch(() => []) : Promise.resolve([]),
-    api.systemWatch?.status ? api.systemWatch.status(botId).catch(() => null) : Promise.resolve(null),
   ]);
-  return { grants, caps, cmd, cliPaths, termPaths, codingCaps, presence, termLives, watchSt, pending: false };
+  return { grants, caps, cmd, cliPaths, termPaths, codingCaps, presence, termLives, pending: false };
 }
 
 async function renderDetails(b, opts = {}) {
@@ -730,16 +817,15 @@ async function renderDetails(b, opts = {}) {
   let codingCaps = {};
   let presence = null;
   let termLives = [];
-  let watchSt = null;
   let advPending = false;
   if (detailsTab === "info") {
     const hit = detailsAdvCache.botId === b.id && Date.now() - detailsAdvCache.at < DETAILS_ADV_TTL_MS ? detailsAdvCache.data : null;
     if (hit) {
-      ({ grants, caps, cmd, cliPaths, termPaths, codingCaps, presence, termLives, watchSt } = hit);
+      ({ grants, caps, cmd, cliPaths, termPaths, codingCaps, presence, termLives } = hit);
       advPending = !!hit.pending;
     } else {
       advPending = true;
-      ({ grants, caps, cmd, cliPaths, termPaths, codingCaps, presence, termLives, watchSt } = emptyDetailsAdv());
+      ({ grants, caps, cmd, cliPaths, termPaths, codingCaps, presence, termLives } = emptyDetailsAdv());
     }
   }
   const sessList = sessPage.sessions.filter((x) => !isB2b(x.id) || b2bAsker(x.id, b.id));
@@ -753,11 +839,11 @@ async function renderDetails(b, opts = {}) {
         <div class="c-main"><div class="c-title">${sessionTitle(x, b.id)}</div>
           <div class="c-sub">${esc(fmtTime(x.updatedAt))} · ${x.messageCount ?? 0} 条${x.summary ? " · 已压缩" : ""}</div></div>
         <span class="sess-ops">
-          <button title="重命名" data-op="rename">✎</button>
-          <button title="${showArchived ? "取消归档" : "归档"}" data-op="archive">${showArchived ? "↩" : "🗂"}</button>
-          <button title="删除" data-op="delete">🗑</button>
+          <button type="button" title="重命名" aria-label="重命名" data-op="rename">${typeof svgIcon === "function" ? svgIcon("edit") : "✎"}</button>
+          <button type="button" title="${showArchived ? "取消归档" : "归档"}" aria-label="${showArchived ? "取消归档" : "归档"}" data-op="archive">${typeof svgIcon === "function" ? svgIcon(showArchived ? "quote" : "archive") : (showArchived ? "↩" : "📦")}</button>
+          <button type="button" title="删除" aria-label="删除" data-op="delete">${typeof svgIcon === "function" ? svgIcon("trash") : "🗑"}</button>
         </span>
-      </div>`).join("") : `<div class="d-empty">${showArchived ? "没有归档的会话" : "还没有会话"}</div>`}`;
+      </div>`).join("") : (typeof emptyLine === "function" ? emptyLine(showArchived ? "没有归档的会话" : "还没有会话", showArchived ? "归档的会话会留在这里。" : "点下方「新会话」开始一段。") : `<div class="d-empty">${showArchived ? "没有归档的会话" : "还没有会话"}</div>`)}`;
   if (currentBot?.id !== b.id) return;
   panel.dataset.forBot = b.id;
   const bound = providers.find((p) => p.id === b.providerId);
@@ -787,19 +873,19 @@ async function renderDetails(b, opts = {}) {
         <label class="switch" title="${t.enabled ? "暂停" : "启用"}"><input type="checkbox" data-task-on="${esc(t.id)}" ${t.enabled ? "checked" : ""}/><span></span></label>
       </div>
       <div class="rc-ops">
-        <button type="button" data-rop="run" title="立即试跑">⚡ 试跑</button>
-        <button type="button" data-rop="hist" title="运行历史">📋</button>
-        <button type="button" data-rop="edit" title="编辑">✎</button>
+        <button type="button" data-rop="run" title="立即试跑">试跑</button>
+        <button type="button" data-rop="hist" title="运行历史">记录</button>
+        <button type="button" data-rop="edit" title="编辑">编辑</button>
         ${t.webhookToken
-          ? `<button type="button" data-rop="hook" title="查看 Webhook">🪝</button>`
+          ? `<button type="button" data-rop="hook" title="查看 Webhook">入站</button>`
           : `<button type="button" data-rop="hook" class="rc-hook-add" title="可选：开通入站 Webhook（默认没有）">＋ Webhook</button>`}
-        <button type="button" data-rop="del" title="删除">🗑</button>
+        <button type="button" data-rop="del" title="删除">删除</button>
       </div>
       <div class="routine-hist hidden" data-hist="${esc(t.id)}">${hist.length
         ? hist.map((h) => `<div class="hint">${esc(fmtTime(h.ranAt))} · ${esc(routineHistLabel(h))}</div>`).join("")
         : `<div class="hint">还没有运行记录</div>`}</div>
     </div>`;
-  }).join("") : `<div class="d-empty">还没有例行。对它说「每天 9 点…」，或点 ＋</div>`;
+  }).join("") : (typeof emptyLine === "function" ? emptyLine("还没有例行", "对它说「每天 9 点…」，或点右上角 ＋。") : "");
   const skillsHtml = botSkills.length ? botSkills.map((k) => {
     const on = k.owner
       ? !!k.enabled
@@ -809,23 +895,25 @@ async function renderDetails(b, opts = {}) {
           <div class="c-main"><div class="c-title">${esc(k.name)} <span class="tag">${k.owner ? "私有" : "共享"}</span></div><div class="c-sub" title="${esc(k.description)}">${esc(k.description)}</div></div>
           <label class="switch" title="${k.owner ? "启用" : "对本 bot 启用"}"><input type="checkbox" data-skill-on="${esc(k.key)}" ${on ? "checked" : ""}/><span></span></label>
         </div>`;
-  }).join("") : `<div class="d-empty">还没有技能</div>`;
+  }).join("") : (typeof emptyLine === "function" ? emptyLine("还没有技能", "装上的技能会列在这里。") : "");
   const dirRow = (cwd, looking) => {
     const parts = String(cwd).split("/").filter(Boolean);
     const name = parts[parts.length - 1] || cwd;
     const parent = parts.length > 1 ? parts[parts.length - 2] : "";
     const face = dirFace(cwd, presence, termLives);
-    const meta = looking ? (face === "未打开" ? "正在看" : `正在看 · ${face}`) : face;
-    return `<div class="dir-row ${looking ? "on" : ""}"><button type="button" class="dir-main" data-cwd="${esc(cwd)}" title="${esc(cwd)}"><span class="dir-name">${esc(name)}</span><span class="dir-meta"><span>${esc(parent)}</span><span>${esc(meta)}</span></span></button><span class="dir-ops">${face === "未打开" ? `<button type="button" data-dir-open="${esc(cwd)}">打开终端</button>` : `<button type="button" data-dir-show="${esc(cwd)}">看终端</button>`}${face !== "未打开" ? `<button type="button" data-dir-stop="${esc(cwd)}">结束</button>` : ""}<button type="button" data-dir-drop="${esc(cwd)}" title="从名单拿掉">×</button></span></div>`;
+    const idleLab = typeof statusLabelOf === "function" ? statusLabelOf("idle") : "空闲";
+    const closed = face === idleLab;
+    const meta = looking ? (closed ? "正在看" : `正在看 · ${face}`) : face;
+    return `<div class="dir-row ${looking ? "on" : ""}"><button type="button" class="dir-main" data-cwd="${esc(cwd)}" title="${esc(cwd)}"><span class="dir-name">${esc(name)}</span><span class="dir-meta"><span>${esc(parent)}</span><span>${esc(meta)}</span></span></button><span class="dir-ops">${closed ? `<button type="button" data-dir-open="${esc(cwd)}">打开终端</button>` : `<button type="button" data-dir-show="${esc(cwd)}">看终端</button>`}${closed ? "" : `<button type="button" data-dir-stop="${esc(cwd)}">结束</button>`}<button type="button" data-dir-drop="${esc(cwd)}" title="从名单拿掉">×</button></span></div>`;
   };
   const allDirs = botCodingDirs(b);
   const lookingCwd = b.agentCwd && allDirs.includes(b.agentCwd) ? b.agentCwd : allDirs[0];
   const otherDirs = allDirs.filter((cwd) => cwd !== lookingCwd);
   const dirsHtml = !allDirs.length
-    ? `<div class="d-empty">还没有目录。选一个之后，终端和派工都用它。</div>`
+    ? (typeof emptyLine === "function" ? emptyLine("还没有目录", "选一个之后，终端和派工都用它。") : "")
     : dirRow(lookingCwd, true) + (otherDirs.length ? `<details class="dir-more"><summary>其他 ${otherDirs.length} 个目录</summary>${otherDirs.map((cwd) => dirRow(cwd, false)).join("")}</details>` : "");
   const memHtml = mem.length ? mem.slice(-30).reverse().map((m) => `
-    <div class="d-card"><div class="c-main"><div class="c-title" title="${esc(m.content)}">${esc(m.content)}</div><div class="c-sub">${esc(MEMORY_KIND[m.kind] || m.kind)}${m.createdAt ? ` · ${esc(fmtTime(m.createdAt))}` : ""}</div></div></div>`).join("") : `<div class="d-empty">暂无记忆</div>`;
+    <div class="d-card"><div class="c-main"><div class="c-title" title="${esc(m.content)}">${esc(m.content)}</div><div class="c-sub">${esc(MEMORY_KIND[m.kind] || m.kind)}${m.createdAt ? ` · ${esc(fmtTime(m.createdAt))}` : ""}</div></div></div>`).join("") : (typeof emptyLine === "function" ? emptyLine("还没有记忆", "对它说「记住：…」，或在记忆页里添加。") : "");
   const infoMain = `
     <div class="d-sec"><h4>例行 <button class="list-add" id="d-routine-add" title="新建例行">＋</button></h4>${notifyBlocked ? NOTIFY_HINT() : ""}${routines}</div>
     <div class="d-sec"><h4>技能 <button class="list-add" id="d-skill-add" title="新建技能">＋</button></h4>${skillsHtml}</div>
@@ -834,21 +922,20 @@ async function renderDetails(b, opts = {}) {
         <label class="switch"><input type="checkbox" id="d-pet" ${b.petEnabled ? "checked" : ""}/><span></span></label></div>
     </div>
     <details class="d-adv" id="d-adv" ${detailsAdvanced ? "open" : ""}>
-      <summary class="d-adv-sum">高级<span class="d-adv-hint">模型 · 工程 · 监听 · 权限</span><span class="d-adv-caret">›</span></summary>
+      <summary class="d-adv-sum">高级<span class="d-adv-hint">模型 · 工程 · 权限</span><span class="d-adv-caret">›</span></summary>
       <div class="d-adv-body">
         <div class="d-sec d-guide">
-          <button type="button" class="guide-chip" data-guide="demo">🎬 教我一遍</button>
-          <button type="button" class="guide-chip" data-guide="connect">🔗 Connect</button>
-          <button type="button" class="guide-chip" data-guide="templates">📦 模板</button>
+          <button type="button" class="guide-chip" data-guide="demo">教我一遍</button>
+          <button type="button" class="guide-chip" data-guide="connect">Connect</button>
+          <button type="button" class="guide-chip" data-guide="templates">模板</button>
         </div>
         <div class="d-sec"><h4>对话</h4>
           <div class="d-kv">
-            <span title="聊天脑；改仓库靠下方派工 CLI">模型</span><span><select id="d-provider" class="skin-select" style="width:100%">${provOptions}</select></span>
+            <span title="聊天脑；改仓可用原生 fs.write，也可选下方派工 CLI">模型</span><span><select id="d-provider" class="skin-select" style="width:100%">${provOptions}</select></span>
             <span>深度思考</span><span><select id="d-reasoning" class="skin-select" style="width:100%">${[["auto", "复杂任务自动"], ["always", "每次都用"], ["off", "关闭"]].map(([v, l]) => `<option value="${v}" ${(b.reasoning ?? (b.isMaster ? "auto" : "off")) === v ? "selected" : ""}>${l}</option>`).join("")}</select></span>
             <span>人设</span><span>${esc(b.persona || "—")}</span>
           </div>
         </div>
-        ${advPending && !watchSt ? `<div class="d-sec" id="d-watch"><h4>系统监听</h4><div class="d-skel"><div class="d-skel-line"></div><div class="d-skel-line short"></div></div></div>` : watchSectionHtml(watchSt)}
         <div class="d-sec"><h4>工程与派工</h4>
           <div id="d-presence-card" class="dir-list">${dirsHtml}</div>
           <button type="button" class="ghost-btn dir-add" id="d-agent-pick">选择目录</button>
@@ -857,7 +944,7 @@ async function renderDetails(b, opts = {}) {
             ? Object.entries(codingCaps).map(([id, c]) => `<span class="mx-chip ${c?.ready ? "ok" : ""}" title="${esc(c?.bin || id)}${c?.account ? ` · ${c.account}` : ""}">${c?.ready ? "✓" : c?.installed ? "○" : "✕"} ${esc(id)}</span>`).join("")
             : `<span class="hint">${advPending ? "探测中…" : "未检测到 Coding CLI"}</span>`}</div>
           <div class="d-kv">
-            <span title="改仓库用；与上方对话模型无关">派工 CLI</span><span><select id="d-agent-cli" class="skin-select" style="width:100%"><option value="">自动</option>${Object.entries(codingCaps).filter(([, c]) => c?.ready).map(([id, c]) => `<option value="${esc(id)}" ${b.agentCli === id ? "selected" : ""}>${esc(c.label || id)}</option>`).join("")}${b.agentCli && !codingCaps[b.agentCli]?.ready ? `<option value="${esc(b.agentCli)}" selected>${esc(b.agentCli)}（未就绪）</option>` : ""}</select></span>
+            <span title="可选外包改仓；与上方对话模型无关">派工 CLI</span><span><select id="d-agent-cli" class="skin-select" style="width:100%"><option value="">自动</option>${Object.entries(codingCaps).filter(([, c]) => c?.ready).map(([id, c]) => `<option value="${esc(id)}" ${b.agentCli === id ? "selected" : ""}>${esc(c.label || id)}</option>`).join("")}${b.agentCli && !codingCaps[b.agentCli]?.ready ? `<option value="${esc(b.agentCli)}" selected>${esc(b.agentCli)}（未就绪）</option>` : ""}</select></span>
             <span>连续性</span><span><select id="d-agent-resume" class="skin-select" style="width:100%">${[["auto", "同 CLI 续会话"], ["always", "总是续"], ["once", "下次新开"]].map(([v, l]) => `<option value="${v}" ${(b.agentResume ?? "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></span>
           </div>
         </div>
@@ -872,12 +959,19 @@ async function renderDetails(b, opts = {}) {
       <button class="ghost-btn" id="d-export">导出</button>
     </div>`;
   panel.innerHTML = `
-    <button class="icon-btn d-close" title="关闭">✕</button>
-    <button class="icon-btn d-share" title="分享 / 导入 bot">⇪</button>
+    <button class="icon-btn d-close" title="关闭" aria-label="关闭">${typeof svgIcon === "function" ? svgIcon("close") : "✕"}</button>
+    <button class="icon-btn d-share" title="分享 / 导入 bot" aria-label="分享 / 导入 bot">${typeof svgIcon === "function" ? svgIcon("share") : "⇪"}</button>
     <div class="d-hero">
       <div class="d-avatar${isBusy(b.id) ? " busy" : ""}" data-av-bot="${esc(b.id)}" title="换头像">${avatarHtml(b)}</div>
-      <div class="d-name gd-name" title="点击改名">${esc(b.name)} <span class="gd-edit">✎</span></div>
-      <div class="d-role gd-name" title="点击改角色">${esc(b.role || "通用助手")} <span class="gd-edit">✎</span></div>
+      <div class="d-name gd-name" title="点击改名">${esc(b.name)} <span class="gd-edit">${typeof svgIcon === "function" ? svgIcon("edit") : "✎"}</span></div>
+      <div class="d-status" data-st="${esc((typeof displayStateOf === "function" ? displayStateOf(b.id) : null) || (typeof liveStatus !== "undefined" && liveStatus[b.id]?.state) || "idle")}">${esc((() => {
+        const state = (typeof displayStateOf === "function" ? displayStateOf(b.id) : null)
+          || (typeof liveStatus !== "undefined" ? liveStatus[b.id]?.state : null)
+          || "idle";
+        const lab = typeof statusLabelOf === "function" ? statusLabelOf(state) : "";
+        return lab || (typeof statusLabelOf === "function" ? statusLabelOf("idle") : "空闲");
+      })())}</div>
+      <div class="d-role gd-name" title="点击改角色">${esc(b.role || "通用助手")} <span class="gd-edit">${typeof svgIcon === "function" ? svgIcon("edit") : "✎"}</span></div>
       <div class="d-actions d-hero-actions">
         <button class="ghost-btn" id="d-persona">生成形象</button>
         <button class="ghost-btn" id="d-avatar-pick" title="换形状头像">换头像</button>
@@ -904,7 +998,7 @@ async function renderDetails(b, opts = {}) {
       await api.bots.update(b.id, { name: name.trim() });
       await refreshBots();
       if (currentBot) renderDetails(currentBot);
-    } catch (err) { alert(err?.message || String(err)); }
+    } catch (err) { inlineAlert(err?.message || String(err)); }
   };
   const roleEl = panel.querySelector(".d-role");
   if (roleEl) roleEl.onclick = async () => {
@@ -927,7 +1021,7 @@ async function renderDetails(b, opts = {}) {
       const op = btn.dataset.rop;
       if (op === "run") {
         btn.textContent = "…";
-        try { await api.tasks.runNow(id); } catch (err) { alert(errText(err)); }
+        try { await api.tasks.runNow(id); } catch (err) { inlineAlert(errText(err)); }
         // runNow 已后台执行；稍后再刷一次看结果
         if (currentBot) renderDetails(currentBot);
         return;
@@ -960,7 +1054,6 @@ async function renderDetails(b, opts = {}) {
     detailsAdvanced = adv.open;
     try { localStorage.setItem("harness.detailsAdvanced", detailsAdvanced ? "1" : "0"); } catch {}
   });
-  bindWatchSection(panel, b, watchSt);
   panel.querySelectorAll("[data-guide]").forEach((el) => (el.onclick = () => {
     const g = el.dataset.guide;
     if (g === "demo") startDemoTeach(b);
@@ -971,7 +1064,11 @@ async function renderDetails(b, opts = {}) {
   const pet = panel.querySelector("#d-pet");
   if (pet) pet.onchange = async () => { await api.bots.setPet(b.id, pet.checked); await refreshBots(); if (currentBot) renderDetails(currentBot); };
   const provSel = panel.querySelector("#d-provider");
-  if (provSel) provSel.onchange = async () => { await api.bots.update(b.id, { providerId: provSel.value }); await refreshBots(); };
+  if (provSel) provSel.onchange = async () => {
+    await api.bots.update(b.id, { providerId: provSel.value });
+    await refreshBots();
+    if (typeof refreshThreadChrome === "function") refreshThreadChrome();
+  };
   const reasonSel = panel.querySelector("#d-reasoning");
   if (reasonSel) reasonSel.onchange = async () => { await api.bots.update(b.id, { reasoning: reasonSel.value }); await refreshBots(); };
   const addAgentDir = async () => {
@@ -1112,73 +1209,4 @@ async function renderDetails(b, opts = {}) {
       renderDetails(b, { skipAdvFetch: true });
     });
   }
-}
-
-/** bot 详情：系统监听名单（紧凑，不刷全机） */
-function watchSectionHtml(st) {
-  if (!api.systemWatch) {
-    return `<div class="d-sec" id="d-watch"><h4>系统监听</h4><div class="d-empty">需重建壳后可用</div></div>`;
-  }
-  const watch = st?.watch || { enabled: true, apps: [] };
-  const apps = st?.apps || [];
-  const front = st?.front || {};
-  const frontName = front.identity?.label || front.name || "";
-  const disk = (st?.disk || [])[0];
-  const statusLine = st?.summary || (watch.enabled ? (watch.apps.length ? "…" : "未选 App") : "监听已关");
-  const rows = apps.length
-    ? apps.map((a) => {
-        const id = { ...(a.identity || {}), iconDataUrl: a.iconDataUrl || a.identity?.iconDataUrl, label: a.name };
-        return `<div class="sw-row ${a.running ? "live" : ""}">
-          ${typeof soLogo === "function" ? soLogo(id, 24) : `<span class="so-logo so-logo-24">${esc((a.name || "?").slice(0, 2))}</span>`}
-          <div class="sw-main">
-            <div class="sw-name">${esc(a.name)}</div>
-            <div class="sw-meta">${a.running ? `在跑 · ${Number(a.cpu || 0).toFixed(1)}% · ${a.rssMb || 0} MB` : "未运行"}</div>
-          </div>
-          <button type="button" class="sw-x" data-sw-drop="${esc(a.name)}" title="移出名单">×</button>
-        </div>`;
-      }).join("")
-    : `<div class="d-empty">${watch.enabled ? "点「选择 App」加入名单" : "监听已关闭"}</div>`;
-  const frontBit = frontName
-    ? `<div class="sw-stat">${typeof soLogo === "function" ? soLogo({ ...(front.identity || {}), iconDataUrl: front.iconDataUrl || front.identity?.iconDataUrl }, 18) : ""}<span>前台 ${esc(frontName)}</span></div>`
-    : "";
-  const diskBit = disk
-    ? `<div class="sw-stat"><span>磁盘 ${esc(disk.mount)} ${disk.usedPct}%</span></div>`
-    : "";
-  return `
-    <div class="d-sec" id="d-watch">
-      <h4>系统监听 <span class="sw-sum">${esc(statusLine)}</span>
-        <label class="switch" title="${watch.enabled ? "关闭监听" : "开启监听"}"><input type="checkbox" id="d-watch-on" ${watch.enabled ? "checked" : ""}/><span></span></label>
-      </h4>
-      <div class="hint">名单内 App 才进 sys.observe，不刷全机。</div>
-      <div class="sw-stats">${frontBit}${diskBit}</div>
-      <div class="sw-list">${rows}</div>
-      <div class="sw-actions">
-        <button type="button" class="ghost-btn" id="d-watch-add">＋ 选择 App</button>
-        <button type="button" class="ghost-btn" id="d-watch-refresh" title="刷新状态">刷新</button>
-      </div>
-    </div>`;
-}
-
-function bindWatchSection(panel, b, st) {
-  if (!api.systemWatch || detailsTab !== "info") return;
-  const on = panel.querySelector("#d-watch-on");
-  if (on) on.onchange = async () => {
-    await api.systemWatch.set(b.id, { enabled: on.checked });
-    if (typeof refreshWatchChip === "function") refreshWatchChip();
-    if (currentBot?.id === b.id) renderDetails(currentBot);
-  };
-  panel.querySelector("#d-watch-add")?.addEventListener("click", () => {
-    if (typeof pickWatchAppsFlow === "function") pickWatchAppsFlow(b.id);
-  });
-  panel.querySelector("#d-watch-refresh")?.addEventListener("click", () => {
-    if (currentBot?.id === b.id) renderDetails(currentBot);
-  });
-  panel.querySelectorAll("[data-sw-drop]").forEach((btn) => (btn.onclick = async () => {
-    const name = btn.dataset.swDrop;
-    const apps = (st?.watch?.apps || []).filter((x) => x !== name);
-    await api.systemWatch.set(b.id, { apps });
-    if (typeof refreshWatchChip === "function") refreshWatchChip();
-    if (currentBot?.id === b.id) renderDetails(currentBot);
-  }));
-  if (typeof refreshWatchChip === "function") refreshWatchChip(st);
 }

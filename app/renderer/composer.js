@@ -2,12 +2,13 @@
 // ---- 输入框：自适应高度、添加图片、回到底部 ----
 const inputEl = $("#input");
 inputEl.addEventListener("input", () => {
+  if (typeof clearInlineError === "function") clearInlineError("dock");
   // 忙时更新按钮 title（有字=停止并插话；空=仅停止）；外观始终 ■
   if (typeof pending !== "undefined" && pending.has(currentSession)) setSending();
   fitComposerInput();
 });
 $("#attach-btn").onclick = async () => {
-  const blocks = await api.files.pick().catch((e) => { alert(errText(e)); return []; });
+  const blocks = await api.files.pick().catch((e) => { inlineAlert(errText(e)); return []; });
   blocks.forEach((b) => pendingAtt.push(b));
   renderPending();
 };
@@ -21,18 +22,51 @@ $("#scroll-down").onclick = () => msgBox.scrollTo({ top: msgBox.scrollHeight, be
 // ---- 左栏：搜索开关、工具与设置菜单 ----
 $("#search-toggle").onclick = () => {
   const box = $("#search-box");
-  box.classList.toggle("hidden");
-  if (!box.classList.contains("hidden")) $("#search-input").focus();
+  const show = box.classList.contains("hidden");
+  if (typeof setPaneHidden === "function") setPaneHidden(box, !show);
+  else box.classList.toggle("hidden");
+  if (show) $("#search-input").focus();
 };
-$("#more-btn").onclick = (e) => { e.stopPropagation(); $("#more-menu").classList.toggle("hidden"); };
-$("#more-menu").addEventListener("click", () => $("#more-menu").classList.add("hidden"));
-document.addEventListener("click", (e) => { if (!e.target.closest(".side-foot")) $("#more-menu").classList.add("hidden"); });
+$("#more-btn").onclick = (e) => {
+  e.stopPropagation();
+  const menu = $("#more-menu");
+  const show = menu.classList.contains("hidden");
+  if (typeof setPaneHidden === "function") setPaneHidden(menu, !show);
+  else menu.classList.toggle("hidden");
+  if (show && typeof focusMenu === "function") focusMenu(menu);
+};
+$("#more-adv-toggle")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const body = $("#more-adv-body");
+  const btn = $("#more-adv-toggle");
+  if (!body || !btn) return;
+  const open = body.classList.toggle("hidden") === false;
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+  btn.textContent = open ? "高级 ▴" : "高级 ▾";
+});
+$("#more-menu").addEventListener("click", (e) => {
+  if (e.target.closest(".menu-group-toggle")) return;
+  if (e.target.closest("button[role='menuitem'], #about-btn")) {
+    if (typeof setPaneHidden === "function") setPaneHidden($("#more-menu"), true);
+    else $("#more-menu").classList.add("hidden");
+  }
+});
+document.addEventListener("click", (e) => {
+  if (e.target.closest(".side-foot")) return;
+  const menu = $("#more-menu");
+  if (!menu || menu.classList.contains("hidden")) return;
+  if (typeof setPaneHidden === "function") setPaneHidden(menu, true);
+  else menu.classList.add("hidden");
+});
 setInterval(() => { if (!document.hidden && !pending.size) refreshBots(); }, 15_000);
 
 // ---- @ 提及：Bot / 群 / 例行 / Connect ----
 const mentionPop = document.createElement("div");
 mentionPop.id = "mention-pop";
 mentionPop.className = "hidden";
+mentionPop.setAttribute("role", "listbox");
+mentionPop.setAttribute("aria-label", "提及");
+mentionPop.setAttribute("aria-hidden", "true");
 $("#composer").appendChild(mentionPop);
 let mentionItems = [], mentionIdx = 0;
 let mentionCache = { routines: [], at: 0 };
@@ -44,6 +78,11 @@ async function refreshMentionCache() {
   mentionCache = { routines, at: Date.now() };
 }
 
+function setMentionHidden(hidden) {
+  if (typeof setPaneHidden === "function") setPaneHidden(mentionPop, !!hidden);
+  else mentionPop.classList.toggle("hidden", !!hidden);
+}
+
 function mentionQuery() {
   const upto = inputEl.value.slice(0, inputEl.selectionStart);
   const m = upto.match(/(?:^|\s)@([^\s@]*)$/);
@@ -52,7 +91,7 @@ function mentionQuery() {
 
 function updateMention() {
   const q = mentionQuery();
-  if (q === null) return mentionPop.classList.add("hidden");
+  if (q === null) return setMentionHidden(true);
   const ql = q.toLowerCase();
   const items = [];
   for (const b of bots) {
@@ -62,34 +101,34 @@ function updateMention() {
   }
   for (const g of (typeof groupList !== "undefined" ? groupList : [])) {
     if (!g.name.toLowerCase().includes(ql)) continue;
-    items.push({ kind: "group", id: g.id, name: g.name, sub: "群聊", insert: `@群:${g.name} `, icon: "👥" });
+    items.push({ kind: "group", id: g.id, name: g.name, sub: "群聊", insert: `@群:${g.name} `, icon: "群" });
   }
   for (const t of mentionCache.routines || []) {
     if (!t.name.toLowerCase().includes(ql) && !`例行${t.name}`.includes(ql)) continue;
-    items.push({ kind: "routine", id: t.id, name: t.name, sub: `例行 · ${routineWhen(t)}`, insert: `@例行:${t.name} `, icon: "⏰" });
+    items.push({ kind: "routine", id: t.id, name: t.name, sub: `例行 · ${routineWhen(t)}`, icon: "例", insert: `@例行:${t.name} ` });
   }
   const apps = [
-    { name: "Connect", sub: "云密钥 / Webhook / MCP", insert: "@Connect ", open: () => vaultFlow() },
-    { name: "例行", sub: "定时与试跑", insert: "@例行 ", open: () => tasksFlow() },
-    { name: "模板", sub: "本地技能 / bot 模板", insert: "@模板 ", open: () => templatesBrowseFlow(currentBot) },
+    { name: "Connect", sub: "云密钥 / Webhook / MCP", insert: "@Connect ", icon: "连", open: () => vaultFlow() },
+    { name: "例行", sub: "定时与试跑", insert: "@例行 ", icon: "例", open: () => tasksFlow() },
+    { name: "模板", sub: "本地技能 / bot 模板", insert: "@模板 ", icon: "板", open: () => templatesBrowseFlow(currentBot) },
   ];
   for (const a of apps) {
     if (!a.name.toLowerCase().includes(ql) && !ql.includes(a.name.toLowerCase().slice(0, 2))) continue;
-    items.push({ kind: "app", id: a.name, name: a.name, sub: a.sub, insert: a.insert, icon: "🔗", open: a.open });
+    items.push({ kind: "app", id: a.name, name: a.name, sub: a.sub, insert: a.insert, icon: a.icon, open: a.open });
   }
   mentionItems = items.slice(0, 10);
-  if (!mentionItems.length) return mentionPop.classList.add("hidden");
+  if (!mentionItems.length) return setMentionHidden(true);
   mentionIdx = Math.min(mentionIdx, mentionItems.length - 1);
   const head = "Bot · 群 · 例行 · Connect";
   mentionPop.innerHTML = `<div class="mp-head">${head}</div>` + mentionItems.map((it, i) => `
-    <div class="mp-item ${i === mentionIdx ? "on" : ""}" data-i="${i}">
+    <div class="mp-item ${i === mentionIdx ? "on" : ""}" role="option" data-i="${i}">
       <span class="bot-avatar" style="width:24px;height:24px;font-size:13px">${it.icon}</span>
       <span class="mp-name">${esc(it.name)}</span><span class="mp-role">${esc(it.sub)}</span>
     </div>`).join("");
   mentionPop.querySelectorAll(".mp-item").forEach((el) => {
     el.onmousedown = (e) => { e.preventDefault(); pickMention(Number(el.dataset.i)); };
   });
-  mentionPop.classList.remove("hidden");
+  setMentionHidden(false);
   const stale = Date.now() - mentionCache.at >= 8_000;
   if (stale) {
     void refreshMentionCache().then(() => {
@@ -122,7 +161,7 @@ function pickMention(i) {
   const upto = inputEl.value.slice(0, pos).replace(/@([^\s@]*)$/, it.insert);
   setComposerInput(upto + inputEl.value.slice(pos), { focus: true });
   inputEl.selectionStart = inputEl.selectionEnd = upto.length;
-  mentionPop.classList.add("hidden");
+  setMentionHidden(true);
   if (it.kind === "app" && typeof it.open === "function") it.open();
   if (it.kind === "routine") {
     const t = mentionCache.routines.find((x) => x.id === it.id);
@@ -134,10 +173,28 @@ function pickMention(i) {
   }
 }
 
-inputEl.addEventListener("input", () => { mentionIdx = 0; updateMention(); });
-inputEl.addEventListener("click", updateMention);
-inputEl.addEventListener("blur", () => setTimeout(() => mentionPop.classList.add("hidden"), 120));
+inputEl.addEventListener("input", () => { mentionIdx = 0; updateMention(); slashIdx = 0; updateSlash(); });
+inputEl.addEventListener("click", () => { updateMention(); updateSlash(); });
+inputEl.addEventListener("blur", () => setTimeout(() => { setMentionHidden(true); setSlashHidden(true); }, 120));
 inputEl.addEventListener("keydown", (e) => {
+  if (!slashPop.classList.contains("hidden")) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      slashIdx = (slashIdx + (e.key === "ArrowDown" ? 1 : -1) + slashMatches.length) % slashMatches.length;
+      updateSlash();
+      return;
+    } else if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      pickSlash(slashIdx);
+      return;
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setSlashHidden(true);
+      return;
+    }
+  }
   if (mentionPop.classList.contains("hidden")) return;
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
@@ -148,9 +205,173 @@ inputEl.addEventListener("keydown", (e) => {
     e.stopImmediatePropagation();
     pickMention(mentionIdx);
   } else if (e.key === "Escape") {
-    mentionPop.classList.add("hidden");
+    e.preventDefault();
+    e.stopPropagation();
+    setMentionHidden(true);
   }
 }, true);
+
+// ---- / 快捷斜杠指令面板 ----
+const slashPop = document.createElement("div");
+slashPop.id = "slash-pop";
+slashPop.className = "hidden";
+slashPop.setAttribute("role", "listbox");
+slashPop.setAttribute("aria-label", "快捷指令");
+slashPop.setAttribute("aria-hidden", "true");
+$("#composer").appendChild(slashPop);
+let slashMatches = [], slashIdx = 0;
+
+function setSlashHidden(hidden) {
+  if (typeof setPaneHidden === "function") setPaneHidden(slashPop, !!hidden);
+  else slashPop.classList.toggle("hidden", !!hidden);
+}
+
+function slashQuery() {
+  const val = inputEl.value;
+  if (!val.startsWith("/")) return null;
+  const pos = inputEl.selectionStart ?? val.length;
+  const head = val.slice(0, pos);
+  if (/\s/.test(head)) return null;
+  return head.slice(1).toLowerCase();
+}
+
+function getSlashCommands() {
+  const toast = (msg, tone) => { if (typeof studioToast === "function") studioToast(msg, tone); };
+  const cmds = [
+    {
+      cmd: "/think",
+      label: "深度思考",
+      sub: thinkMode ? "当前已开启 · 点击关闭" : "先推理再回答，过程可展开",
+      icon: "brain",
+      run: () => {
+        thinkMode = !thinkMode;
+        localStorage.setItem("harness.think", thinkMode ? "1" : "0");
+        renderComposerTools();
+        toast(thinkMode ? "已开启深度思考" : "已关闭深度思考", "ok");
+      },
+    },
+    {
+      cmd: "/auto",
+      label: "自动放行安全项",
+      sub: "本线程权限设为「自动」",
+      icon: "shield",
+      run: () => { void setThreadPerm("auto"); },
+    },
+    {
+      cmd: "/ask",
+      label: "每次执行前询问",
+      sub: "本线程权限设为「询问」",
+      icon: "shield",
+      run: () => { void setThreadPerm("ask"); },
+    },
+    {
+      cmd: "/always",
+      label: "几乎全部放行",
+      sub: "本线程权限设为「放行」",
+      icon: "shield",
+      run: () => { void setThreadPerm("always"); },
+    },
+    {
+      cmd: "/compact",
+      label: "压缩当前上下文",
+      sub: "把早期对话提炼为摘要，释放上下文窗口",
+      icon: "archive",
+      run: () => { void runCompactSession(); },
+    },
+    {
+      cmd: "/new",
+      label: "新开会话线程",
+      sub: "为当前 Bot 开启一条全新对话 (⌘N)",
+      icon: "plus",
+      run: () => {
+        if (typeof newThreadForCurrentBot === "function") {
+          void newThreadForCurrentBot();
+          toast("已开启新会话线程", "ok");
+        }
+      },
+    },
+    {
+      cmd: "/browser",
+      label: "切换内置浏览器",
+      sub: "打开或收起 Bot 浏览器面板",
+      icon: "globe",
+      run: () => { document.getElementById("bb-toggle")?.click(); },
+    },
+    {
+      cmd: "/kb",
+      label: "本地知识库（RAG）",
+      sub: "添加或检索本地文档/笔记/代码目录",
+      icon: "archive",
+      run: () => { if (typeof kbFlow === "function") kbFlow(); },
+    },
+    {
+      cmd: "/meeting",
+      label: "会议录音转写与纪要",
+      sub: "导入音频自动转写，一键生成结构化会议纪要与待办分派",
+      icon: "speak",
+      run: () => { void meetingMinutesFlow(); },
+    },
+    {
+      cmd: "/channels",
+      label: "远程消息桥接（手机遥控）",
+      sub: "接入 Telegram / 飞书 / 企业微信 / Slack 双向收发",
+      icon: "radio",
+      run: () => { if (typeof channelsFlow === "function") channelsFlow(); },
+    },
+    {
+      cmd: "/models",
+      label: "模型与供应商设置",
+      sub: "管理模型、Coding CLI 与联网搜索源",
+      icon: "sliders",
+      run: () => { if (typeof modelsFlow === "function") modelsFlow(); },
+    },
+    {
+      cmd: "/theme",
+      label: "切换外观主题",
+      sub: "跟随系统 / 暖纸浅色 / 曜石深色 (⌘⇧D)",
+      icon: "sun",
+      run: () => { if (typeof cycleTheme === "function") cycleTheme(); },
+    },
+    {
+      cmd: "/details",
+      label: "切换右侧详情",
+      sub: "查看记忆、线程与工具配置 (⌘/)",
+      icon: "command",
+      run: () => { if (typeof toggleDetails === "function") toggleDetails(); },
+    },
+  ];
+  return cmds;
+}
+
+function updateSlash() {
+  const q = slashQuery();
+  if (q === null) return setSlashHidden(true);
+  const all = getSlashCommands();
+  slashMatches = all.filter((c) => c.cmd.slice(1).includes(q) || c.label.toLowerCase().includes(q));
+  if (!slashMatches.length) return setSlashHidden(true);
+  slashIdx = Math.min(slashIdx, slashMatches.length - 1);
+  const icoFn = typeof svgIcon === "function" ? svgIcon : () => "/";
+  slashPop.innerHTML = `<div class="sp-head">快捷指令 · Enter 执行</div>` + slashMatches.map((c, i) => `
+    <div class="sp-item ${i === slashIdx ? "on" : ""}" role="option" data-i="${i}">
+      <span class="sp-ico">${icoFn(c.icon)}</span>
+      <span class="sp-cmd">${esc(c.cmd)}</span>
+      <span class="sp-label">${esc(c.label)}</span>
+      <span class="sp-sub">${esc(c.sub)}</span>
+    </div>`).join("");
+  slashPop.querySelectorAll(".sp-item").forEach((el) => {
+    el.onmousedown = (e) => { e.preventDefault(); pickSlash(Number(el.dataset.i)); };
+  });
+  setMentionHidden(true);
+  setSlashHidden(false);
+}
+
+function pickSlash(i) {
+  const item = slashMatches[i];
+  if (!item) return;
+  setComposerInput("", { focus: true });
+  setSlashHidden(true);
+  item.run();
+}
 
 // ---- 后台消息实时上屏（定时任务、bot 间问答、被 @ 回复）；进行中的轮次由 send() 结束时整体刷新 ----
 let previewTimer = null;
@@ -191,6 +412,7 @@ api.onNewMessage((m) => {
   }
   clearTimeout(previewTimer);
   previewTimer = setTimeout(refreshBots, 400);
+  if (typeof refreshContextMeter === "function") void refreshContextMeter();
 });
 
 // ---- 成员状态实时更新（主控分派时能看到谁在忙） ----
@@ -206,36 +428,90 @@ api.onStatus((st) => {
 let recorder = null;
 async function voiceConfigFlow() {
   const cur = await api.voice.config();
+  const curTts = await api.voice.ttsConfig?.().catch(() => null);
   const voices = speechSynthesis.getVoices()
     .filter((v) => /^(zh|en)/i.test(v.lang) && !NOVELTY_VOICES.test(v.name))
     .sort((a, b) => Number(/^zh/i.test(b.lang)) - Number(/^zh/i.test(a.lang)));
   const savedVoice = localStorage.getItem("harness.ttsVoice") || "";
   const rate = Number(localStorage.getItem("harness.ttsRate") || 1.05);
-  const modal = openModal(`
-    <h2>🎙 语音</h2>
-    <div class="hint">语音输入要把录音发给任意 OpenAI 兼容的 <code>/audio/transcriptions</code>（Whisper、SenseVoice、各家中转均可）。不想配的话，在输入框按两下 Fn 可用 macOS 听写。</div>
-    <div class="kv">
-      <label>识别接口</label><input id="v-url" value="${esc(cur?.baseUrl || "")}" placeholder="https://你的中转或官方/v1" />
-      <label>识别模型</label><input id="v-model" value="${esc(cur?.model || "")}" placeholder="如 whisper-1 / SenseVoiceSmall" />
-      <label>API Key</label><input id="v-key" type="password" placeholder="${cur?.apiKey ? "已保存，留空不修改" : "sk-..."}" />
-      <label>朗读声音</label><select id="v-voice"><option value="">自动（按内容选中文 / 英文）</option>${voices.map((v) => `<option value="${esc(v.name)}" ${v.name === savedVoice ? "selected" : ""}>${esc(v.name)} · ${esc(v.lang)}</option>`).join("")}</select>
-      <label>朗读语速</label><span class="v-rate"><input id="v-rate" type="range" min="0.7" max="1.8" step="0.05" value="${rate}" /><em>${rate.toFixed(2)}×</em><button class="ghost-btn" id="v-try">试听</button></span>
+  const ico = typeof svgIcon === "function" ? svgIcon("speak") : "声";
+  const modal = sheet({
+    icon: ico,
+    title: "语音与会议转写",
+    sub: "支持语音识别（STT）、拟真流式朗读（TTS）与会议录音转写；未配云接口时自动回退系统听写与系统语音。",
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  body.innerHTML = `
+    <div class="d-sec mx-form">
+      <h4>语音识别（STT · 麦克风 & 会议录音）
+        <button class="ghost-btn" id="v-meeting-go" type="button">会议录音转写 ↗</button>
+      </h4>
+      <div class="mx-grid">
+        <label>识别接口</label><input id="v-url" value="${esc(cur?.baseUrl || "")}" placeholder="https://api.siliconflow.cn/v1 或 OpenAI 兼容地址" />
+        <label>识别模型</label><input id="v-model" value="${esc(cur?.model || "")}" placeholder="如 FunAudioLLM/SenseVoiceSmall 或 whisper-1" />
+        <label>识别密钥</label><input id="v-key" type="password" placeholder="${cur?.apiKey ? "已保存，留空不修改" : "sk-..."}" />
+      </div>
     </div>
-    <div class="actions"><button class="ghost-btn" id="v-cancel">取消</button><button class="primary-btn" id="v-save">保存</button></div>`);
+    <div class="d-sec mx-form">
+      <h4>拟真流式语音合成（TTS · 可选）</h4>
+      <div class="mx-grid">
+        <label>合成接口</label><input id="vt-url" value="${esc(curTts?.baseUrl || "")}" placeholder="可选：OpenAI / SiliconFlow / 本地 Kokoro / Edge-TTS 兼容 /v1" />
+        <label>合成模型</label><input id="vt-model" value="${esc(curTts?.model || "")}" placeholder="tts-1 / FunAudioLLM/CosyVoice2-0.5B" />
+        <label>音色名称</label><input id="vt-voice" value="${esc(curTts?.voice || "")}" placeholder="alloy / nova / FunAudioLLM/CosyVoice2-0.5B:alex" />
+        <label>合成密钥</label><input id="vt-key" type="password" placeholder="${curTts?.apiKey ? "已保存，留空不修改" : "本地接口可留空"}" />
+      </div>
+      <div class="hint">留空则无缝使用下方系统语音按句流式播报，随时点击或说话可打断。</div>
+    </div>
+    <div class="d-sec mx-form">
+      <h4>系统兜底朗读</h4>
+      <div class="mx-grid">
+        <label>系统音色</label><select id="v-voice" class="skin-select"><option value="">自动（按内容选中文 / 英文）</option>${voices.map((v) => `<option value="${esc(v.name)}" ${v.name === savedVoice ? "selected" : ""}>${esc(v.name)} · ${esc(v.lang)}</option>`).join("")}</select>
+        <label>朗读语速</label><span class="v-rate"><input id="v-rate" type="range" min="0.7" max="1.8" step="0.05" value="${rate}" /><em>${rate.toFixed(2)}×</em><button class="ghost-btn" id="v-try" type="button">试听</button></span>
+      </div>
+    </div>
+    <div class="actions"><button class="ghost-btn" id="v-cancel" type="button">取消</button><button class="primary-btn" id="v-save" type="button">保存</button></div>`;
   const $m = (s) => modal.querySelector(s);
+  $m("#v-meeting-go")?.addEventListener("click", () => { closeModal(); void meetingMinutesFlow(); });
   $m("#v-rate").oninput = () => ($m(".v-rate em").textContent = `${Number($m("#v-rate").value).toFixed(2)}×`);
   $m("#v-try").onclick = () => {
     localStorage.setItem("harness.ttsVoice", $m("#v-voice").value);
     localStorage.setItem("harness.ttsRate", $m("#v-rate").value);
-    speak("你好，我是你的助手。这是朗读效果试听。");
+    speak("你好，我是你的助手。这是流式朗读效果试听。");
   };
   return new Promise((resolve) => {
     $m("#v-cancel").onclick = () => { closeModal(); resolve(false); };
     $m("#v-save").onclick = async () => {
+      const baseUrl = $m("#v-url").value.trim();
+      const model = $m("#v-model").value.trim();
+      const key = $m("#v-key").value.trim();
+      const wantsRemote = !!(baseUrl || model || key);
+      if (wantsRemote && !baseUrl) return inlineAlert("填写识别接口");
+      if (wantsRemote && !model) return inlineAlert("填写识别模型");
+      if (wantsRemote && !key && !cur?.apiKey) return inlineAlert("填写识别密钥");
       localStorage.setItem("harness.ttsVoice", $m("#v-voice").value);
       localStorage.setItem("harness.ttsRate", $m("#v-rate").value);
-      const key = $m("#v-key").value.trim();
-      if (key || cur?.apiKey) await api.voice.config({ baseUrl: $m("#v-url").value.trim(), model: $m("#v-model").value.trim(), apiKey: key || "__keep__" });
+      if (wantsRemote) {
+        try {
+          await api.voice.config({ baseUrl, model, apiKey: key || "__keep__" });
+        } catch (e) {
+          inlineAlert(errText(e));
+          return;
+        }
+      }
+      if (api.voice.ttsConfig) {
+        const tUrl = $m("#vt-url").value.trim();
+        const tModel = $m("#vt-model").value.trim();
+        const tVoice = $m("#vt-voice").value.trim();
+        const tKey = $m("#vt-key").value.trim();
+        try {
+          await api.voice.ttsConfig({ baseUrl: tUrl, model: tModel || "tts-1", voice: tVoice || "alloy", apiKey: tKey || (curTts?.apiKey ? "__keep__" : "") });
+        } catch (e) {
+          inlineAlert(errText(e));
+          return;
+        }
+      }
+      if (typeof studioToast === "function") studioToast("语音与朗读配置已保存", "ok");
       closeModal();
       resolve(!!(key || cur?.apiKey));
     };
@@ -245,35 +521,46 @@ async function voiceConfigFlow() {
 async function envFlow() {
   const [entries, secretList] = await Promise.all([api.env.list(), api.secrets.list()]);
   const scopeOf = (e) => (e.botId ? `仅 ${e.botName || "已删除的 bot"}` : "所有 bot 共用");
-  const modal = openModal(`
-    <h2>🧩 环境配置</h2>
-    <div class="hint">bot 帮你配置过的东西都存在这里，重启后还在，每次对话 bot 都会看到这份清单，不会重复问你要。普通配置会在 bot 执行命令时作为环境变量注入；密钥加密保存在本机钥匙串，bot 看不到真值。</div>
+  const modal = sheet({
+    icon: "配",
+    title: "环境配置",
+    sub: "普通配置会在执行命令时注入。密钥加密留在本机，bot 看不到真值。",
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  body.innerHTML = `
     <div class="d-sec"><h4>环境变量</h4>
-      ${entries.length ? entries.map((e) => `<div class="d-card"><div class="c-main"><div class="c-title">${esc(e.label || e.key)}</div><div class="c-sub">${esc(e.key)}=${esc(e.value)} · ${esc(scopeOf(e))}${e.note ? ` · ${esc(e.note)}` : ""}</div></div><button class="ghost-btn" data-env-del="${esc(e.key)}" data-env-bot="${esc(e.botId || "")}">删除</button></div>`).join("") : `<div class="hint">还没有</div>`}
+      ${entries.length ? entries.map((e) => `<div class="d-card"><div class="c-main"><div class="c-title">${esc(e.label || e.key)}</div><div class="c-sub">${esc(e.key)}=${esc(e.value)} · ${esc(scopeOf(e))}${e.note ? ` · ${esc(e.note)}` : ""}</div></div><button class="ghost-btn" type="button" data-env-del="${esc(e.key)}" data-env-bot="${esc(e.botId || "")}">删除</button></div>`).join("") : emptyHtml("还没有环境变量", "添加后，bot 执行命令时会带上这些变量。")}
       <div class="kv">
         <label>变量名</label><input id="env-key" placeholder="如 FEISHU_APP_ID" />
         <label>值</label><input id="env-value" />
         <label>名称</label><input id="env-label" placeholder="可选，如 飞书应用 ID" />
       </div>
-      <div class="actions"><button class="primary-btn" id="env-add">添加 / 更新（所有 bot 共用）</button></div>
+      <div class="form-err" id="env-err"></div>
+      <div class="actions"><button class="primary-btn" id="env-add" type="button">添加 / 更新（所有 bot 共用）</button></div>
     </div>
     <div class="d-sec"><h4>密钥</h4>
-      <div class="hint">账号级保险库（对齐 Grok Vault）：本机所有 bot 都能用，交接不必再传凭据。真值加密、不会进对话。</div>
+      <div class="hint">账号级保险库：本机所有 bot 都能用，交接不必再传凭据。真值加密，不会进对话。</div>
       ${secretList.length ? secretList.map((x) => {
         const by = x.botName ? ` · ${esc(x.botName)} 收录` : "";
-        return `<div class="d-card"><div class="c-main"><div class="c-title">🔑 ${esc(x.label || x.name)}</div><div class="c-sub">${esc(x.name)} · 全员可用 · ${esc(fmtTime(x.savedAt))}${by}${x.note ? ` · ${esc(x.note)}` : ""}</div></div><button class="ghost-btn" data-secret-del="${esc(x.name)}">删除</button></div>`;
-      }).join("") : `<div class="hint">还没有。bot 需要密码 / Token 时会弹出加密输入框让你填写。</div>`}
+        return `<div class="d-card"><div class="c-main"><div class="c-title">${esc(x.label || x.name)}</div><div class="c-sub">${esc(x.name)} · 全员可用 · ${esc(fmtTime(x.savedAt))}${by}${x.note ? ` · ${esc(x.note)}` : ""}</div></div><button class="ghost-btn" type="button" data-secret-del="${esc(x.name)}">删除</button></div>`;
+      }).join("") : emptyHtml("还没有密钥", "bot 需要密码或令牌时，会弹出加密输入框让你填写。")}
     </div>
-    <div class="actions"><button class="ghost-btn" id="env-close">关闭</button></div>`);
+    <div class="actions"><button class="ghost-btn" id="env-close" type="button">关闭</button></div>`;
   const $m = (s) => modal.querySelector(s);
   $m("#env-close").onclick = closeModal;
   $m("#env-add").onclick = async () => {
     const key = $m("#env-key").value.trim(), value = $m("#env-value").value.trim();
-    if (!key || !value) return;
+    if (!key) return ($m("#env-err").innerHTML = errorHtml("填写变量名"));
+    if (!value) return ($m("#env-err").innerHTML = errorHtml("填写值"));
     try { await api.env.set({ key, value, label: $m("#env-label").value.trim() || undefined }); envFlow(); }
-    catch (e) { alert(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, "")); }
+    catch (e) { inlineAlert(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, "")); }
   };
-  modal.querySelectorAll("[data-env-del]").forEach((b) => (b.onclick = async () => { await api.env.remove(b.dataset.envDel, b.dataset.envBot || undefined); envFlow(); }));
+  modal.querySelectorAll("[data-env-del]").forEach((b) => (b.onclick = async () => {
+    if (!confirm(`删除环境变量 ${b.dataset.envDel}？用到它的命令会少这一项。`)) return;
+    await api.env.remove(b.dataset.envDel, b.dataset.envBot || undefined);
+    envFlow();
+  }));
   modal.querySelectorAll("[data-secret-del]").forEach((b) => (b.onclick = async () => {
     if (!confirm(`删除密钥 ${b.dataset.secretDel}？所有 bot 将无法再使用。`)) return;
     await api.secrets.remove(b.dataset.secretDel); envFlow();
@@ -283,9 +570,9 @@ async function toggleVoice() {
   const btn = $("#mic-btn");
   if (recorder) { recorder.stop(); return; }
   if (!(await api.voice.config())) { if (!(await voiceConfigFlow())) return; }
-  if (!(await api.voice.micAccess())) return alert("没有麦克风权限：系统设置 → 隐私与安全性 → 麦克风，允许 Electron");
+  if (!(await api.voice.micAccess())) return inlineAlert("没有麦克风权限：系统设置 → 隐私与安全性 → 麦克风，允许 Electron");
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { return alert(`打不开麦克风：${e.message}`); }
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { return inlineAlert(`打不开麦克风：${e.message}`); }
   const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/mp4";
   const chunks = [];
   recorder = new MediaRecorder(stream, { mimeType: mime });
@@ -314,7 +601,7 @@ async function toggleVoice() {
         el.dispatchEvent(new Event("input"));
       }
     } catch (e) {
-      alert(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""));
+      inlineAlert(String(e?.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""));
     } finally {
       btn.classList.remove("busy");
       btn.title = "语音输入（右键设置）";
@@ -340,19 +627,31 @@ function chatOpts() {
   return { think: thinkMode, projectId: sessionProject };
 }
 
+let threadPermMode = null; // null = 继承 bot
+const PERM_LABEL = { ask: "询问 · 每次先问", auto: "自动 · 安全项放行", always: "放行 · 几乎全过" };
+
+const GROUP_MODE_LABEL = { relay: "接力讨论", parallel: "并发头脑风暴", debate: "评审辩论" };
+
 function renderComposerTools() {
   const box = $("#composer-tools");
   if (!box) return;
   const inRealm = typeof realmPresence !== "undefined" && !!realmPresence;
   const single = !!currentBot && !currentGroup && !inRealm;
-  if (!single && !currentGroup && !inRealm) { box.innerHTML = ""; return; }
+  const inGroup = !!currentGroup && !inRealm;
+  if (!single && !inGroup && !inRealm) { box.innerHTML = ""; return; }
   const proj = projectList.find((p) => p.id === sessionProject);
+  const perm = threadPermMode || "ask";
+  const gMode = currentGroup?.settings?.mode || "relay";
   box.innerHTML = `
-    ${single ? `<button class="ct" data-ct="demo" title="教我一遍：录制本机工具轨迹 → 技能 → 可选例行">🎬 教我一遍</button>` : ""}
-    ${single ? `<button class="ct ${thinkMode ? "on" : ""}" data-ct="think" title="先推理再回答：DeepSeek 等会换用推理模型，思考过程可以展开看">💭 深度思考</button>` : ""}
-    ${single ? `<button class="ct ${proj ? "on" : ""}" data-ct="project" title="项目：一组对话共用的指令和资料">📁 ${proj ? esc(proj.name) : "项目"}<span class="ct-caret">▾</span></button>` : ""}
-    ${inRealm ? "" : `<button class="ct ${autoSpeak ? "on" : ""}" data-ct="speak" title="回复完自动朗读">🔊 自动朗读</button>`}
-    ${single || inRealm ? `<button class="ct ${voiceMode ? "on" : ""}" data-ct="voice" title="${inRealm ? "灵境语音：说完自动发送，用 TA 的音色回复，说完再听" : "连续语音对话：说完自动发送，回复读出来，读完接着听"}">🎧 ${inRealm ? "灵境语音" : "语音对话"}</button>` : ""}`;
+    ${single ? `<button class="ct" data-ct="perm" title="本线程权限：询问 / 自动 / 放行。只改这一条对话，不改 bot 的默认。">${PERM_LABEL[perm] || PERM_LABEL.ask}<span class="ct-caret">▾</span></button>` : ""}
+    ${inGroup ? `<button class="ct ${gMode !== "relay" ? "on" : ""}" data-ct="gmode" title="切换群聊协作模式：自由接力 / 并发头脑风暴 / 评审辩论">模式 · ${GROUP_MODE_LABEL[gMode] || GROUP_MODE_LABEL.relay}<span class="ct-caret">▾</span></button>` : ""}
+    ${inGroup ? `<button class="ct" data-ct="gboard" title="把一条已定结论钉到本群共识白板，所有成员后续都会遵守">+ 共识</button>` : ""}
+    ${single ? `<button class="ct" data-ct="demo" title="教我一遍：录制本机工具轨迹 → 技能 → 可选例行">教我一遍</button>` : ""}
+    ${single ? `<button class="ct ${thinkMode ? "on" : ""}" data-ct="think" title="先推理再回答：DeepSeek 等会换用推理模型，思考过程可以展开看">深度思考</button>` : ""}
+    ${single ? `<button class="ct ${proj ? "on" : ""}" data-ct="project" title="项目：一组对话共用的指令和资料">${proj ? esc(proj.name) : "项目"}<span class="ct-caret">▾</span></button>` : ""}
+    ${inRealm ? "" : `<button class="ct ${autoSpeak ? "on" : ""}" data-ct="speak" title="回复完自动朗读">自动朗读</button>`}
+    ${single || inRealm ? `<button class="ct ${voiceMode ? "on" : ""}" data-ct="voice" title="${inRealm ? "灵境语音：说完自动发送，用 TA 的音色回复，说完再听" : "连续语音对话：说完自动发送，回复读出来，读完接着听"}">${inRealm ? "灵境语音" : "语音对话"}</button>` : ""}
+    ${single || inGroup ? `<button class="ct ctx-meter hidden" id="ctx-meter" type="button" title="当前会话上下文占用（点击一键压缩 /compact）"><span class="ctx-bar"><i class="ctx-fill"></i></span><span class="ctx-txt"></span></button>` : ""}`;
   box.querySelectorAll("[data-ct]").forEach((btn) => (btn.onclick = (e) => {
     const k = btn.dataset.ct;
     if (k === "demo") startDemoTeach(currentBot);
@@ -360,8 +659,109 @@ function renderComposerTools() {
     if (k === "speak") { autoSpeak = !autoSpeak; localStorage.setItem("harness.autoSpeak", autoSpeak ? "1" : "0"); if (!autoSpeak) stopSpeak(); renderComposerTools(); }
     if (k === "voice") voiceMode ? stopVoiceMode() : startVoiceMode();
     if (k === "project") projectMenu(btn, e);
+    if (k === "perm") threadPermMenu(btn);
+    if (k === "gmode") groupModeMenu(btn);
+    if (k === "gboard") { if (typeof promptAddGroupBoard === "function") void promptAddGroupBoard(); }
   }));
+  const meter = box.querySelector("#ctx-meter");
+  if (meter) meter.onclick = () => { void runCompactSession(); };
   void refreshDemoBanner();
+  if (single && currentSession) void hydrateThreadPerm();
+  if ((single || inGroup) && currentSession) void refreshContextMeter();
+}
+
+function groupModeMenu(anchor) {
+  if (!currentGroup || typeof popMenu !== "function") return;
+  const cur = currentGroup.settings?.mode || "relay";
+  const mark = (m) => (cur === m ? " ✓" : "");
+  const pick = async (mode) => {
+    const g = currentGroup;
+    if (!g) return;
+    await api.groups.update(g.id, { settings: { ...(g.settings || {}), mode } });
+    g.settings = { ...(g.settings || {}), mode };
+    renderComposerTools();
+    if (typeof studioToast === "function") studioToast(`群模式已切换为「${GROUP_MODE_LABEL[mode]}」`, "ok");
+  };
+  popMenu(anchor, [
+    { html: `<b>接力讨论</b><span class="pf-sub">按 @ 或【交给】接力发言，适合逐步推进。${mark("relay")}</span>`, run: () => void pick("relay") },
+    { html: `<b>并发头脑风暴</b><span class="pf-sub">全员同时独立输出观点再由主持人汇总，速度快 3 倍且不互相带偏。${mark("parallel")}</span>`, run: () => void pick("parallel") },
+    { html: `<b>评审辩论</b><span class="pf-sub">鼓励挑刺、排查盲点与风险权衡，再由主持人定案。${mark("debate")}</span>`, run: () => void pick("debate") },
+  ]);
+}
+
+const fmtCtxTok = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : String(Math.max(0, Math.round(n || 0))));
+
+async function refreshContextMeter() {
+  const el = document.getElementById("ctx-meter");
+  if (!el || !currentSession || !api.sessions?.contextStats) return;
+  const sid = currentSession;
+  const st = await api.sessions.contextStats(sid).catch(() => null);
+  if (!st || currentSession !== sid) return;
+  if (!st.totalMessages) { el.classList.add("hidden"); return; }
+  el.classList.remove("hidden");
+  const pct = Math.min(100, Math.round((st.ratio || 0) * 100));
+  el.classList.toggle("warn", pct >= 70 && pct < 90);
+  el.classList.toggle("hot", pct >= 90);
+  const fill = el.querySelector(".ctx-fill");
+  if (fill) fill.style.width = `${Math.max(4, pct)}%`;
+  const txt = el.querySelector(".ctx-txt");
+  if (txt) txt.textContent = `${fmtCtxTok(st.liveTokens)} / ${fmtCtxTok(st.budgetTokens)}`;
+  el.title = `当前未压缩上下文：约 ${st.liveTokens} / ${st.budgetTokens} tokens（${pct}%）· 共 ${st.liveMessages} 条活跃消息${st.compactedMessages ? `（已压缩 ${st.compactedMessages} 条）` : ""}。点击执行 /compact 一键压缩`;
+}
+
+async function runCompactSession() {
+  if (!currentSession || !api.sessions?.compact) return;
+  const toast = (m, t) => { if (typeof studioToast === "function") studioToast(m, t); };
+  const meter = document.getElementById("ctx-meter");
+  if (meter) meter.disabled = true;
+  toast("正在压缩早期对话上下文…");
+  try {
+    const r = await api.sessions.compact(currentSession);
+    if (r?.ok) {
+      toast(`已压缩 ${r.compactedMessages} 条早期消息，释放约 ${fmtCtxTok(r.savedTokens)} tokens`, "ok");
+      await refreshContextMeter();
+    } else {
+      toast(r?.reason || "当前消息较少，无需压缩", "warn");
+    }
+  } catch (err) {
+    toast(`压缩失败：${err?.message || err}`, "warn");
+  } finally {
+    if (meter) meter.disabled = false;
+  }
+}
+
+async function hydrateThreadPerm() {
+  if (!currentSession || !api.sessions.models) return;
+  const sid = currentSession;
+  const info = await api.sessions.models(sid).catch(() => null);
+  if (!info || currentSession !== sid) return;
+  threadPermMode = info.permissionMode || info.botPermissionMode || "ask";
+  const btn = $("#composer-tools [data-ct=perm]");
+  if (btn) btn.innerHTML = `${PERM_LABEL[threadPermMode] || PERM_LABEL.ask}<span class="ct-caret">▾</span>`;
+}
+
+function threadPermMenu(anchor) {
+  if (!currentSession || typeof popMenu !== "function") return;
+  const cur = threadPermMode;
+  const mark = (mode) => (cur === mode || (mode === null && (cur == null)) ? " ✓" : "");
+  popMenu(anchor, [
+    { html: `<b>询问 · 每次先问</b><span class="pf-sub">敏感操作都会先停下来等你。${mark("ask")}</span>`, run: () => setThreadPerm("ask") },
+    { html: `<b>自动 · 安全项放行</b><span class="pf-sub">安全的命令可以自己过；危险操作仍会问。${mark("auto")}</span>`, run: () => setThreadPerm("auto") },
+    { html: `<b>放行 · 几乎全过</b><span class="pf-sub">几乎都放行。你标过「禁止」或「先问」的仍然生效。${mark("always")}</span>`, run: () => setThreadPerm("always") },
+    { html: `<b>用 bot 的默认</b><span class="pf-sub">清掉本线程覆盖${mark(null)}</span>`, run: () => setThreadPerm(null) },
+  ]);
+}
+
+async function setThreadPerm(mode) {
+  if (!currentSession || !api.threads?.patch) return;
+  await api.threads.patch(currentSession, { permissionMode: mode });
+  threadPermMode = mode;
+  renderComposerTools();
+  if (typeof refreshThreadChrome === "function") refreshThreadChrome();
+  if (typeof studioToast === "function") {
+    const label = mode ? (PERM_LABEL[mode] || mode) : "继承 Bot 默认";
+    studioToast(`本线程权限已设为「${label}」`, "ok");
+  }
 }
 
 /** 演示→技能→例行：入口 + 录制条 + 结束向导 */
@@ -376,7 +776,7 @@ async function startDemoTeach(bot) {
       `请开始录制演示「${title.trim() || "教我一遍"}」。我会按真实流程让你调用工具；结束后把轨迹存成技能，并可挂例行重跑。`,
       { focus: true, caret: "start" },
     );
-  } catch (e) { alert(errText(e)); }
+  } catch (e) { inlineAlert(errText(e)); }
 }
 
 async function refreshDemoBanner() {
@@ -409,7 +809,7 @@ async function refreshDemoBanner() {
     <button class="primary-btn" data-d="finish">完成并保存</button>`;
   bar.querySelector('[data-d="status"]').onclick = async () => {
     const cur = await api.demo.status(currentBot.id);
-    alert(cur ? `已录 ${cur.steps.length} 步\n${cur.steps.slice(-8).map((x, i) => `${i + 1}. ${x.tool}`).join("\n") || "（还没有步骤）"}` : "没有进行中的演示");
+    inlineAlert(cur ? `已录 ${cur.steps.length} 步\n${cur.steps.slice(-8).map((x, i) => `${i + 1}. ${x.tool}`).join("\n") || "（还没有步骤）"}` : "没有进行中的演示");
   };
   bar.querySelector('[data-d="cancel"]').onclick = async () => {
     if (!confirm("取消演示并丢弃已录步骤？")) return;
@@ -421,9 +821,9 @@ async function refreshDemoBanner() {
 
 async function demoFinishWizard(bot) {
   const s = await api.demo.status(bot.id).catch(() => null);
-  if (!s) return alert("没有进行中的演示");
-  if (!s.steps.length) return alert("还没有录到步骤。先让 bot 用工具走完流程再保存。");
-  const modal = sheet({ icon: "🎬", title: "演示存成技能", sub: `${s.steps.length} 步 · 可挂例行并试跑` });
+  if (!s) return inlineAlert("没有进行中的演示");
+  if (!s.steps.length) return inlineAlert("还没有录到步骤。先让 bot 用工具走完流程再保存。");
+  const modal = sheet({ icon: "演", title: "演示存成技能", sub: `${s.steps.length} 步 · 可挂例行并试跑` });
   const body = modal.querySelector(".mx-body");
   body.innerHTML = `
     <div class="mx-form mx-grid">
@@ -442,7 +842,7 @@ async function demoFinishWizard(bot) {
       <label></label><label class="chk"><input id="df-hook" type="checkbox" disabled /> 例行开通入站 Webhook（需先选挂例行）</label>
       <label></label><label class="chk"><input id="df-test" type="checkbox" checked /> 保存后立刻试跑一遍</label>
     </div>
-    <div class="tk-err hint"></div>
+    <div class="tk-err"></div>
     <div class="actions"><button class="ghost-btn" id="df-cancel">返回录制</button><button class="primary-btn" id="df-ok">保存</button></div>`;
   const sched = body.querySelector("#df-sched");
   const hook = body.querySelector("#df-hook");
@@ -461,9 +861,9 @@ async function demoFinishWizard(bot) {
   body.querySelector("#df-ok").onclick = async () => {
     const err = body.querySelector(".tk-err");
     const name = body.querySelector("#df-name").value.trim();
-    if (!name) { err.textContent = "填技能名"; return; }
+    if (!name) { showInlineError(err, "填技能名"); return; }
     const v = sched.value;
-    if (hook.checked && !v) { err.textContent = "开通 Webhook 请先选择挂例行"; return; }
+    if (hook.checked && !v) { showInlineError(err, "开通 Webhook 请先选择挂例行"); return; }
     const opts = {
       name,
       description: body.querySelector("#df-desc").value.trim(),
@@ -482,10 +882,10 @@ async function demoFinishWizard(bot) {
       if (currentBot) renderDetails(currentBot);
       const bits = [`已保存技能「${r.skill.name}」`];
       if (r.task) bits.push(`并挂例行「${r.task.name}」`);
-      if (r.webhookReady) bits.push("Webhook 已开通（例行面板 🪝 复制 URL）");
+      if (r.webhookReady) bits.push("Webhook 已开通（例行面板点入站复制地址）");
       if (opts.testNow) bits.push("正在试跑");
-      alert(bits.join("，"));
-    } catch (e) { err.textContent = errText(e); }
+      inlineAlert(bits.join("，"));
+    } catch (e) { showInlineError(err, errText(e)); }
   };
 }
 
@@ -496,13 +896,18 @@ function popMenu(anchor, items) {
   document.querySelector(".pop-float")?.remove();
   const menu = document.createElement("div");
   menu.className = "pop-float";
-  menu.innerHTML = items.map((it, i) => it === "-" ? `<div class="pf-sep"></div>` : `<button data-i="${i}" class="${it.on ? "on" : ""}">${it.html}</button>`).join("");
+  menu.innerHTML = items.map((it, i) => it === "-" ? `<div class="pf-sep"></div>` : `<button data-i="${i}" class="${it.on ? "on" : ""}${it.disabled ? " disabled" : ""}" ${it.disabled ? "disabled" : ""}>${it.html}</button>`).join("");
   document.body.appendChild(menu);
   const r = anchor.getBoundingClientRect();
   menu.style.left = `${Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)}px`;
   const above = r.top - menu.offsetHeight - 6;
   menu.style.top = `${above >= 8 ? above : Math.min(r.bottom + 6, window.innerHeight - menu.offsetHeight - 8)}px`;
-  menu.querySelectorAll("button").forEach((b) => (b.onclick = () => { menu.remove(); items[Number(b.dataset.i)].run(); }));
+  menu.querySelectorAll("button").forEach((b) => (b.onclick = () => {
+    const it = items[Number(b.dataset.i)];
+    if (!it || it.disabled || typeof it.run !== "function") return;
+    menu.remove();
+    it.run();
+  }));
   setTimeout(() => document.addEventListener("click", function off(ev) {
     if (!menu.contains(ev.target)) { menu.remove(); document.removeEventListener("click", off); }
   }), 0);
@@ -517,7 +922,7 @@ async function projectMenu(btn) {
   };
   popMenu(btn, [
     { html: "不使用项目", on: !sessionProject, run: () => pick(null) },
-    ...projectList.map((p) => ({ html: `📁 ${esc(p.name)}<span class="pf-sub">${p.files.length ? `${p.files.length} 份资料` : ""}</span>`, on: p.id === sessionProject, run: () => pick(p.id) })),
+    ...projectList.map((p) => ({ html: `${esc(p.name)}<span class="pf-sub">${p.files.length ? `${p.files.length} 份资料` : ""}</span>`, on: p.id === sessionProject, run: () => pick(p.id) })),
     "-",
     { html: "＋ 新建项目…", run: () => projectsFlow({ create: true }) },
     { html: "管理项目与自定义指令…", run: () => projectsFlow() },
@@ -555,13 +960,53 @@ function pickVoice(text) {
     ?? voices.find((v) => fit(v) && /^zh-CN/i.test(v.lang)) ?? voices.find(fit) ?? null;
 }
 speechSynthesis.getVoices();
+let activeTtsAudio = null;
+let streamSpeakBuf = "";
+let streamSpeakQueue = [];
+let streamSpeaking = false;
+
 function stopSpeak() {
   speakToken++;
   speechSynthesis.cancel();
+  if (activeTtsAudio) {
+    try { activeTtsAudio.pause(); activeTtsAudio.src = ""; } catch { /* ignore */ }
+    activeTtsAudio = null;
+  }
+  streamSpeakBuf = "";
+  streamSpeakQueue = [];
+  streamSpeaking = false;
   speakingBtn?.classList.remove("on");
   speakingBtn = null;
 }
-/** 按句切开逐句读（长段落一次读容易被系统截断）；读完或被打断都会回调 onEnd */
+
+/** 播放单句：优先调用已配置的拟真 TTS 接口（OpenAI / Kokoro / Edge-TTS 兼容），未配置或失败无缝回退系统语音 */
+function playSingleSentence(sentence, token, { voice, rate, lang }) {
+  return new Promise(async (resolve) => {
+    if (token !== speakToken || !sentence) return resolve();
+    if (api.voice?.synthesize) {
+      const r = await api.voice.synthesize(sentence).catch(() => null);
+      if (token !== speakToken) return resolve();
+      if (r?.ok && r.dataUrl) {
+        const audio = new Audio(r.dataUrl);
+        activeTtsAudio = audio;
+        audio.playbackRate = Math.min(1.6, Math.max(0.7, rate || 1.0));
+        audio.onended = () => { if (activeTtsAudio === audio) activeTtsAudio = null; resolve(); };
+        audio.onerror = () => { if (activeTtsAudio === audio) activeTtsAudio = null; resolve(); };
+        audio.play().catch(() => resolve());
+        return;
+      }
+    }
+    const u = new SpeechSynthesisUtterance(sentence);
+    if (voice) u.voice = voice;
+    u.lang = lang;
+    u.rate = rate;
+    u.onend = () => resolve();
+    u.onerror = () => resolve();
+    speechSynthesis.speak(u);
+  });
+}
+
+/** 按句切开逐句流式播报；支持随时打断（stopSpeak） */
 function speak(text, { onEnd, btn } = {}) {
   stopSpeak();
   const clean = speakableText(text);
@@ -570,21 +1015,120 @@ function speak(text, { onEnd, btn } = {}) {
   const parts = clean.match(/[^。！？!?\n.]+[。！？!?\n.]*/g)?.map((x) => x.trim()).filter(Boolean) ?? [clean];
   const voice = pickVoice(clean);
   const rate = Number(localStorage.getItem("harness.ttsRate") || 1.05);
+  const lang = voice?.lang ?? (/[\u4e00-\u9fa5]/.test(clean) ? "zh-CN" : "en-US");
   speakingBtn = btn ?? null;
   btn?.classList.add("on");
-  let i = 0;
-  const next = () => {
-    if (token !== speakToken) return;
-    if (i >= parts.length) { btn?.classList.remove("on"); if (speakingBtn === btn) speakingBtn = null; onEnd?.(); return; }
-    const u = new SpeechSynthesisUtterance(parts[i++]);
-    if (voice) u.voice = voice;
-    u.lang = voice?.lang ?? (/[\u4e00-\u9fa5]/.test(clean) ? "zh-CN" : "en-US");
-    u.rate = rate;
-    u.onend = next;
-    u.onerror = next;
-    speechSynthesis.speak(u);
+  (async () => {
+    for (const part of parts) {
+      if (token !== speakToken) return;
+      await playSingleSentence(part, token, { voice, rate, lang });
+    }
+    if (token === speakToken) {
+      btn?.classList.remove("on");
+      if (speakingBtn === btn) speakingBtn = null;
+      onEnd?.();
+    }
+  })();
+}
+
+/** 流式回复到达时实时按句入队播报（低延迟首句出声 + 随时打断） */
+function streamSpeakPush(delta) {
+  if (!autoSpeak && !voiceMode) return;
+  if (!delta) return;
+  streamSpeakBuf += delta;
+  const m = streamSpeakBuf.match(/^([\s\S]*?[。！？!?\n])([\s\S]*)$/);
+  if (!m) return;
+  const sentence = speakableText(m[1]);
+  streamSpeakBuf = m[2] || "";
+  if (sentence && sentence.length >= 2) {
+    streamSpeakQueue.push(sentence);
+    void drainStreamSpeak();
+  }
+}
+
+async function drainStreamSpeak() {
+  if (streamSpeaking || !streamSpeakQueue.length) return;
+  streamSpeaking = true;
+  const token = speakToken;
+  const rate = Number(localStorage.getItem("harness.ttsRate") || 1.05);
+  while (streamSpeakQueue.length && token === speakToken) {
+    const s = streamSpeakQueue.shift();
+    const voice = pickVoice(s);
+    const lang = voice?.lang ?? (/[\u4e00-\u9fa5]/.test(s) ? "zh-CN" : "en-US");
+    await playSingleSentence(s, token, { voice, rate, lang });
+  }
+  streamSpeaking = false;
+}
+
+/** 会议录音导入 → 自动转写 → 一键生成结构化纪要与待办分派 */
+async function meetingMinutesFlow() {
+  if (!api.voice?.pickAudio || !api.voice?.transcribeFile) return;
+  const ico = typeof svgIcon === "function" ? svgIcon("speak") : "录";
+  const modal = sheet({
+    icon: ico,
+    title: "会议录音转写与纪要",
+    sub: "支持 MP3 / M4A / WAV / WEBM / OGG；自动转写后可一键交由当前 Bot 或群聊提炼纪要与待办",
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  let transcript = "";
+  let fileName = "";
+  let statusMsg = "";
+  let busy = false;
+
+  const render = () => {
+    body.innerHTML = `
+      <div class="d-sec">
+        <div class="d-card">
+          <div class="c-main">
+            <div class="c-title">${fileName ? esc(fileName) : "选择会议录音文件"}</div>
+            <div class="c-sub">使用已配置的语音识别接口（右键麦克风可配 OpenAI Whisper / SiliconFlow SenseVoice），或自动尝试本机 whisper CLI。</div>
+          </div>
+          <button type="button" class="primary-btn" id="mt-pick" ${busy ? "disabled" : ""}>${busy ? "转写中…" : "选择音频并转写"}</button>
+        </div>
+        ${statusMsg ? noticeLine(statusMsg) : ""}
+      </div>
+      <div class="d-sec">
+        <h4>转写文本（可手动微调）</h4>
+        <textarea id="mt-text" rows="8" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid var(--border);font:inherit" placeholder="转写后的会议全文会显示在这里，也可以直接粘贴会议速记…">${esc(transcript)}</textarea>
+        <div class="actions" style="margin-top:10px">
+          <button type="button" class="ghost-btn" id="mt-copy" ${transcript ? "" : "disabled"}>复制转写稿</button>
+          <button type="button" class="primary-btn" id="mt-send">生成结构化纪要与待办 ↗</button>
+        </div>
+      </div>`;
+    body.querySelector("#mt-text")?.addEventListener("input", (e) => { transcript = e.target.value; });
+    body.querySelector("#mt-pick")?.addEventListener("click", async () => {
+      const p = await api.voice.pickAudio();
+      if (!p) return;
+      fileName = p.split("/").pop() || p;
+      busy = true;
+      statusMsg = "正在转写录音，请稍候…";
+      render();
+      try {
+        const r = await api.voice.transcribeFile(p);
+        transcript = r.text || "";
+        statusMsg = `转写完成（引擎：${r.engine}，共 ${transcript.length} 字）`;
+      } catch (e) {
+        statusMsg = errText(e);
+      } finally {
+        busy = false;
+        render();
+      }
+    });
+    body.querySelector("#mt-copy")?.addEventListener("click", () => {
+      api.system?.copy?.(transcript);
+      if (typeof studioToast === "function") studioToast("已复制会议转写稿", "ok");
+    });
+    body.querySelector("#mt-send")?.addEventListener("click", () => {
+      const raw = (body.querySelector("#mt-text")?.value || "").trim();
+      if (!raw) return inlineAlert("请先转写录音或粘贴会议记录");
+      closeModal();
+      const prompt = `请根据以下会议转写记录${fileName ? `（${fileName}）` : ""}，输出一份清晰的结构化会议纪要：\n1. **会议核心结论**（3–5 句总结）\n2. **已达成决策**（清单）\n3. **行动项与负责人**（表格：事项 / 负责人 / 截止时间 / 优先级）\n4. **未决问题与风险**\n\n---\n【会议转写全文】\n${raw.slice(0, 18000)}`;
+      setComposerInput(prompt, { focus: true });
+      send();
+    });
   };
-  next();
+  render();
 }
 function toggleSpeak(text, btn) {
   if (speakingBtn === btn) return stopSpeak();
@@ -598,28 +1142,50 @@ async function onReplyDone(sid) {
   const last = msgs.findLast((m) => m.role === "assistant" && m.kind !== "event");
   const text = last ? msgText(last).replace(/```tool[\s\S]*?```/g, "") : "";
   if (voiceMode) {
+    // 半双工：朗读期间不听（listenTurn 只在 onEnd 后开）
+    if (vc.rec?.state === "recording") { vc.forceStop = true; try { vc.rec.stop(); } catch { /* */ } }
+    noteCallStep("朗读回复");
     setVoiceBar("speaking");
     speak(text, { onEnd: () => voiceMode && listenTurn() });
   } else speak(text);
 }
 
-/* ======== 连续语音对话：听 → 自动断句 → 识别 → 发送 → 朗读 → 再听 ======== */
+/* ======== 连续语音对话：听 → 自动断句 → 识别 → 发送 → 朗读 → 再听（半双工：bot 说话时麦克风停） ======== */
 const vc = { stream: null, rec: null, ctx: null, forceStop: false };
+const callLog = { startedAt: 0, connected: false, steps: [], decisions: [] };
+function noteCallStep(name) {
+  if (!voiceMode || !name) return;
+  if (!callLog.steps.includes(name)) callLog.steps.push(name);
+}
+function noteCallDecision(action, decision, viaVoice) {
+  if (!voiceMode) return;
+  callLog.decisions.push({ action: String(action || "").slice(0, 60), decision: String(decision || ""), viaVoice: !!viaVoice });
+}
+function voiceWord() {
+  return typeof statusLabelOf === "function" ? (statusLabelOf("voice") || "通话中") : "通话中";
+}
 function setVoiceBar(state, extra = "") {
   const bar = $("#voice-bar");
-  if (!voiceMode) { bar.classList.add("hidden"); bar.innerHTML = ""; return; }
+  if (!voiceMode) {
+    if (typeof setPaneHidden === "function") setPaneHidden(bar, true);
+    else bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
   const inRealm = typeof realmPresence !== "undefined" && !!realmPresence;
+  const word = voiceWord();
   const label = {
-    listening: inRealm ? `在听 ${realmPresence.name}… 说完停一下会发送` : "在听，说完停一下会自动发送",
-    transcribing: "识别中…",
-    thinking: inRealm ? `${realmPresence.name} 正在回应…` : "等待回复…",
-    speaking: inRealm ? `正在用 ${realmPresence.name} 的声音说` : "正在朗读",
+    listening: inRealm ? `${word} · 在听 ${realmPresence.name}，说完停一下会发送` : `${word} · 在听，批准只说「是 / 否」`,
+    transcribing: `${word} · 识别中`,
+    thinking: inRealm ? `${word} · ${realmPresence.name}` : word,
+    speaking: inRealm ? `${word} · 正在用 ${realmPresence.name} 的声音说` : `${word} · 正在朗读`,
   }[state] ?? state;
   bar.className = `vb-${state}`;
+  bar.setAttribute("aria-hidden", "false");
   bar.innerHTML = `<span class="vb-orb"><i></i></span><span class="vb-label">${esc(label)}</span>${extra}<span class="vb-level"><i></i></span>
     ${state === "listening" ? `<button class="ghost-btn" data-vb="done">说完了</button>` : ""}
     ${state === "speaking" ? `<button class="ghost-btn" data-vb="interrupt">打断</button>` : ""}
-    <button class="ghost-btn" data-vb="exit">退出语音</button>`;
+    <button class="ghost-btn" data-vb="exit">挂断</button>`;
   bar.querySelectorAll("[data-vb]").forEach((b) => (b.onclick = () => {
     if (b.dataset.vb === "exit") stopVoiceMode();
     if (b.dataset.vb === "done" && vc.rec?.state === "recording") { vc.forceStop = true; vc.rec.stop(); }
@@ -631,25 +1197,58 @@ function setVoiceBar(state, extra = "") {
   }));
 }
 
+function voiceBindChoice() {
+  return new Promise((resolve) => {
+    const modal = sheet({
+      icon: "声",
+      title: "还没配音色",
+      sub: "可以先去绑定。继续的话，这次回复只有文字。",
+      body: `<div class="actions"><button type="button" class="ghost-btn" id="vb-text">继续，只要文字</button><button type="button" class="primary-btn" id="vb-bind">去绑定</button></div>`,
+    });
+    const finish = (bind) => { closeModal(); resolve(bind); };
+    modal.querySelector("#vb-text").onclick = () => finish(false);
+    modal.querySelector("#vb-bind").onclick = () => finish(true);
+    const x = modal.querySelector(".mx-close");
+    if (x) x.onclick = () => finish(false);
+  });
+}
+
 async function startVoiceMode() {
   const inRealm = typeof realmPresence !== "undefined" && !!realmPresence;
   if ((!currentBot || currentGroup) && !inRealm) return;
   if (inRealm && realmPresence.voice?.status !== "ready") {
-    if (confirm("尚未绑定音色。确定：去绑定；取消：继续（回复只有文字）")) {
-      return typeof realmVoiceBindFlow === "function" && realmVoiceBindFlow(realmPresence);
-    }
+    const bind = await voiceBindChoice();
+    if (bind) return typeof realmVoiceBindFlow === "function" && realmVoiceBindFlow(realmPresence);
   }
   if (!(await api.voice.config())) { if (!(await voiceConfigFlow())) return; }
-  if (!(await api.voice.micAccess())) return alert("没有麦克风权限：系统设置 → 隐私与安全性 → 麦克风，允许 Electron");
-  try { vc.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); } catch (e) { return alert(`打不开麦克风：${e.message}`); }
+  if (!(await api.voice.micAccess())) return inlineAlert("没有麦克风权限：系统设置 → 隐私与安全性 → 麦克风，允许 Electron");
+  try { vc.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); } catch (e) { return inlineAlert(`打不开麦克风：${e.message}`); }
   voiceMode = true;
+  if (currentBot && typeof patchBotRow === "function") patchBotRow(currentBot);
+  if (typeof syncBusyAvatars === "function") syncBusyAvatars();
+  callLog.startedAt = Date.now();
+  callLog.connected = true;
+  callLog.steps = [];
+  callLog.decisions = [];
   renderComposerTools();
   if (typeof realmPresence !== "undefined" && realmPresence && typeof renderRealmHeader === "function") renderRealmHeader();
   listenTurn();
 }
 
-function stopVoiceMode() {
+async function stopVoiceMode() {
+  const wasConnected = callLog.connected;
+  const durationMs = callLog.startedAt ? Date.now() - callLog.startedAt : 0;
+  const steps = [...callLog.steps];
+  const decisions = [...callLog.decisions];
+  const sid = currentSession;
+  const botId = currentBot?.id;
   voiceMode = false;
+  if (botId && typeof botById === "function" && typeof patchBotRow === "function") {
+    const row = botById(botId);
+    if (row) patchBotRow(row);
+  }
+  if (typeof syncBusyAvatars === "function") syncBusyAvatars();
+  callLog.connected = false;
   stopSpeak();
   if (typeof stopRealmAudio === "function") stopRealmAudio();
   if (vc.rec?.state === "recording") vc.rec.stop();
@@ -659,6 +1258,10 @@ function stopVoiceMode() {
   setVoiceBar("");
   renderComposerTools();
   if (typeof realmPresence !== "undefined" && realmPresence && typeof renderRealmHeader === "function") renderRealmHeader();
+  if (wasConnected && sid && botId && api.call?.summary) {
+    await api.call.summary({ sessionId: sid, botId, durationMs, steps, decisions, connected: true }).catch(() => {});
+    if (typeof loadMessages === "function") loadMessages(sid);
+  }
 }
 
 function listenTurn() {
@@ -701,6 +1304,20 @@ function listenTurn() {
       const text = (await api.voice.transcribe(audio, mime.split(";")[0])).trim();
       if (!voiceMode) return;
       if (!text) return listenTurn();
+      // O2：口头只认明确是/否，由应用判定；卡上标「语音决定」
+      if (typeof consents !== "undefined" && consents?.size && api.consent?.parseSpoken) {
+        const decision = await api.consent.parseSpoken(text);
+        if (decision) {
+          const pending = [...consents.values()].find((c) => c.req && !c.req._voiceHandled);
+          if (pending?.req?.id) {
+            pending.req._voiceHandled = true;
+            await api.consent.respond(pending.req.id, decision, { viaVoice: true });
+            setVoiceBar("listening", `<span class="vb-said">已语音${decision === "deny" ? "拒绝" : "允许"}</span>`);
+            if (voiceMode) setTimeout(() => { if (voiceMode) listenTurn(); }, 400);
+            return;
+          }
+        }
+      }
       setVoiceBar("thinking", `<span class="vb-said">“${esc(text.slice(0, 40))}${text.length > 40 ? "…" : ""}”</span>`);
       if (typeof realmPresence !== "undefined" && realmPresence && typeof realmSend === "function") {
         const r = await realmSend(text, { autoPlay: false, quiet: true });
@@ -715,6 +1332,7 @@ function listenTurn() {
         if (voiceMode) listenTurn();
         return;
       }
+      noteCallStep("对话");
       setComposerInput(text);
       send();
     } catch (e) {
@@ -727,4 +1345,18 @@ function listenTurn() {
   rec.start(250);
   tick();
 }
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && voiceMode && !document.querySelector(".modal, .lightbox")) stopVoiceMode(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !voiceMode) return;
+  if (document.querySelector(".modal, .lightbox, .ask-input-mask")) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  stopVoiceMode();
+});
+
+// 通话中：工具名记入摘要步骤
+if (typeof api.onChatStream === "function") {
+  api.onChatStream((chunk) => {
+    if (!voiceMode || chunk?.type !== "tool_call" || chunk.sessionId !== currentSession) return;
+    if (chunk.tool) noteCallStep(chunk.tool);
+  });
+}

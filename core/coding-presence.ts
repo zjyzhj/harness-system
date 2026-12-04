@@ -132,14 +132,35 @@ export function postureSentence(posture: TerminalPosture): string {
   return "进程开着，屏幕在往下走。看下面的内容再决定下一步。不要说终端不在线，也不要重新打开。";
 }
 
+function watchLine(screen: string): string {
+  const text = screen.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.length > 90 ? text.slice(-90) : text;
+}
+
 function faceWord(phase: PresencePhase, posture?: TerminalPosture): string {
   if (phase === "starting") return "正在打开";
   if (phase === "exited") return "已关掉";
-  // 屏幕姿态优先：busy 等待安静时若屏上已是 follow-up/空闲，不要仍报「正在跑」
   if (posture === "composing") return "等送出";
+  // 派工占用期间就是还在跑。安静几秒不代表结束，编译和截图经常中间不刷字。
+  if (phase === "busy") return "正在跑";
   if (posture === "prompt") return "等下一句";
-  if (posture === "running" || phase === "busy") return "正在跑";
+  if (posture === "running") return "正在跑";
   return "等下一句";
+}
+
+/** Coding CLI 这一轮是否已经回到可以打下一句的状态。只看屏幕尾巴，避免滚动区里残留的转圈把长任务永远判成进行中。 */
+export function agentTurnSettled(screen: string): boolean {
+  const text = screen
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "");
+  const lines = text.split("\n").map((l) => l.replace(/\s+$/g, "")).filter((l) => l.trim());
+  const tail = lines.slice(-8);
+  const recent = tail.join("\n");
+  const last = tail.at(-1) ?? "";
+  if (/esc to interrupt/i.test(recent) || /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(recent)) return false;
+  if (/Add a follow-up/i.test(recent)) return true;
+  return /^[>❯]\s*$/.test(last);
 }
 
 /** 打进常驻终端的一行上限。 */
@@ -255,6 +276,8 @@ interface Slot extends CodingPresenceView {
   timer?: ReturnType<typeof setTimeout>;
   startWatch?: ReturnType<typeof setTimeout>;
   onProgress?: (tail: string) => void;
+  /** 真终端里的 Coding CLI：送出后一直等到它回到输入行，不要把中间的安静当成结束。 */
+  holdUntilPrompt?: boolean;
 }
 
 /** 握住一个真终端。stdin 是帧，屏幕是 Bot 和界面共用的那一块。 */
@@ -627,6 +650,7 @@ export class CodingPresence {
     const typed = await this.typeInto(slot, text, req);
     if (typed.cancelled || !slot.session?.alive) return typed;
     await this.tap(slot.botId, "\r", slot.cwd);
+    if (slot.holdUntilPrompt && slot.program.kind === "agent") return this.waitWhileAgentRuns(slot, req);
     this.refreshScreen(slot);
     const pose = terminalPosture(slot.screen);
     const note = pose === "composing"
@@ -636,6 +660,64 @@ export class CodingPresence {
       ...typed,
       output: this.screenBlock(slot, note),
       keptAlive: !!slot.session?.alive && !typed.timedOut,
+    };
+  }
+
+  /** 真机 Coding CLI：回车之后一直占着「正在跑」，直到它回到空输入行、进程退出，或到点。中间不刷字也继续听。 */
+  private async waitWhileAgentRuns(
+    slot: Slot,
+    req: { timeoutMs?: number; signal?: AbortSignal; onProgress?: (tail: string) => void },
+  ): Promise<CliAgentResult> {
+    const session = slot.session;
+    if (!session?.alive) {
+      return { ok: false, cli: slot.cli as CliAgentResult["cli"], cwd: slot.cwd, output: "终端已经不在了", exitCode: -1 };
+    }
+    this.clearStartWatch(slot);
+    slot.phase = "busy";
+    if (slot.timer) clearTimeout(slot.timer);
+    this.emit(slot, true);
+    const timeoutMs = Math.min(Math.max(req.timeoutMs ?? 60 * 60_000, 60_000), 60 * 60_000);
+    const started = Date.now();
+    let lastNote = 0;
+    const noteProgress = () => {
+      const now = Date.now();
+      if (now - lastNote < 1200) return;
+      lastNote = now;
+      this.refreshScreen(slot);
+      const line = watchLine(slot.screenTail || slot.screen);
+      req.onProgress?.(line || "终端还在跑，屏幕暂时没有新输出");
+      this.emit(slot, false);
+    };
+    let cancelled = false;
+    let sawWork = false;
+    while (Date.now() - started < timeoutMs) {
+      if (req.signal?.aborted) { cancelled = true; break; }
+      if (!session.alive) break;
+      this.refreshScreen(slot);
+      const screen = slot.screenTail || slot.screen;
+      const settled = agentTurnSettled(screen);
+      if (!settled && screen.trim()) sawWork = true;
+      if (sawWork && settled) break;
+      noteProgress();
+      await sleep(250, req.signal);
+    }
+    const timedOut = !cancelled && session.alive && Date.now() - started >= timeoutMs && !agentTurnSettled(slot.screen);
+    if (session.alive) this.armIdle(slot);
+    else this.markExited(slot, slot.exitReason || "进程已退出");
+    const note = cancelled
+      ? "已停止等待，终端还开着。屏幕如下。"
+      : timedOut
+        ? "到点了，终端还开着、任务可能还在跑。看下面的屏幕，要用 term.read 再看。"
+        : "这一轮已经回到输入行。终端还开着。看下面的屏幕。不要说终端不在线。";
+    return {
+      ok: !timedOut || session.alive,
+      cli: slot.cli as CliAgentResult["cli"],
+      cwd: slot.cwd,
+      output: this.screenBlock(slot, note),
+      exitCode: session.alive ? 0 : 1,
+      cancelled,
+      timedOut,
+      keptAlive: session.alive,
     };
   }
 
@@ -704,6 +786,7 @@ export class CodingPresence {
       screen: "",
       screenTail: "",
       session,
+      holdUntilPrompt: program.kind === "agent" && !req.spawnImpl,
     };
     const key = slotKey(botId, cwd);
     session.onOutput = (text) => this.onSessionOutput(slot, session, text);

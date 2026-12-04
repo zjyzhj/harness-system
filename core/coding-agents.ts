@@ -4,7 +4,7 @@
  * 加新后端 = 往 BUILTIN / registerCodingAgent 加一条（bin + agent 参数）。
  */
 import { detectCli, type CliCapability, type CliName } from "./adapters/cli";
-import { CLI_BINS, builtinCliBin } from "./cli-bins";
+import { CLI_BINS, builtinCliBin, resolveCliBin } from "./cli-bins";
 
 export type CodingAgentId = string;
 
@@ -67,6 +67,25 @@ const BUILTIN: CodingAgentBackend[] = [
     ],
   },
   {
+    id: "agy",
+    bin: CLI_BINS.agy,
+    label: "Antigravity (agy)",
+    chat: true,
+    agent: true,
+    order: 15,
+    // agy 的 -p 接收 prompt 参数，所有选项必须放在 -p 之前
+    buildAgentArgs: (prompt, _cwd, opts) => [
+      "--output-format",
+      "json",
+      "--dangerously-skip-permissions",
+      "--mode",
+      "auto",
+      ...(opts?.resumeId ? ["--resume", opts.resumeId] : []),
+      "-p",
+      prompt,
+    ],
+  },
+  {
     id: "claude",
     bin: CLI_BINS.claude,
     label: "Claude Code",
@@ -125,7 +144,8 @@ export function getCodingAgent(id: string): CodingAgentBackend | undefined {
 }
 
 export function agentBin(id: string): string | undefined {
-  return getCodingAgent(id)?.bin ?? builtinCliBin(id);
+  const raw = getCodingAgent(id)?.bin ?? builtinCliBin(id);
+  return raw ? resolveCliBin(raw) : undefined;
 }
 
 export function buildCodingAgentArgs(id: string, prompt: string, cwd: string, opts?: AgentArgOpts): string[] {
@@ -168,7 +188,7 @@ export async function probeCodingAgents(opts?: { force?: boolean }): Promise<Cod
 async function refreshCodingAgentsProbe(): Promise<CodingAgentStatus[]> {
   const items = await Promise.all(
     listCodingAgentBackends().map(async (b) => {
-      const known = b.id === "cursor" || b.id === "claude" || b.id === "codex";
+      const known = b.id === "cursor" || b.id === "agy" || b.id === "claude" || b.id === "codex";
       const cap: CliCapability = known ? await detectCli(b.id as CliName) : await detectBinVersion(b.bin);
       const ready = isReady(cap, b.agent);
       return {
@@ -247,24 +267,24 @@ export function parseCodingAgentId(raw: unknown): CodingAgentId | undefined {
 export function formatCodingAgentsPromptLine(items?: CodingAgentStatus[]): string {
   const list = items ?? codingAgentsSnapshot();
   if (!list.length) {
-    return "- 写代码派工：本机 Coding CLI 尚未探测；调用 cli.agent 时会现查已装项（不必手写名单）。";
+    return "- 可选外包（cli.agent）：本机 Coding CLI 尚未探测；改仓请优先 fs.write / fs.edit / fs.search；调用 cli.agent 时会现查已装项。";
   }
   const lines = list.map((x) => {
     if (!x.installed) return `  - ${x.id}（${x.bin}）：未安装`;
     const bits = [
       x.version ? `v${x.version.split(/\s+/)[0]}` : "已装",
-      x.ready ? "可派工" : x.agent ? "已装但未就绪（未登录？）" : "仅聊天",
+      x.ready ? "可外包" : x.agent ? "已装但未就绪（未登录？）" : "仅聊天",
       x.account ?? "",
     ].filter(Boolean);
     return `  - ${x.id}（${x.bin}）：${bits.join(" · ")}`;
   });
   const ready = list.filter((x) => x.ready).map((x) => x.id);
   return [
-    `- 写代码派工（cli.agent）：以下为本机实时探测，安装/卸载后刷新设置或下次派工会更新，不要背死名单。`,
+    `- 可选外包 Coding CLI（cli.agent）：以下为本机实时探测。日常改仓用 fs.*；大改或用户点名再外包。`,
     ...lines,
     ready.length
-      ? `  可派工：${ready.join(" / ")}。参数 cli 可省略（按 bot 偏好→探测顺序）；未就绪的偏好会自动换。`
-      : `  当前没有可派工的 Coding CLI，请先安装并登录其一。`,
+      ? `  可外包：${ready.join(" / ")}。参数 cli 可省略（按 bot 偏好→探测顺序）；未就绪的偏好会自动换。`
+      : `  当前没有可外包的 Coding CLI——用 fs.write / fs.edit / bash.run 继续干活即可。`,
   ].join("\n");
 }
 
@@ -277,5 +297,5 @@ export function cliAgentToolDescription(items?: CodingAgentStatus[]): string {
         .filter((b) => b.agent)
         .map((b) => b.id)
         .join("|");
-  return `派本机 Coding CLI 改工程（上层动作）。终端底座是 shell：先用 term.open 也能开目录终端。cli.agent 会在该目录把终端切到 Coding CLI 并打进 task。一个目录一块终端，可同时留着几个；没写 cwd 用正在看的工程。屏幕和界面【终端】是同一块。参数: task, cwd?（或 PROJECT_ROOT / bot.agentCwd）, cli?（${names}；省略则自动选已就绪项）, timeoutMin?。该目录第一次要确认；点过「总是允许此目录」后，开终端、打字和派工都不再问，终端环境里可以用 $名字 读取普通配置和保险库密钥。用户拒绝后不要换 CLI 绕过。要再看/打字用 term.read|write|keys（或 cli.term）。`;
+  return `可选外包：派本机 Coding CLI 改工程。多数改仓优先用 fs.write / fs.edit / bash.run；大改或要 Cursor/Antigravity(agy)/Claude/Codex 时才用本工具。cli.agent 会在该目录把后台终端切到 Coding CLI 并打进 task。参数: task, cwd?（或 PROJECT_ROOT / bot.agentCwd）, cli?（${names}；省略则自动选已就绪项）, timeoutMin?。该目录第一次要确认；点过「总是允许此目录」后，写文件、开终端、打字和派工都不再问。用户拒绝后不要换 CLI 绕过。无就绪 CLI 时不要空口说已改仓——改用 fs.*。`;
 }

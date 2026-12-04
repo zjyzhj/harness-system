@@ -76,15 +76,16 @@ describe("cli-agent 路径与提示", () => {
     expect(cl.join(" ")).not.toContain('--tools ""');
   });
 
-  test("聊天 cursor 不用 --mode ask，避免拒调 Harness 工具", async () => {
+  test("聊天 cursor 用 ask，避免只写一句计划就去调自己的工具", async () => {
     const { streamCliArgs, cliArgs } = await import("../core/adapters/cli");
     const stream = streamCliArgs("cursor", "hi");
-    expect(stream.join(" ")).not.toContain("--mode");
+    expect(stream).toContain("--mode");
+    expect(stream[stream.indexOf("--mode") + 1]).toBe("ask");
     expect(stream).toContain("--sandbox");
     expect(stream).toContain("enabled");
     expect(stream).toContain("--workspace");
     const once = cliArgs("cursor", "hi");
-    expect(once.join(" ")).not.toContain("--mode");
+    expect(once[once.indexOf("--mode") + 1]).toBe("ask");
     expect(once).toContain("--sandbox");
   });
 

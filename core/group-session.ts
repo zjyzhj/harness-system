@@ -10,8 +10,22 @@ import { contentText, type Bot, type ContentBlock, type MessageMeta } from "./ty
 import type { Store } from "./store";
 import type { BotRuntime } from "./bot-runtime";
 import type { ProviderCenter } from "./provider-center";
-import type { Group, GroupRegistry } from "./group-registry";
+import type { Group, GroupMode, GroupRegistry } from "./group-registry";
 import { collectDecisions, collectRetractions, GROUP_END_MARK, mentionedBots, RELAY_REASON_TEXT, relayCeiling, resolveAddressed, runGroupRelay, stretchLimit, type RelayCursor, type RelayReason } from "./group-relay";
+import { parseHoldCommand, resolveHoldBotIds, withHeldBotIds } from "./group-hold";
+
+async function runPool<T, R>(items: T[], concurrency: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx]!, idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 export interface GroupProgress {
   sessionId: string;
@@ -103,6 +117,24 @@ export class GroupSessionRunner {
 
   boardOf(sessionId: string): string[] {
     return [...(this.boards.get(sessionId) ?? [])];
+  }
+
+  /** 手动增删/清空某段群聊的共识白板（供前端白板条直接编辑） */
+  updateBoard(sessionId: string, patch: { add?: string; remove?: string; clear?: boolean }): string[] {
+    if (patch.clear) {
+      this.boards.delete(sessionId);
+      this.persistRelays();
+      return [];
+    }
+    const cur = this.boards.get(sessionId) ?? [];
+    let next = patch.remove ? cur.filter((x) => x !== patch.remove) : [...cur];
+    const added = patch.add?.trim();
+    if (added && !next.includes(added)) next.push(added);
+    next = next.slice(-16);
+    if (next.length) this.boards.set(sessionId, next);
+    else this.boards.delete(sessionId);
+    this.persistRelays();
+    return [...next];
   }
 
   constructor(private deps: GroupSessionDeps) {
@@ -291,6 +323,29 @@ export class GroupSessionRunner {
       return { ok: joined.ok, sessionId: sid, joined: true, turns: 0, rounds: 0, reason: "quiet" as const, lastText: "", conclusion: null, reasonText: "插进正在进行的接力", groupName: g.name };
     }
     const text = contentText(typeof content === "string" ? content : content);
+    // G12 D：停 / 恢复 @某 bot — 只改搁置名单，不开接力
+    const holdCmd = parseHoldCommand(text);
+    if (holdCmd) {
+      store.addMessage({ sessionId: sid, from: "user", to: groupId, role: "user", content: content as any, kind: "chat", createdAt: Date.now() });
+      const ids = resolveHoldBotIds(holdCmd.names, store.listBots(), g.members);
+      if (!ids.length) {
+        store.addMessage({
+          sessionId: sid, from: "system", to: "user", role: "assistant",
+          content: `没认出要${holdCmd.kind === "hold" ? "搁置" : "恢复"}的成员。可以说「${holdCmd.kind === "hold" ? "停" : "恢复"} @名字」。`,
+          kind: "event", createdAt: Date.now(),
+        });
+        return { ok: true as const, sessionId: sid, turns: 0, rounds: 0, reason: "quiet" as const, lastText: "", conclusion: null, reasonText: "搁置口令未匹配成员", groupName: g.name };
+      }
+      const nextHeld = withHeldBotIds(g.settings?.heldBotIds, ids, holdCmd.kind === "hold");
+      groups.update(groupId, { settings: { heldBotIds: nextHeld } });
+      const names = ids.map((id) => store.getBot(id)?.name ?? id).join("、");
+      store.addMessage({
+        sessionId: sid, from: "system", to: "user", role: "assistant",
+        content: holdCmd.kind === "hold" ? `已搁置 ${names}：本轮结束后跳过它，直到恢复或再次点名` : `已恢复 ${names}`,
+        kind: "event", createdAt: Date.now(),
+      });
+      return { ok: true as const, sessionId: sid, turns: 0, rounds: 0, reason: "quiet" as const, lastText: "", conclusion: null, reasonText: holdCmd.kind === "hold" ? "已搁置成员" : "已恢复成员", groupName: g.name };
+    }
     store.addMessage({ sessionId: sid, from: "user", to: groupId, role: "user", content: content as any, kind: "chat", createdAt: Date.now() });
     const freshId = store.listMessages(sid).at(-1)?.id ?? 0;
     const held = this.relays.get(sid);
@@ -298,6 +353,8 @@ export class GroupSessionRunner {
     const live = this.inbox.get(sid) ?? [];
     this.inbox.set(sid, live);
     const named = await this.who(text, "user", { room: g.members });
+    // 再次点名 = 解除搁置
+    if (named.length) this.unholdNamed(groupId, named);
     const extra = live.splice(0);
     const incoming = { text, targets: named, explicit: named.length > 0 };
     if (resuming && named.length === 0 && held!.queue[0]) {
@@ -314,24 +371,72 @@ export class GroupSessionRunner {
     const stretchBase = Math.max(0, maxTurns - ceiling);
     const nameOf = (id: string) => store.getBot(id)?.name ?? id;
     const mod = this.moderator(g);
-    // 按需发言：@ / 【交给】/ @everyone 决定谁开口；没点名只让主持人先说，绝不默认全员齐声
-    const openers = named.length
+    const heldIds = new Set(groups.get(groupId)?.settings?.heldBotIds ?? []);
+    // 按需发言：@ / 【交给】/ @everyone 决定谁开口；没点名只让主持人先说，绝不默认全员齐声；跳过搁置中的
+    const openers = (named.length
       ? named
-      : [mod?.id ?? g.members[0]].filter((id): id is string => !!id);
+      : [mod?.id ?? g.members[0]].filter((id): id is string => !!id)
+    ).filter((id) => !heldIds.has(id) || named.includes(id));
     const memberNames = g.members.map(nameOf).join("、");
     const outsiders = store.listBots().filter((b) => !g.members.includes(b.id)).map((b) => b.name).join("、");
     const decided = this.boardOf(sid);
+    const mode: GroupMode = g.settings?.mode ?? "relay";
     const rules = this.roomRules({
       memberNames,
       outsiders,
       goal: g.settings?.goal,
       decided,
       modName: mod?.name,
+      mode,
     });
     const pinged = resuming ? [] : named;
     let lastText = "";
     const progress = (p: Partial<GroupProgress>) => hooks.onProgress({ sessionId: sid, groupId, max: ceiling, state: "running", board: this.boardOf(sid), ...p });
     const speak = this.speaker(g, sid, userMsgId, hooks);
+
+    // 并发头脑风暴模式：所有活跃成员（或被点到的多位成员）并发独立输出观点，再由主持人汇总结论卡
+    if (!resuming && mode === "parallel") {
+      const targets = (named.length
+        ? named
+        : g.members.filter((id) => !heldIds.has(id) && store.getBot(id))
+      ).filter((id) => !!store.getBot(id));
+      if (targets.length >= 2) {
+        try {
+          progress({ state: "running", turn: 0, total: 0, max: targets.length, round: 1, speaker: `并发中（${targets.map(nameOf).join(" / ")}）`, next: [] });
+          let doneCount = 0;
+          const outputs = await runPool(targets, 4, async (botId, idx) => {
+            if (hooks.signal?.aborted) return "";
+            const prompt = `[群聊「${g.name}」· 并发头脑风暴] 请直接从你的专业视角独立回应用户的问题：${seed}\n${rules}\n（当前为并发头脑风暴模式：只需给出你自己的核心观点、方案与风险判断，无需 @ 或等待其他人。）`;
+            const replyText = await speak(botId, idx + 1, prompt, {
+              memoryText: seed,
+              content: idx === 0 ? content : prompt,
+              meta: { replyTo: "user" },
+            });
+            doneCount++;
+            this.capture(sid, botId, replyText);
+            progress({ state: "running", turn: doneCount, total: doneCount, max: targets.length, round: 1, speaker: `${nameOf(botId)} 已完成（${doneCount}/${targets.length}）`, next: [] });
+            return replyText;
+          });
+          lastText = [...outputs].reverse().find((x) => x.trim()) ?? "";
+          let conclusion: ContentBlock | null = null;
+          if (mod && !hooks.signal?.aborted && outputs.filter((x) => x.trim()).length >= 2) {
+            progress({ state: "conclusion", speaker: mod.name });
+            hooks.onStream({ sessionId: sid, botId: mod.id, turn: "c", block: { type: "text", text: "" } });
+            conclusion = await this.conclusion(g, sid, userMsgId, mod, hooks.signal).catch(() => null);
+            if (conclusion && conclusion.type === "conclusion") {
+              this.noteBoard(sid, collectDecisions(conclusion.decisions.map((d) => `定了：${d}`).join("\n")));
+              store.addMessage({ sessionId: sid, from: mod.id, to: "user", role: "assistant", content: [conclusion], kind: "chat", createdAt: Date.now(), meta: { tag: "conclusion" } });
+            }
+          }
+          const reasonText = hooks.signal?.aborted ? RELAY_REASON_TEXT.stopped : `并发头脑风暴完成（${targets.length} 位成员）`;
+          hooks.onProgress({ sessionId: sid, groupId, max: targets.length, state: "done", turn: doneCount, total: doneCount, reason: reasonText, board: this.boardOf(sid) });
+          return { ok: true as const, sessionId: sid, turns: doneCount, rounds: 1, reason: (hooks.signal?.aborted ? "stopped" : "quiet") as RelayReason, lastText, conclusion, reasonText, groupName: g.name };
+        } finally {
+          this.inbox.delete(sid);
+        }
+      }
+    }
+
     if (!resuming) {
       this.remember(sid, { sessionId: sid, groupId, status: "running", queue: [], roundLeft: 0, round: 1, turns: 0, ending: false, seedText: seed, userMsgId, maxTurns });
     }
@@ -409,9 +514,9 @@ export class GroupSessionRunner {
     // 已经在群里说话：禁止再 group.send / 连环 bot.ask，否则会空转套娃
     const roomSystem = [
       `你正在群聊「${g.name}」里发言，消息会直接出现在这个群里。`,
-      "不要调用 group.send（你已经在群里了）。",
-      "不要调用 bot.ask / ui.*；有话直接说。",
-      "不要复述系统规则或思考过程，只输出要对群友说的正文。",
+      "不要调用 group.send（你已经在群里了），不要调用 ui.ask / ui.confirm。",
+      "需要群内成员接话时直接 @名字 或在末尾写「【交给】名字」；仅在确需私下核对群外成员细节时才用 bot.ask。",
+      "不要复述系统规则，直接输出有信息量的正文。",
       hooks.extraSystem?.trim() || "",
     ].filter(Boolean).join("\n");
     return async (botId: string, turn: number | string, prompt: string, extra: { memoryText?: string | null; meta?: Partial<MessageMeta>; content?: string | ContentBlock[] }) => {
@@ -422,10 +527,31 @@ export class GroupSessionRunner {
       push({ type: "text", text: "" });
       try {
         const out = await runtime.handleStream(
-          { bot, from: "user", text: prompt, content: extra.content ?? prompt, sessionId: sid, history: store.listMessages(sid).filter((m) => m.id !== triggerMsgId && m.kind !== "event").slice(-200) },
+          { bot, from: "user", text: prompt, content: extra.content ?? prompt, sessionId: sid, history: store.listMessages(sid).filter((m) => m.id !== triggerMsgId && m.kind !== "event").slice(-60) },
           { onBlock: push, signal: hooks.signal, skipUserRecord: true, memoryText: extra.memoryText ?? null, autoEventMemory: false, meta: extra.meta, extraSystem: roomSystem },
         );
-        return out.text;
+        let text = out.text;
+        // 保留 tool_call / thinking 块供折叠轨迹胶囊与 Diff 展示；仅在做了工具但完全没有正文时补要一句摘要
+        const last = [...store.listMessages(sid)].reverse().find((m) => m.from === botId && m.role === "assistant" && Array.isArray(m.content));
+        if (last?.id != null && Array.isArray(last.content)) {
+          const blocks = last.content as ContentBlock[];
+          const hadWork = blocks.some((b) => b.type === "thinking" || b.type === "tool_call");
+          const visibleText = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n").trim();
+          const emptyFinal = !visibleText;
+          if (emptyFinal && hadWork && !hooks.signal?.aborted) {
+            const retry = await runtime.handleStream(
+              {
+                bot, from: "user",
+                text: "刚才工具跑完了，但群友看不到结论。请用一两句简洁写清结果，不要再调用工具。",
+                sessionId: sid,
+                history: store.listMessages(sid).filter((m) => m.id !== triggerMsgId && m.kind !== "event").slice(-60),
+              },
+              { onBlock: push, signal: hooks.signal, skipUserRecord: true, memoryText: null, autoEventMemory: false, meta: extra.meta, extraSystem: roomSystem },
+            );
+            if (retry.text.trim()) text = retry.text.trim();
+          }
+        }
+        return text;
       } catch (e) {
         if (!hooks.signal?.aborted) {
           store.addMessage({ sessionId: sid, from: botId, to: "user", role: "assistant", content: `❌ ${bot.name} 回复失败：${e instanceof Error ? e.message : String(e)}`, kind: "chat", createdAt: Date.now() });
@@ -445,6 +571,7 @@ export class GroupSessionRunner {
     decided?: string[];
     modName?: string;
     waitingFor?: string;
+    mode?: GroupMode;
   }): string {
     const bits = [
       `成员有 ${opts.memberNames}`,
@@ -453,15 +580,15 @@ export class GroupSessionRunner {
       opts.decided?.length ? `已定事项：${opts.decided.join("；")}` : "",
       opts.modName ? `主持人是 ${opts.modName}` : "",
       opts.waitingFor ? `${opts.waitingFor} 在等回应，直接回它说的内容` : "",
+      opts.mode === "debate" ? "当前为评审辩论模式：请主动指出前序方案的盲点、风险、边界条件与替代权衡，不要一味附和" : "",
       "只代表你自己发言，不要替别人说话",
-      "想让谁接话，回复末尾另起一行写「【交给】名字」；要全员写「【交给】全员」或 @everyone / @所有人；没有就写「【交给】无」（这行不显示在群里）。也可以直接 @ 名字",
+      opts.mode === "parallel" ? "" : "想让谁接话，回复末尾另起一行写「【交给】名字」；要全员写「【交给】全员」或 @everyone / @所有人；没有就写「【交给】无」（这行不显示在群里）。也可以直接 @ 名字",
       "只是提到某人、不需要对方说话，就不要【交给】也不要 @",
-      "需要谁说话就在群里 @ / 【交给】；不要用 bot.ask 把同一句提示私下转给多人",
-      "bot.ask 仅用于核对某一细节，且结论必须带回群里用一句话说清",
+      "需要群内成员接话直接 @ / 【交给】，不要用 bot.ask 私下群发",
       "定下来的事写成「定了：…」，要撤掉写「取消：原来的那句」",
       "不要调用 ui.ask / ui.confirm；需要用户拍板的事写在发言里",
       opts.modName ? "由主持人在结论里统一汇总" : "等用户回复",
-      `讨论有了结论时在末尾写「${GROUP_END_MARK}」`,
+      opts.mode === "parallel" ? "" : `讨论有了结论时在末尾写「${GROUP_END_MARK}」`,
       opts.waitingFor ? "没什么要补充就简短回应一句" : "",
     ].filter(Boolean);
     return `（群聊规则：${bits.join("；")}。）`;
@@ -586,12 +713,29 @@ export class GroupSessionRunner {
     }
   }
 
-  /** 还没开口的成员若已经离群或被删掉，就跳过。被点名拉进来的说完这一句 */
+  /** 还没开口的成员若已经离群或被删掉，就跳过。被点名拉进来的说完这一句。搁置中的跳过，除非本轮被明确点名。 */
   private canSpeak(groupId: string, item: { id: string; invited?: boolean; by: string | null }): boolean {
     const now = this.deps.groups.get(groupId);
     if (!now || !this.deps.store.getBot(item.id)) return false;
+    const held = (now.settings?.heldBotIds ?? []).includes(item.id);
+    if (held) {
+      // 用户再次点名 → 解除搁置并允许说；bot 交接点名也算「点名」
+      if (item.by === "user" || (item.by && item.by !== item.id) || item.invited) {
+        this.unholdNamed(groupId, [item.id]);
+        return now.members.includes(item.id) || !!item.invited;
+      }
+      return false;
+    }
     if (item.invited || (item.by && item.by !== "user")) return true;
     return now.members.includes(item.id);
+  }
+
+  private unholdNamed(groupId: string, ids: string[]) {
+    const g = this.deps.groups.get(groupId);
+    if (!g?.settings?.heldBotIds?.length || !ids.length) return;
+    const prev = g.settings.heldBotIds;
+    if (!ids.some((id) => prev.includes(id))) return;
+    this.deps.groups.update(groupId, { settings: { heldBotIds: withHeldBotIds(prev, ids, false) } });
   }
 
   /** 结论卡片任务分派执行 */
@@ -606,17 +750,34 @@ export class GroupSessionRunner {
       ...m,
       content: (m.content as ContentBlock[]).map((b) => (b.type === "conclusion" ? { ...b, tasks: b.tasks.map((t, i) => (indexes.includes(i) ? { ...t, dispatched: true } : t)) } : b)),
     }));
-    let n = 0;
-    for (const { t } of picked) {
-      if (hooks.signal?.aborted) break;
+    let doneCount = 0;
+    const runningNames = new Set<string>();
+    const syncDispatchProgress = () => {
+      const active = [...runningNames].join(" / ");
+      hooks.onProgress({
+        sessionId: sid,
+        groupId,
+        state: "running",
+        turn: doneCount,
+        max: picked.length,
+        speaker: active ? `并发执行中：${active}` : `已完成 ${doneCount}/${picked.length}`,
+        next: [],
+        dispatch: true,
+        board: this.boardOf(sid),
+      });
+    };
+    const sid = sessionId;
+    await runPool(picked, 3, async ({ t }, idx) => {
+      if (hooks.signal?.aborted) return;
       const bot = store.getBot(t.ownerId!)!;
-      hooks.onProgress({ sessionId, groupId, state: "running", turn: ++n, max: picked.length, speaker: bot.name, next: picked.slice(n).map((x) => x.t.owner), dispatch: true });
-      const push = (b: ContentBlock) => hooks.onStream({ sessionId, botId: bot.id, turn: `d${n}`, block: b });
+      runningNames.add(bot.name);
+      syncDispatchProgress();
+      const push = (b: ContentBlock) => hooks.onStream({ sessionId, botId: bot.id, turn: `d${idx + 1}`, block: b });
       push({ type: "text", text: "" });
       hooks.setRunning(bot.id, sessionId, t.task.slice(0, 60));
       try {
         await runtime.handleStream(
-          { bot, from: "user", text: `[群聊「${g.name}」] 主持人把这项任务分派给你：${t.task}\n现在就开始做：需要工具就调用工具，产出的文件用 file.send 交付，做完在群里简短汇报结果。`, sessionId, history: store.listMessages(sessionId).filter((m) => m.kind !== "event").slice(-120) },
+          { bot, from: "user", text: `[群聊「${g.name}」] 主持人把这项任务分派给你：${t.task}\n现在就开始做：需要工具就调用工具，产出的文件用 file.send 交付，做完在群里简短汇报结果。`, sessionId, history: store.listMessages(sessionId).filter((m) => m.kind !== "event").slice(-60) },
           { onBlock: push, signal: hooks.signal, skipUserRecord: true, memoryText: null, autoEventMemory: false, meta: { replyTo: "user" }, extraSystem: hooks.extraSystem },
         );
       } catch (e) {
@@ -624,11 +785,14 @@ export class GroupSessionRunner {
           store.addMessage({ sessionId, from: bot.id, to: "user", role: "assistant", content: `❌ ${bot.name} 执行失败：${e instanceof Error ? e.message : String(e)}`, kind: "chat", createdAt: Date.now() });
         }
       } finally {
+        runningNames.delete(bot.name);
+        doneCount++;
         hooks.setIdle(bot.id);
+        syncDispatchProgress();
       }
-    }
-    store.addMessage({ sessionId, from: "system", to: "user", role: "assistant", content: hooks.signal?.aborted ? "分派执行已停止" : `分派执行完成 · ${picked.length} 项任务`, kind: "event", createdAt: Date.now() });
-    hooks.onProgress({ sessionId, groupId, state: "done", dispatch: true, reason: hooks.signal?.aborted ? "你停止了执行" : "任务都已执行" });
+    });
+    store.addMessage({ sessionId, from: "system", to: "user", role: "assistant", content: hooks.signal?.aborted ? "分派执行已停止" : `并发分派执行完成 · ${picked.length} 项任务`, kind: "event", createdAt: Date.now() });
+    hooks.onProgress({ sessionId, groupId, state: "done", dispatch: true, reason: hooks.signal?.aborted ? "你停止了执行" : "任务都已执行", board: this.boardOf(sessionId) });
     return { ok: true as const, count: picked.length };
   }
 

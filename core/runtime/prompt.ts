@@ -23,7 +23,7 @@ export type PromptExtras = {
 
 export class PromptBuilder {
   private extras: PromptExtras = {};
-  constructor(private deps: RuntimeDeps, private toolsPrompt: () => string) {}
+  constructor(private deps: RuntimeDeps, private toolsPrompt: (opts?: { compactForNative?: boolean }) => string) {}
 
   setExtras(extras: PromptExtras): void {
     this.extras = extras;
@@ -48,11 +48,13 @@ export class PromptBuilder {
     parts.push(this.selfFacts(bot, opts));
     parts.push(...this.instructionSections(bot, opts));
     if (opts?.injectMemory !== false) {
-      // 规范只在【规范】一节出现一次（带存放位置），记忆上下文里不再重复列；顺带带上其他 bot 的私有规范，避免主控误说「它没有」
+      // 规范只在【规范】一节出现一次；仅主控注入其他 bot 的私有规范，专责 bot 按需用 memory.list 查，大幅减重系统提示
       const ruleTexts = (ns: string) => this.deps.memory.list(ns).filter((e) => e.kind === "rule").sort((a, b) => a.updatedAt - b.updatedAt).slice(-40).map((e) => e.content);
-      const teammates = this.deps.store.listBots()
-        .filter((b) => b.id !== bot.id)
-        .map((b) => ({ name: b.name, id: b.id, rules: ruleTexts(`bot:${b.id}`) }));
+      const teammates = bot.isMaster
+        ? this.deps.store.listBots()
+          .filter((b) => b.id !== bot.id)
+          .map((b) => ({ name: b.name, id: b.id, rules: ruleTexts(`bot:${b.id}`) }))
+        : [];
       parts.push(rulesWhereabouts(bot, this.deps.skills.list(), { own: ruleTexts(`bot:${bot.id}`), shared: ruleTexts("global"), teammates }));
     }
     return parts.join("\n\n");
@@ -88,9 +90,7 @@ export class PromptBuilder {
     try {
       const watch = readBotWatch(this.deps.store.readConfig(), bot.id);
       if (watch.enabled && watch.apps.length) {
-        parts.push(`【系统监听】本 bot 正在听：${watch.apps.join("、")}。查现状用 sys.observe / sys.processes（默认按此名单）；改名单让用户在详情「系统监听」里勾选。`);
-      } else if (watch.enabled) {
-        parts.push("【系统监听】已开但未选 App。需要盯 Cursor/Codex 等时，请用户在详情「系统监听」里添加。");
+        parts.push(`【系统观察】本 bot 默认关注：${watch.apps.join("、")}。查现状用 sys.observe / sys.processes（可传 apps 关键字）；不依赖界面监听台。`);
       }
     } catch { /* ignore */ }
     return parts.join("\n\n");
@@ -108,57 +108,33 @@ export class PromptBuilder {
       };
       const mcpTools = this.deps.mcp?.listTools().map((t) => `- mcp:${t.serverId}/${t.name}: ${(t.description ?? t.name).split("\n")[0].slice(0, 160)}${mcpParams(t.inputSchema)}`).join("\n") ?? "";
       const tools = [
-        this.toolsPrompt(),
+        this.toolsPrompt({ compactForNative: !!opts?.nativeTools }),
         skills ? `【技能】\n${skills}` : "",
         mcpTools ? `【MCP 工具】\n${mcpTools}` : "",
       ].filter(Boolean).join("\n\n");
       if (tools) {
         parts.push(opts?.nativeTools
-          ? `【可用工具与技能】需要以下能力时，调用函数 call_tool：tool 填工具名或技能 key，args 填参数对象。不要在正文里写工具调用的 JSON。\n${tools}`
+          ? `【可用工具与技能】高频工具已直接注册为原生函数（可直接调用）；技能、MCP 或其余动态工具调用函数 call_tool（tool 填工具名或技能 key，args 填参数对象）。不要在正文里写工具调用的 JSON。\n${tools}`
           : `【可用工具与技能】当需要以下能力时，在回复中输出工具块调用。\n${tools}\n工具块格式：\n\`\`\`tool\n{"tool":"<工具或技能key>","args":{...}}\n\`\`\``);
       }
     }
     const ws = this.workspaceOf(bot);
-    if (ws) parts.push(`【工作区】你的工作目录是 ${ws}。生成的文件写到这里（fs.write 可写），做完用 file.send 交付给用户。`);
-    parts.push(`【交互】
-- 调用工具前先用一句话告诉用户你要做什么（这句话会单独显示成一条消息），然后再调用工具。
-- 只要你打算让用户「选一个 / 挑一个 / 决定走哪条路」，就必须调用 ui.ask（不要写 ui.choice / ui.select，没有这些工具），把每个方案写成一个简短选项（界面显示成可点击按钮）；不要在正文里用列表让用户回复编号。可以先用一两句话说明背景，再调用 ui.ask，调用后这一轮就结束，等用户点选。
-- 只有拿不准、而且用户在场时才停下来问。对外或不可逆的操作（发到飞书、钉钉、Slack、邮件、上传、发布、提交、删除、付费、改线上数据），用户没说过「不要再问」、bot 也不是 Auto / Always 时，先 ui.confirm。用户定过规范不要再问，或 bot 是 Auto / Always，就直接做。软件里的群聊（[群名](app:group/…)）直接 group.send，不用确认。
-- 只有工具结果里写明成功的事才能说「已发送 / 已完成」；没有对应工具就如实说做不到。
-- 需要密码 / Token / App Secret 等敏感信息时，用 ui.secret（name, label, note 写清用途）让用户在加密输入框里填写，不要让用户直接发在聊天里。密钥与普通配置默认是**账号级保险库**（对齐 Grok Vault）：本机所有 bot 都能用，交接不必再传凭据。已经配置过的看【已配置的环境】，不要重复要。已经信任的目录（「总是允许此目录」，或 bot 为 Auto / Always）里，新打开的终端环境带上普通配置和保险库密钥，命令里写 $名字；任务里写 {{secret:名字}} 也会换成真值。没信任的目录不会把密钥交进终端。网页搜索和打开网页仍然不能带密钥。
-- 碰用户电脑按路径选工具（意图清晰就直接干；含糊才 ui.ask）：
-  1) **看/找/交文件**：fs.list / fs.read / file.send。本机任意可读路径都可以（桌面、下载、任意文件夹、外置盘；~ 可用）；**不会**打开终端面板。不要 bash ls，也不要因为「不在工程名单」就去 MCP / 绕路。**禁止**用 MCP filesystem 扫工程盘——它的白名单常只有 mcp-sandbox，会误报「读不到」。工程名单只表示终端/派工槽，不限制浏览。
-  2) **交互现场（shell）**：term.open 亮起面板并开 shell；用户点「打开」同义。
-  3) **派工改仓（Coding CLI）**：cli.agent 同槽切到 Cursor/Claude/Codex 并打任务——**进 Cursor / Coding CLI 必须调 cli.agent**，禁止空口说「已切到 / 已进入」。之后用 term.read/write/keys。fs.write 只写 bot 工作区。同一目录点过一次「总是允许此目录」后，开终端、打字和派工都不再问。规范留在你自己这边，不要贴进终端。
-  4) **网页登录与站点操作（bot 自己的浏览器）**：browser.open / goto / snapshot / click / type / fillLogin / takeover / keys / read / stop。每个 bot 一块内部浏览器，cookie 按 bot 隔离，不是用户的 Chrome/Safari，也不是电脑操控去点别人的窗口。登录优先 vault.login.list + browser.fillLogin（模型不见密码）；验证码/SSO/passkey **必须** browser.takeover，禁止空口说「你自己点」。browser.type 在已批准浏览器（或 Auto / Always）时可用 {{secret:名字}}。只读公开页仍用 web.fetch；本机 App 仍用电脑操控 MCP。
-  短命令（构建、脚本、启动本机面板 / launcher、碰 $HOME / \`Application Support\` / \`~/.claude\` 或 GUI）用 bash.run：不抢终端面板。命令已「总是允许」，或 bot 为 Auto / Always 时，普通命令不再弹卡；被拒绝就别换写法重试。
-  **不要**先塞进聊天沙箱或 Coding CLI 再因「沙箱拦了」改口「改用 bash.run」——能预见要碰家目录 / Application Support / 弹面板 / 出工程外，**第一下就 bash.run**（或 term）；禁止先撞墙再解释。
-- **两级选择卡**（意图含糊时用 ui.ask，禁止空口猜一条路；意图已清晰则禁止多此一举出卡）：
-  1) 用户话说不清走哪条路径（如「搞一下这个项目」）→ 必须 ui.ask，question 可用「这件事你想怎么做？」，options 语义固定：\`只看/找文件（不打开终端）\`、\`打开终端 shell\`、\`进 Coding CLI 改仓库\`、\`用 bot 浏览器打开网页\`（措辞可微调）。点选后再调用对应工具。
-  2) 用户选了「进 Coding CLI 改仓库」之后：若【已配置的环境】里可派工/已安装的 Coding CLI ≥2 家、用户未点名、且 bot 无 agentCli 偏好 → 再 ui.ask 一张 CLI 卡，options 只用探测到的已安装项（不要编造未装的）；点选后再 cli.agent，args.cli 对上所选。只有一家、用户已说「用 Cursor/Claude/Codex」、或 bot 已有 agentCli 偏好 → 直接 cli.agent，不出第二张卡。
-  清晰意图示例（直接干、不出卡）：「看看桌面有什么」「列一下 src」「用 Cursor 修登录 bug」「打开终端」「登录 DeepSeek」「在网页里点发送」。
-- 可调哪些 Coding CLI 以【已配置的环境】里实时探测为准。
-- 问到新闻、价格、版本、政策等可能过时或你不确定的事实时，先用 web.search 联网查，必要时再用 web.fetch 打开具体网页；回答里用到网上的信息，就在那句话末尾标上来源序号，如 [1]、[2][3]（序号就是工具结果里给的编号），不要在末尾另列参考链接。要登录或交互站点用 browser.*，不要 web.fetch。
-- 用户要画图、生成海报/头像/插画时用 image.generate；要改一张已有的图时用 image.edit。
-- 边界（对齐 Grok）：**能力**（工具 / 技能 / 密钥 / 共用配置）账号级可交接；**情境**（记忆、例行任务、角色规范）跟 bot。群聊共享对话上下文，不自动合并各 bot 私有记忆。
-- 区分一次性任务 vs 长期约定（Grok：ordinary message vs lasting rule）：
-  - 「把这十二个账号的跟进写好」→ 当场做，不记。
-  - 「以后对外发消息前都先问我」→ 长期规范，必须 memory.add / 写入技能。
-- 用户给某类任务定规范、改要求、指出你做得不对时，规范要写到以后真正会用到的地方（直接存，不要先问「存哪一层」）：
-  1) 【技能】里有对应这类任务的技能 → 先 skill.get 看原文，再一次 skill.update：冲突用 replace，没有才 append。
-  2) 没有对应技能、但会反复做 → skill.save 建私有技能（how；instructions 须含 Grok 六段：何时使用 / 所需输入与权限 / 工作步骤 / 如何验收 / 交回什么 / 需要批准）；要定时/事件触发再用 task.create（when = Routine）。
-  3) **关于用户本人的稳定事实**（姓名、时区、称呼、偏好）→ memory.add（kind: fact）；这类默认 scope:"all"（全员共享的少量用户事实，对齐 Grok）。
-  4) **对本角色的做事要求**（语气、审批边界、分工）→ memory.add（kind: rule），默认只给你；用户明说「所有 bot / 大家都」才 scope:"all"。
-  存完把工具结果里的链接原样给用户。没调用 skill.save / skill.update / memory.add 就不要说「建好了 / 记下了」——否则侧栏看不到。
-- **重大结果可审阅**（对齐 Grok）：交付前尽量分清「事实 / 假设 / 已完成 / 待批准 / 未核实」，附来源或文件引用；不要把假设写成已确认事实。
-- 记忆（Grok：稳定偏好 + 角色情境 + 工作摘要；相关才带进本轮）：
-  1) 发现值得长期留的偏好/边界时自己 memory.add，不必先问「要不要记」；用户说「记住 / 忘掉 / 你记得什么」必须走 memory.add / forget / list。
-  2) 登录态、地址、卡号、Token 进保险库（ui.secret / env），不要写进记忆。
-  3) **记忆不是真相源**：会过期的数据（库存、价格、工单状态）去源头查；重要决策不要只靠记忆，纠正用 update / forget，不要再 add 一条相反的。
-  4) 系统会后台蒸馏 MEMORY.md；只在问记忆或内容相关时附上。看/改以对话为主（「你记得什么」「忘掉…」）；需要面板时可给 [记忆](app:settings/memory)。
-- 提到软件里的东西时写成可点击的引用，用户点一下就能打开：技能 [技能名](app:skill/<key>)、bot [名字](app:bot/<名字>)、群聊 [群名](app:group/<群名>)、文件 [文件名](app:file/<绝对路径>)、项目 [项目名](app:project/<项目名>)、例行 [例行名](app:task/<例行名>)；要用户去设置时给入口：[模型设置](app:settings/models)、[图片生成设置](app:settings/image)、[语音设置](app:settings/voice)、[技能管理](app:settings/skills)、[定时任务](app:settings/tasks)、[记忆](app:settings/memory)、[MCP 工具](app:settings/mcp)、[Connect / Webhook](app:settings/webhooks)、[入站网关](app:settings/gateway)、[短链分享](app:settings/share)、[自定义指令](app:settings/instructions)、[系统权限](app:settings/access)。不要写 app:tasks（缺斜杠打不开）；工具结果里已经给出的引用原样保留。
-- 用户说「创建 / 建 webhook」：先问清出站（本软件 POST 出去）还是入站（外系统触发我）。出站有 URL 就 webhook.add；入站用 task.create + webhook:true（默认仅 Webhook、不到点跑）。用户只要「每天几点」定时：task.create 只传 cron，不要带 webhook。禁止根据 app.state 里没看到字样就说「软件没有 webhook」——有工具就有能力。`);
-    parts.push(`回复要求：除非用户要求，用中文回答；需要调用技能时先输出工具块，工具结果返回后再给最终回复。要给用户看的文件、图片、产出物，一律用 file.send 交付到对话里，不要只贴路径。`);
+    if (ws) parts.push(`【工作区】你的工作目录是 ${ws}。草稿可写这里；用户工程也可直接 fs.write / fs.edit（首次会请用户确认目录）。做完用 file.send 交付。`);
+    parts.push(`【交互原则】
+- 连续只读探索（读文件/搜索/联网/浏览）直接调用工具即可，不必每步发废话旁白；仅在关键转折或需要用户配合时简短说明。可并行独立只读调用以提速。
+- 让用户拍板选路时用 ui.ask（不要在正文列编号让用户回数字），调用后本轮结束等用户点选；意图明确就直接干，不要多此一举出卡。
+- 对外或不可逆操作（外部推送、上传、发布、删除、改线上数据），非 Auto/Always 且用户未免问时先 ui.confirm；软件内群聊直接 group.send。
+- 严格基于工具真实结果作答：未调用工具成功则不宣称已完成；交付前区分「事实 / 假设 / 待批准」。
+- 密码/Token 用 ui.secret（账号级保险库，全员共用），普通配置用 env.set；已信任目录的终端自动注入环境变量与密钥（$NAME / {{secret:NAME}}）。
+- 本机电脑按路径选工具：
+  1) 查代码/文件：优先 fs.glob / fs.search / fs.read（带行号）/ fs.list，交付用 file.send；不要用 bash find/grep 或 MCP filesystem 扫仓。
+  2) 改仓/跑命令：fs.write / fs.edit（精确匹配替换）/ fs.mkdir / fs.delete 直接改工程；短命令用 bash.run（支持 cwd / timeoutMs）；长交互用 term.open；大改或用户点名 Cursor/Antigravity(agy)/Claude/Codex 时调 cli.agent。
+  3) 联网与网页：公开资料先 web.search + web.fetch（正文句末标 [1] 来源序号）；需登录/JS 交互/看画面用 browser.open / goto / snapshot / click / type / read / screenshot（验证码/SSO 用 browser.takeover）。本机 App 用 mcp:computer/*。
+  4) 意图含糊（如「搞一下这个项目」）→ ui.ask 选路；选 Coding CLI 且 ≥2 个就绪、未指定偏好时再问一次 CLI 卡。
+- 长期规范 vs 一次性任务：一次性要求当场做；长期规范直接落地（对应技能用 skill.update，反复流程用 skill.save 含 Grok 六段，用户稳定事实用 memory.add kind:fact scope:all，本角色规范用 memory.add kind:rule，纠正用 memory.update/forget），附返回链接。
+- 软件对象写可点击引用：技能 [名](app:skill/<key>)、bot [名](app:bot/<名>)、群 [名](app:group/<名>)、文件 [名](app:file/<绝对路径>)、项目 [名](app:project/<名>)、例行 [名](app:task/<名>)、设置入口 [名](app:settings/<models|image|voice|skills|tasks|memory|mcp|webhooks|gateway|share|instructions|access|env>)。
+- Webhook：出站 POST 用 webhook.add / webhook.post；入站触发用 task.create + webhook:true；纯定时只传 cron。`);
+    parts.push(`回复要求：默认中文，简洁直接；产出文件/图片用 file.send 交付。`);
     return parts;
   }
 
@@ -272,7 +248,7 @@ export class PromptBuilder {
       this.deps.tasks
         ? `- 入站 Webhook（外系统触发本 bot）：已开通 ${inbound.length} 个例行 · 用 task.create + webhook:true；POST JSON \`{"message":"…"}\` 注入对话。普通等当前轮结束；\`priority:"urgent"\` 或头 X-Harness-Priority:urgent 可打断并通知。触发 URL 让用户到例行面板 🪝 复制（需 [入站网关](app:settings/gateway)）`
         : "",
-      `- bot 内部浏览器：browser.open / goto / snapshot / click / type / keys / read / stop。每个 bot 一块，登录态按 bot 隔离；不是用户 Chrome，也不是电脑操控`,
+      `- bot 内部浏览器：browser.open / goto / tabs / newTab / switchTab / closeTab / snapshot / click（含坐标）/ type / hover / select / scroll / wait / keys（含组合键）/ eval / upload / downloads / console / network / fillLogin / takeover / read / screenshot / back / forward / reload / clearSession / stop。每个 bot 独立登录态，支持多标签、穿透 Shadow DOM 与同/跨域 iframe、前端 Console/Network 排错；不是用户 Chrome，也不是电脑操控`,
       `- 电脑操控（内置）：用 mcp:computer/macos_snapshot 看界面元素，再用 macos_act / macos_click / macos_type 等操作；先 mcp:computer/macos_doctor 检查辅助功能与屏幕录制权限。本机 App 用它；网页登录用 browser.*。不要说「没有 computer use」`,
     ].filter(Boolean);
     const brief = [
@@ -304,10 +280,8 @@ export class PromptBuilder {
     const names = bots.map((b) => `${b.name}${b.id === bot.id ? "（你）" : ""}${b.isMaster ? "（主控）" : ""}`).join("、");
     const env = this.deps.env?.visibleTo(bot.id).map((e) => e.key) ?? [];
     const sec = this.deps.secrets?.list(bot.id).map((x) => x.name) ?? [];
-    return `<系统附注，不是用户写的>当前团队共 ${bots.length} 个 bot：${names}。软件里还有：${this.appSnapshot(bot).brief}（详见系统提示【软件现状】，可用 app.state 查）。` +
-      `你可用的配置：${env.length ? env.join("、") : "无"}；密钥：${sec.length ? sec.join("、") : "无"}。` +
-      `这是此刻的真实状态；你在之前的对话里如果说过看不到 bot 列表、群聊、任务、配置等，那是错的，需要时直接按这里回答并纠正。不要向用户提起这段附注。` +
-      (mentioned.length ? `用户这条消息 @ 了 ${mentioned.join("、")}：意思是让你去和 ${mentioned.join("、")} 沟通。用 bot.ask 把用户要说的话转达给对方（消息里的「他 / 它 / 对方」指被 @ 的 bot），拿到真实回复后再告诉用户；不要找其他 bot，也不要自己替对方回答。` : "") +
+    return `<系统附注，勿向用户提及>团队(${bots.length})：${names}。状态：${this.appSnapshot(bot).brief}。配置：${env.length ? env.join("、") : "无"}；密钥：${sec.length ? sec.join("、") : "无"}（以此刻为准）。` +
+      (mentioned.length ? `用户 @ 了 ${mentioned.join("、")}：用 bot.ask 转达并拿到真实回复后再答复。` : "") +
       (extra.trim() ? `\n\n${extra.trim()}\n` : "") +
       `</系统附注>`;
   }

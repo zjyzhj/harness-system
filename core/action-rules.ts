@@ -67,7 +67,7 @@ export class ActionRuleStore {
     if (t.length < 2) throw new Error("规则至少两个字");
     const kind = this.rules.filter((r) => r.decision === decision);
     if (kind.length >= ACTION_RULE_CAP) {
-      throw new Error(`${decision === "ask_first" ? "Ask first" : "Allow"} 规则最多 ${ACTION_RULE_CAP} 条`);
+      throw new Error(`${decision === "ask_first" ? "先问" : "允许"}规则最多 ${ACTION_RULE_CAP} 条`);
     }
     // 同文同决策去重
     const dup = this.rules.find((r) => r.decision === decision && norm(r.text) === norm(t));

@@ -116,8 +116,8 @@ export class ConnectorStore {
   upsertWebhook(input: { id?: string; name: string; url: string; note?: string; headers?: Record<string, string> }): WebhookEndpoint {
     const name = input.name.trim();
     const url = input.url.trim();
-    if (!name || !url) throw new Error("Webhook 需要 name 和 url");
-    if (!/^https?:\/\//i.test(url)) throw new Error("Webhook url 需以 http(s):// 开头");
+    if (!name || !url) throw new Error("填写名称和地址");
+    if (!/^https?:\/\//i.test(url)) throw new Error("地址要以 http:// 或 https:// 开头");
     const id = input.id?.trim() || randomUUID();
     const w: WebhookEndpoint = {
       id,

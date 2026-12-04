@@ -54,12 +54,15 @@ describe("agent-registry", () => {
     expect(bot.role).toContain("翻译");
     expect(bot.model).toBe("claude");
     expect(bot.systemPrompt).toContain("翻译");
+    expect(bot.petEnabled).toBe(false);
     expect(store.getBot(bot.id)?.id).toBe(bot.id);
   });
   test("ruleParse 关键词抽取", () => {
     const p = ruleParse("创建一个写代码的 bot 叫小码");
     expect(p.name).toContain("小码");
     expect(p.role).toContain("编程");
+    expect(p.petEnabled).toBe(false);
+    expect(ruleParse("创建 bot：小宠，要桌宠").petEnabled).toBe(true);
     expect(extractModel("用 deepseek-chat 模型")).toBe("deepseek-chat");
   });
 });

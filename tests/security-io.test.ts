@@ -83,7 +83,11 @@ describe("联网与外部内容", () => {
     const env = mcpEnv({ FOO: "1" });
     expect(env.SUPER_SECRET_TEST).toBeUndefined();
     expect(env.FOO).toBe("1");
-    expect(env.PATH).toBe(process.env.PATH!);
+    // 会补全 ~/.local/bin、Homebrew 等，但仍保留原 PATH 条目
+    for (const part of (process.env.PATH ?? "").split(":").filter(Boolean).slice(0, 5)) {
+      expect(env.PATH).toContain(part);
+    }
+    expect(env.PATH).toMatch(/\/opt\/homebrew\/bin|\/usr\/local\/bin/);
     delete process.env.SUPER_SECRET_TEST;
   });
 });

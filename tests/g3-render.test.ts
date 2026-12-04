@@ -18,7 +18,8 @@ describe("G3 common-render", () => {
     ];
     const out = renderBlocks(blocks);
     expect(out).toContain("<strong>世界</strong>");
-    expect(out).toContain("tool-card");
+    expect(out).not.toContain("tool-card");
+    expect(out).not.toContain("fs.read");
     expect(out).toContain('class="lang-ts"');
     expect(out).toContain("<pre class=\"code-block\">");
   });
@@ -54,5 +55,14 @@ describe("G3 common-render", () => {
     expect(formatBytes(500)).toBe("500 B");
     expect(formatBytes(2048)).toBe("2.0 KB");
     expect(formatBytes(5 * 1048576)).toBe("5.0 MB");
+  });
+
+  test("例行时间能还原成可调整的频率", () => {
+    const { parseRoutineSchedule, routineScheduleToCron } = sandbox;
+    expect(parseRoutineSchedule("*/5 * * * *")).toEqual({ freq: "every", every: 5 });
+    expect(routineScheduleToCron({ freq: "every", every: 5 })).toBe("*/5 * * * *");
+    expect(parseRoutineSchedule("30 9 * * 1-5")).toMatchObject({ freq: "work", time: "09:30" });
+    expect(parseRoutineSchedule("*/60 * * * *").freq).toBe("cron");
+    expect(routineScheduleToCron({ freq: "hour", minute: 0 })).toBe("0 * * * *");
   });
 });

@@ -89,7 +89,7 @@ export type ConsentDecider = (req: ConsentRequest) => Promise<ConsentDecision> |
 export const CAP_LABELS: Record<Cap, string> = {
   notify: "系统通知",
   clipboard: "剪贴板",
-  fs: "文件读写",
+  fs: "写本机文件",
   "bash:read": "命令·只读",
   "bash:dev": "命令·开发(git/构建)",
   "bash:net": "命令·网络",
@@ -102,7 +102,7 @@ export const CAP_LABELS: Record<Cap, string> = {
   "net:local": "访问本机 / 局域网地址",
   "skill:shared": "修改共享技能",
   "cli:agent": "派本机 Coding CLI 改工程",
-  "term:open": "在工程目录打开终端",
+  "term:open": "在工程目录打开后台终端",
   "browser:open": "打开 bot 内部浏览器",
   "mcp:manage": "安装 / 移除 MCP server",
   "webhook:out": "出站 Webhook（登记 / POST）",
@@ -112,6 +112,8 @@ export const CAP_LABELS: Record<Cap, string> = {
 export function capLabel(cap: string): string {
   return (CAP_LABELS as Record<string, string>)[cap] ?? (cap.startsWith("mcp:") ? `MCP 工具 ${cap.slice(4)}` : cap);
 }
+
+export { consentDecisionChoices, consentHeadline } from "./consent-copy";
 
 export class ConsentCenter {
   private grants = new Map<string, Grant>();   // key: botId:cap
@@ -124,6 +126,11 @@ export class ConsentCenter {
   private termPaths: TermOpenPathGrant[] = [];
   /** Grok Custom Rules：Ask first / Allow（账号级关键词） */
   readonly actionRules: ActionRuleStore;
+  /**
+   * G12 J：当前线程权限档覆盖（不改 bot 默认）。
+   * 返回 null/undefined → 用 bot 档。
+   */
+  threadMode: ((botId: string) => PermissionMode | null | undefined) | null = null;
 
   constructor(private home: string) {
     this.file = join(home, "consent.json");
@@ -255,8 +262,15 @@ export class ConsentCenter {
     return botId ? this.rules.filter((r) => r.botId === botId || r.botId === "*") : [...this.rules];
   }
 
-  permissionMode(botId: string): PermissionMode {
+  /** bot 默认档（不含线程覆盖；设置页用） */
+  botPermissionMode(botId: string): PermissionMode {
     return this.modes.get(botId) ?? "ask";
+  }
+
+  permissionMode(botId: string): PermissionMode {
+    const thread = this.threadMode?.(botId);
+    if (thread === "ask" || thread === "auto" || thread === "always") return thread;
+    return this.botPermissionMode(botId);
   }
 
   setPermissionMode(botId: string, mode: PermissionMode) {
@@ -419,7 +433,7 @@ export class ConsentCenter {
     this.grantTermOpenPath(botId, prefix);
   }
 
-  /** term.open：与派工共用目录信任。用户点「打开」不经这里。 */
+  /** term.open：与派工 / 写仓共用目录信任。 */
   async requestTermOpen(
     botId: string,
     cwd: string,
@@ -441,6 +455,40 @@ export class ConsentCenter {
     if (decision === "deny") return { granted: false };
     if (decision === "allow-command") {
       this.rememberCodingDir(botId, prefix);
+      return { granted: true, remembered: true };
+    }
+    return { granted: true };
+  }
+
+  /**
+   * G15：写用户工程文件。与 term/cli 共用目录信任；
+   * 「总是允许此目录」后写仓 / 开终端 / 派工都不再问。
+   */
+  async requestFsWrite(
+    botId: string,
+    root: string,
+    description: string,
+    opts?: { reasons?: string[]; unattended?: boolean; suggestAllowRule?: string },
+  ): Promise<{ granted: boolean; remembered?: boolean; viaPathGrant?: boolean }> {
+    const prefix = this.normalizePrefix(root);
+    if (this.hasCodingDir(botId, prefix)) return { granted: true, viaPathGrant: true };
+    // G16：对齐 Grok 本机执行默认「每次问」——仅 Always 免问；Auto 仍要问第一次写根
+    if (this.permissionMode(botId) === "always") return { granted: true };
+    if (opts?.unattended) return { granted: true };
+    if (!this.decider) return { granted: false };
+    const decision = await this.decider({
+      botId,
+      cap: "fs",
+      description,
+      requiresStrongConsent: true,
+      rememberPath: prefix,
+      reasons: opts?.reasons,
+      suggestAllowRule: opts?.suggestAllowRule,
+    });
+    if (decision === "deny") return { granted: false };
+    if (decision === "allow-command") {
+      this.rememberCodingDir(botId, prefix);
+      if (opts?.suggestAllowRule) this.rememberAllowDecision(botId, undefined, decision, opts);
       return { granted: true, remembered: true };
     }
     return { granted: true };
@@ -475,6 +523,7 @@ export class ConsentCenter {
   async request(botId: string, cap: Cap, description: string, opts?: {
     requiresStrongConsent?: boolean; onceOnly?: boolean; reasons?: string[]; unattended?: boolean;
     tool?: string; args?: Record<string, unknown>; actionRuleId?: string; forceAsk?: boolean;
+    suggestAllowRule?: string;
   }): Promise<{ granted: boolean }> {
     this.expire();
     const mode = this.permissionMode(botId);
@@ -502,16 +551,34 @@ export class ConsentCenter {
     if (opts?.unattended && opts?.requiresStrongConsent) return { granted: false };
     if (opts?.unattended) return { granted: true };
     const once = !!opts?.onceOnly;
-    const g = this.grants.get(`${botId}:${cap}`);
+    const g = this.grants.get(`${botId}:${cap}`)
+      ?? (cap.startsWith("mcp:") && cap.includes("/")
+        ? this.grants.get(`${botId}:${cap.slice(0, cap.indexOf("/"))}/*` as Cap)
+        : undefined);
     if (g && !once) {
-      if (g.once) { this.grants.delete(`${botId}:${cap}`); this.persist(); }
+      if (g.once) { this.grants.delete(`${g.botId}:${g.cap}`); this.persist(); }
       return { granted: true };
     }
     if (opts?.unattended) return { granted: false };
     if (!this.decider) return { granted: false };
-    const decision = await this.decider({ botId, cap, description, requiresStrongConsent: opts?.requiresStrongConsent, onceOnly: once || undefined, reasons: opts?.reasons });
+    const decision = await this.decider({
+      botId, cap, description,
+      requiresStrongConsent: opts?.requiresStrongConsent,
+      onceOnly: once || undefined,
+      reasons: opts?.reasons,
+      suggestAllowRule: opts?.suggestAllowRule,
+    });
     if (decision === "deny") return { granted: false };
     if (decision === "allow" && !once) this.grant(botId, cap);
+    if (decision === "allow-command" && !once) {
+      if (cap.startsWith("mcp:") && cap.includes("/")) {
+        // MCP 按 Server 维度记住授权，避免同一服务下的每个工具逐一弹窗
+        this.grant(botId, `${cap.slice(0, cap.indexOf("/"))}/*` as Cap);
+      } else {
+        this.grant(botId, cap);
+      }
+      if (opts?.suggestAllowRule) this.rememberAllowDecision(botId, undefined, decision, opts);
+    }
     return { granted: true };
   }
 

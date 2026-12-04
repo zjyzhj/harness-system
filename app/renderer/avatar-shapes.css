@@ -16,3 +16,12 @@
 @keyframes blobHopEyes { 0%, 15%, 75%, 100% { translate: 0 0; } 45% { translate: 0 -8px; } }
 @keyframes blobLook { 0%, 50%, 100% { transform: translateX(0); } 25% { transform: translateX(-5px); } 75% { transform: translateX(5px); } }
 @keyframes blobPop { 0% { transform: scale(.8); } 100% { transform: scale(1); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .blob-av .blob-eyes rect,
+  .busy > .blob-av .blob-body,
+  .busy > .blob-av .blob-eyes,
+  .cb-preview.pop .blob-av {
+    animation: none !important;
+  }
+}

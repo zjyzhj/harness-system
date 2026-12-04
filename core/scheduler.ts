@@ -21,7 +21,7 @@ export const AWAY_PAUSE_NOTE = "离开较久，例行已暂停。回来后打开
 export const TASK_PUBLIC_PATCH_KEYS = [
   "name", "prompt", "cron", "enabled", "alarmAt", "skillKey", "source",
   "maxRetries", "notifyPet", "runPrompt", "deleteAfterRun", "sessionId",
-  "timezone", "schedule",
+  "timezone", "schedule", "catchUpOnStart", "rememberLast",
 ] as const satisfies readonly (keyof ScheduledTask)[];
 
 /**
@@ -39,8 +39,8 @@ export class Scheduler {
   /** 正在执行的任务 id（tick 与 runNow / webhook 互斥） */
   private inFlight = new Set<string>();
 
-  /** 到期触发回调：task → 交给 BotRuntime 执行 */
-  onRun: ((task: ScheduledTask) => Promise<void>) | null = null;
+  /** 到期触发回调：task → 交给 BotRuntime 执行；可返回 { quiet: true } 标「没有新内容」 */
+  onRun: ((task: ScheduledTask) => Promise<void | { quiet?: boolean }>) | null = null;
   /** G3：一次性闹钟到期回调（notifyPet 时才由上层接宠物推送） */
   onAlarm: ((task: ScheduledTask) => void) | null = null;
   /** 任务列表有增删改时通知 UI 刷新（如一次性任务执行后自动删除） */
@@ -113,6 +113,8 @@ export class Scheduler {
     /** false = 仅 Webhook，不参与到点调度（默认 true） */
     schedule?: boolean;
     timezone?: string;
+    catchUpOnStart?: boolean;
+    rememberLast?: boolean;
   }): ScheduledTask {
     const kind = input.kind ?? "cron";
     if (kind === "cron" && !isValidCron(input.cron)) throw new Error(`cron 表达式无效: ${input.cron}（应为 5 段：分 时 日 月 周）`);
@@ -144,6 +146,8 @@ export class Scheduler {
       webhookToken: input.webhook ? newWebhookToken() : undefined,
       // 仅在显式关闭调度时落盘，避免旧数据语义噪音
       schedule: schedule ? undefined : false,
+      catchUpOnStart: input.catchUpOnStart || undefined,
+      rememberLast: input.rememberLast || undefined,
       history: [],
     };
     this.tasks.push(t);
@@ -194,6 +198,16 @@ export class Scheduler {
     }
     this.persist();
     this.onChange?.();
+    return t;
+  }
+
+  /** L4：写入上次结论（截断由调用方保证） */
+  setLastConclusion(id: string, text: string | undefined) {
+    const t = this.tasks.find((x) => x.id === id);
+    if (!t) return null;
+    if (text?.trim()) t.lastConclusion = text.trim();
+    else delete t.lastConclusion;
+    this.persist();
     return t;
   }
 
@@ -276,16 +290,21 @@ export class Scheduler {
           try {
             if (t.runPrompt && this.onRun) {
               try {
-                await this.onRun(t);
-                this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name });
-                this.update(t.id, { lastResult: "ok", lastError: undefined, lastRunLog: `⏰ ${new Date(now).toISOString()} 成功` });
+                const outcome = await this.onRun(t);
+                if (outcome?.quiet) {
+                  this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name, status: "quiet" });
+                  this.update(t.id, { lastResult: "quiet", lastError: undefined, lastRunLog: `⏰ ${new Date(now).toISOString()} 没有新内容` });
+                } else {
+                  this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name, status: "ok" });
+                  this.update(t.id, { lastResult: "ok", lastError: undefined, lastRunLog: `⏰ ${new Date(now).toISOString()} 成功` });
+                }
               } catch (e) {
                 const err = e instanceof Error ? e.message : String(e);
-                this.pushHistory(t, { taskId: t.id, ranAt: now, ok: false, error: err, prompt: t.prompt ?? t.name });
+                this.pushHistory(t, { taskId: t.id, ranAt: now, ok: false, error: err, prompt: t.prompt ?? t.name, status: "error" });
                 this.update(t.id, { lastResult: "error", lastError: err, lastRunLog: `⏰ ${new Date(now).toISOString()} 失败: ${err.slice(0, 120)}` });
               }
             } else {
-              this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name });
+              this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name, status: "ok" });
             }
             if (t.deleteAfterRun) this.delete(t.id);
             else this.onChange?.();
@@ -300,15 +319,20 @@ export class Scheduler {
         try {
           if (this.onRun) {
             try {
-              await this.onRun(t);
-              this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name });
-              this.update(t.id, { lastResult: "ok", retryCount: 0, lastError: undefined, lastRunLog: `✅ ${new Date(now).toISOString()} 成功` });
+              const outcome = await this.onRun(t);
+              if (outcome?.quiet) {
+                this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name, status: "quiet" });
+                this.update(t.id, { lastResult: "quiet", retryCount: 0, lastError: undefined, lastRunLog: `✅ ${new Date(now).toISOString()} 没有新内容` });
+              } else {
+                this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name, status: "ok" });
+                this.update(t.id, { lastResult: "ok", retryCount: 0, lastError: undefined, lastRunLog: `✅ ${new Date(now).toISOString()} 成功` });
+              }
             } catch (e) {
               const err = e instanceof Error ? e.message : String(e);
               const retries = (t.retryCount ?? 0) + 1;
               const max = t.maxRetries ?? 2;
               const noRetry = err.includes(RATE_LIMIT_ERROR);
-              this.pushHistory(t, { taskId: t.id, ranAt: now, ok: false, error: err, prompt: t.prompt ?? t.name });
+              this.pushHistory(t, { taskId: t.id, ranAt: now, ok: false, error: err, prompt: t.prompt ?? t.name, status: "error" });
               this.update(t.id, {
                 lastResult: "error",
                 lastError: err,
@@ -345,7 +369,7 @@ export class Scheduler {
     const now = Date.now();
     if (this.rateLimitReason(t, now)) {
       this.recordLimited(t, now);
-      return this.get(id);
+      return this.get(id) ?? null;
     }
     this.stampRun(t, now);
     this.inFlight.add(t.id);
@@ -355,18 +379,21 @@ export class Scheduler {
 
     const finish = async () => {
       try {
-        await this.onRun!(t);
-        this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name });
+        const outcome = await this.onRun!(t);
+        const quiet = !!outcome?.quiet;
+        this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name, status: quiet ? "quiet" : "ok" });
         this.update(t.id, {
-          lastResult: "ok",
+          lastResult: quiet ? "quiet" : "ok",
           lastError: undefined,
-          lastRunLog: `⚡ ${new Date(now).toISOString()} 试跑成功`,
+          lastRunLog: quiet
+            ? `⚡ ${new Date(now).toISOString()} 试跑没有新内容`
+            : `⚡ ${new Date(now).toISOString()} 试跑成功`,
           retryCount: 0,
         });
         if (t.kind === "once" && t.deleteAfterRun) this.delete(t.id);
       } catch (e) {
         const err = e instanceof Error ? e.message : String(e);
-        this.pushHistory(t, { taskId: t.id, ranAt: now, ok: false, error: err, prompt: t.prompt ?? t.name });
+        this.pushHistory(t, { taskId: t.id, ranAt: now, ok: false, error: err, prompt: t.prompt ?? t.name, status: "error" });
         this.update(t.id, {
           lastResult: "error",
           lastError: err,
@@ -380,10 +407,10 @@ export class Scheduler {
 
     if (!wait) {
       void finish();
-      return this.get(id);
+      return this.get(id) ?? null;
     }
     await finish();
-    return this.get(id);
+    return this.get(id) ?? null;
   }
 
   /** 近一小时已开跑的次数。超限的这次不算开跑，也不自动重试。 */
@@ -547,7 +574,12 @@ export function describeCron(cron: string): string {
   if (!mi) return cron;
   const t = /^\d+$/.test(h) && /^\d+$/.test(mi) ? `${h.padStart(2, "0")}:${mi.padStart(2, "0")}` : null;
   if (mi === "*" && h === "*" && d === "*" && mo === "*" && w === "*") return "每分钟";
-  if (/^\*\/\d+$/.test(mi) && h === "*" && d === "*" && w === "*") return `每 ${mi.slice(2)} 分钟`;
+  if (/^\*\/(\d+)$/.test(mi) && h === "*" && d === "*" && w === "*") {
+    const n = Number(mi.slice(2));
+    if (n >= 60) return "每小时整点";
+    if (n > 0 && 60 % n !== 0) return `约每 ${n} 分钟（整点前会短一截）`;
+    return `每 ${n} 分钟`;
+  }
   if (/^\d+$/.test(mi) && h === "*" && d === "*" && w === "*") return `每小时第 ${mi} 分`;
   if (t && d === "*" && mo === "*" && w === "*") return `每天 ${t}`;
   if (t && d === "*" && mo === "*" && w === "1-5") return `工作日 ${t}`;

@@ -18,11 +18,16 @@ export interface Group {
   settings?: GroupSettings;
 }
 
+export type GroupMode = "relay" | "parallel" | "debate";
+
 export interface GroupSettings {
   goal?: string;          // 群目标：注入每个成员的群聊提示
+  mode?: GroupMode;       // 协作模式：relay=自由接力（默认）/ parallel=并发头脑风暴 / debate=评审辩论
   relay?: boolean;        // 自动接力（默认开）：点到谁谁接着说
   maxTurns?: number;      // 发言硬顶（默认 12）。点名只决定谁先说，不缩短这个数
   moderator?: string;     // 主持人 bot id：每轮小结 + 最终结论；插话没点人时由他回应
+  /** 搁置中的成员：跳过 @ / 主持人 / 全员 / 接力，直到恢复或再次点名（G12 D） */
+  heldBotIds?: string[];
 }
 
 export class GroupRegistry {

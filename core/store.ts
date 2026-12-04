@@ -1,9 +1,10 @@
-import { contentText, type Bot, type ChatMessage, type ContentBlock, type PetState, type Provider, type SearchHit, type Session } from "./types";
+import { contentText, type Bot, type ChatMessage, type ContentBlock, type PetState, type Provider, type SearchHit, type Session, type ThreadFolder } from "./types";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, chmodSync, rmSync } from "node:fs";
 import { appendLinesSafe, parseJsonl, readJsonSafe, writeFileAtomic, writeJsonAtomic } from "./atomic-fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
+import { isUserThread, newUserThreadId } from "./user-thread";
 
 export const DEFAULT_HOME = join(homedir(), ".harness-bot");
 
@@ -35,6 +36,7 @@ export class Store {
   private sessions: Record<string, Session> = {};
   private messagesBySession: Record<string, ChatMessage[]> = {};
   private pets: Record<string, PetState> = {};
+  private threadFolders: Record<string, ThreadFolder> = {};
   private nextMsgId = 1;
   private keyCipher: KeyCipher | null = null;
   /** 解不开的密文原样保留，避免一次写盘就把 key 弄丢 */
@@ -48,6 +50,7 @@ export class Store {
     this.bots = this.load("bots.json", {});
     this.sessions = this.load("sessions.json", {});
     this.pets = this.load("pets.json", {});
+    this.threadFolders = this.load("thread-folders.json", {});
     this.ensureConfig();
     // G1：旧格式升级到 jsonl（幂等：仅当 messages.json 存在且 sessions/ 为空）
     this.migrateMessagesToJsonl();
@@ -432,6 +435,78 @@ export class Store {
     this.sessions[sessionId] = created;
     this.persist("sessions.json", this.sessions);
     return created;
+  }
+
+  /** G12：侧栏用户线程（排除内部会话与归档） */
+  listUserThreads(botId: string): Session[] {
+    return this.listSessionsPage({ botId, limit: 200 }).sessions.filter(isUserThread);
+  }
+
+  /** G12：新建空用户线程 */
+  createUserThread(botId: string, opts?: { title?: string; folderId?: string | null }): Session {
+    const id = newUserThreadId();
+    const now = Date.now();
+    const created: Session = {
+      id,
+      botId,
+      title: (opts?.title || "新对话").slice(0, 60),
+      createdAt: now,
+      updatedAt: now,
+      messageCount: 0,
+      lastSeq: 0,
+      tokenEstimate: 0,
+      userThread: true,
+      folderId: opts?.folderId ?? null,
+    };
+    this.sessions[id] = created;
+    this.persist("sessions.json", this.sessions);
+    return created;
+  }
+
+  patchSession(sessionId: string, patch: Partial<Pick<Session, "title" | "folderId" | "modelOverride" | "permissionMode" | "userThread" | "branchOf" | "branchRootMsgId">>): Session | null {
+    const s = this.sessions[sessionId];
+    if (!s) return null;
+    Object.assign(s, patch);
+    s.updatedAt = Date.now();
+    this.persist("sessions.json", this.sessions);
+    return s;
+  }
+
+  listThreadFolders(botId?: string): ThreadFolder[] {
+    let all = Object.values(this.threadFolders);
+    if (botId) all = all.filter((f) => f.botId === botId);
+    return all.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  createThreadFolder(botId: string, name: string): ThreadFolder {
+    const folder: ThreadFolder = {
+      id: `tf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      botId,
+      name: name.trim().slice(0, 40) || "文件夹",
+      createdAt: Date.now(),
+    };
+    this.threadFolders[folder.id] = folder;
+    this.persist("thread-folders.json", this.threadFolders);
+    return folder;
+  }
+
+  renameThreadFolder(id: string, name: string): ThreadFolder | null {
+    const f = this.threadFolders[id];
+    if (!f) return null;
+    f.name = name.trim().slice(0, 40) || f.name;
+    this.persist("thread-folders.json", this.threadFolders);
+    return f;
+  }
+
+  /** 删文件夹：会话 folderId 置空，不删历史 */
+  deleteThreadFolder(id: string): void {
+    if (!this.threadFolders[id]) return;
+    delete this.threadFolders[id];
+    for (const s of Object.values(this.sessions)) {
+      if (s.folderId === id) s.folderId = null;
+    }
+    this.persist("thread-folders.json", this.threadFolders);
+    this.persist("sessions.json", this.sessions);
   }
 
   /** 更新会话压缩边界（供 BotRuntime 增量摘要） */

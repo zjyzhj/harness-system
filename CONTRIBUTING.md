@@ -16,6 +16,12 @@ bun start          # 构建并启动
 bun run dev        # 签名 + 构建壳 + 启动 Electron
 ```
 
+若 `bun start` 报找不到 `Electron.app`，多半是 Electron 二进制没下下来（尤其国内网络）。见 [README 排障](./README.md#排障找不到-electronapp--bun-start-失败)；可用：
+
+```bash
+ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ bun install
+```
+
 ## 提 PR 前
 
 1. 跑通 `bun test`；涉及类型的改动再跑 `bun run typecheck`

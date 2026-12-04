@@ -94,4 +94,19 @@ describe("推理模型先想 → 执行 → 自检", () => {
     const r = await rt.handleStream({ bot: master, from: "user", text: "你好", sessionId: "s-3" }, { onBlock: () => {}, maxToolRounds: 2 });
     expect(r.text).toContain("继续");
   });
+
+  test("长任务做完第 6 轮还在调用工具时，继续做到有回复，不收成「回复继续」", async () => {
+    let n = 0;
+    const { rt, calls } = setup(
+      () => {
+        n += 1;
+        if (n < 8) return "```tool\n" + JSON.stringify({ tool: "memory.list", args: {} }) + "\n```";
+        return "五张图都核对完了";
+      },
+      () => "不该在中途收尾",
+    );
+    const r = await rt.handleStream({ bot: worker, from: "user", text: "核对这五张截图", sessionId: "s-long" }, { onBlock: () => {} });
+    expect(r.text).toContain("核对完了");
+    expect(calls.complete.some((c) => String(c.system).includes("轮数已经用完"))).toBe(false);
+  });
 });

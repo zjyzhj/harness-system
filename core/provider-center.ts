@@ -142,8 +142,8 @@ export class ProviderCenter {
         account: x.account,
       };
     }
-    // 兼容旧 UI：保证三家键始终存在
-    for (const name of ["codex", "cursor", "claude"] as CliName[]) {
+    // 兼容旧 UI：保证内置四家键始终存在
+    for (const name of ["codex", "cursor", "claude", "agy"] as CliName[]) {
       if (!out[name]) out[name] = { installed: false, chat: false, agent: false, ready: false };
     }
     return out;

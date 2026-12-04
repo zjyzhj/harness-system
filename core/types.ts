@@ -8,7 +8,7 @@ export interface Provider {
   apiKey?: string;
   model?: string;
   isDefault: boolean;
-  cliName?: "codex" | "cursor" | "claude";
+  cliName?: "codex" | "cursor" | "claude" | "agy";
   /** 手动指定 wire 协议（探测失败时兜底）：chat/completions 或 responses */
   wireApi?: "chat" | "responses";
   /** 工具调用方式：默认 native（原生 function calling，端点不支持时自动退回 text 工具块） */
@@ -44,8 +44,12 @@ export interface Bot {
   pinned?: boolean;
   /** 从主列表隐藏；例行仍跑，可在「已隐藏」里恢复 */
   hidden?: boolean;
-  /** 花名册分区名（如「工作」「个人」） */
+  /** 花名册分区名 / G12-S 部门名（如「工作」「个人」） */
   section?: string;
+  /** G12-S：本部门 Chief（可看本部门故障、提议改配置） */
+  chiefOfStaff?: boolean;
+  /** G12-S：额外负责的部门名 */
+  managedSections?: string[];
   /** 对该 bot 关闭的共享技能 key（账号级技能仍在；按角色关掉） */
   disabledSkills?: string[];
   /** 模型路由：复杂任务先让推理模型想清楚再执行并自检。默认主控 auto、其他 off */
@@ -65,6 +69,11 @@ export interface Bot {
   agentCli?: string;
   /** 编码连续性：auto 默认证会话；always 总是续；once 仅下一次新开后回到 auto */
   agentResume?: "auto" | "always" | "once";
+  /**
+   * G12-V：电脑后端。
+   * off = 不接；host = 本机 Mac；desktop-local = 本机 Linux 容器；desktop-cloud = 云端（可先空）。
+   */
+  computer?: "off" | "host" | "desktop-local" | "desktop-cloud";
 }
 
 /** 分享 / 开箱依赖声明：只带名单与说明，不含密钥或 env 值 */
@@ -108,7 +117,7 @@ export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "code"; lang?: string; code: string }
   | { type: "image"; path?: string; url?: string; dataUrl?: string; alt?: string }
-  | { type: "tool_call"; tool: string; args?: Record<string, unknown>; callId?: string; result?: string; status?: "ok" | "error" | "running" | "queued" }
+  | { type: "tool_call"; tool: string; args?: Record<string, unknown>; callId?: string; result?: string; status?: "ok" | "error" | "running" | "queued"; durationMs?: number; summary?: string; batchId?: string; checkpoint?: { id: string; path: string; existed: boolean; added: number; removed: number; diffLines: string[]; truncated?: boolean } }
   /** textPath：附件抽出的全文（PDF / Word / 表格等），chars 为字数 */
   | { type: "file"; path: string; name: string; size?: number; textPath?: string; chars?: number; error?: string }
   /** 灵境等：本机合成语音 */
@@ -153,6 +162,25 @@ export interface MessageMeta {
   inline?: boolean;
   /** 定时任务到点后发回原会话的结果（值为任务名） */
   scheduled?: string;
+  /** 例行执行会话 id（sched-*），供「查看这次运行」 */
+  runSessionId?: string;
+  /** 例行结果帖所在会话，供运行页「回到结果」 */
+  returnTo?: string;
+  /** 安静运行（没有新内容），不进未读 */
+  quiet?: boolean;
+  /** bot.ask 委派留痕（同目标多阶段合成一张卡） */
+  delegate?: {
+    to: string;
+    phase: "sent" | "replied" | "failed" | "cancelled";
+    /** 同一次/同目标未收口链路 id */
+    runId?: string;
+    /** sent → cancelled×N → replied|failed */
+    stages?: Array<{ phase: "sent" | "replied" | "failed" | "cancelled"; text: string; at: number }>;
+  };
+  /** G12：助手消息上的一个反应（再点取消 / 换一个替换） */
+  reaction?: string;
+  /** 该反应触发的继续/停下/同意是否已送达（同一种只送一次） */
+  reactionDelivered?: boolean;
   /** bot 主动跟进（不是对用户消息的回复） */
   proactive?: boolean;
   /** 入站 Webhook 注入的用户消息 */
@@ -170,7 +198,7 @@ export interface MessageMeta {
   /** 群聊：这条是回应谁的（bot id 或 "user"） */
   replyTo?: string;
   /** 群聊：主持人的小结 / 结论；新建群欢迎房 */
-  tag?: "summary" | "conclusion" | "group-welcome";
+  tag?: "summary" | "conclusion" | "group-welcome" | "call-summary";
   /** 回复后给用户的追问建议 */
   suggestions?: string[];
   /** 灵境 Presence 会话消息 */
@@ -235,6 +263,9 @@ export function hasRichContent(c: string | ContentBlock[]): boolean {
   return Array.isArray(c) && c.some((b) => b.type !== "text" && b.type !== "thinking" && b.type !== "audio");
 }
 
+/** G12：线程运行态（内存，不落 sessions.json） */
+export type ThreadRunState = "idle" | "running" | "waiting" | "stopped";
+
 export interface Session {
   id: string;
   botId: string;
@@ -253,6 +284,28 @@ export interface Session {
   tokenEstimate?: number;
   /** 所属项目（共用项目指令和资料） */
   projectId?: string;
+  /** G12：侧栏线程文件夹；删文件夹时置空 */
+  folderId?: string | null;
+  /** G12：覆盖 bot 默认模型；null/缺省 = 用 bot 的 */
+  modelOverride?: { providerId: string; model: string } | null;
+  /** G12：覆盖 bot 权限档；null/缺省 = 继承 */
+  permissionMode?: "ask" | "auto" | "always" | null;
+  /** G12：分支父会话 */
+  branchOf?: string | null;
+  branchRootMsgId?: number | null;
+  /**
+   * G12：是否作为用户线程出现在侧栏。
+   * 显式 false → 隐藏；缺省时按 id 前缀推断（sched/wh/b2b/plan/group 非用户线程）。
+   */
+  userThread?: boolean;
+}
+
+/** G12：一只 bot 下的线程归类 */
+export interface ThreadFolder {
+  id: string;
+  botId: string;
+  name: string;
+  createdAt: number;
 }
 
 /** G1：搜索命中 */
@@ -429,6 +482,12 @@ export interface ScheduledTask {
   pausedReason?: "away";
   /** IANA 时区（如 Asia/Shanghai）；空=本机墙钟 */
   timezone?: string;
+  /** G12 L3：启动时对错过超过 12 小时的那次补跑一次 */
+  catchUpOnStart?: boolean;
+  /** G12 L4：重复例行记住上次结论（下次 prompt 附带前 2000 字） */
+  rememberLast?: boolean;
+  /** L4 落盘的上次可见结论 */
+  lastConclusion?: string;
 }
 
 export interface ToolCall {
@@ -479,6 +538,8 @@ export interface TaskRunLog {
   ok: boolean;
   error?: string;
   prompt: string;
+  /** quiet = 没有新内容（C4）；默认按 ok 推断 */
+  status?: "ok" | "quiet" | "error";
 }
 
 // ---- G4 协作与编排 ----
@@ -490,6 +551,6 @@ export interface Group {
   members: string[];
   admin: string;          // "user" 或 bot id
   createdAt: number;
-  settings?: { goal?: string; relay?: boolean; maxTurns?: number; moderator?: string };
+  settings?: { goal?: string; relay?: boolean; maxTurns?: number; moderator?: string; heldBotIds?: string[] };
 }
 

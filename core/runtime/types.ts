@@ -42,8 +42,8 @@ export interface RuntimeDeps {
     add(server: { id?: string; name: string; command?: string; args?: string[]; url?: string; env?: Record<string, string> }): Promise<{ id: string; name: string; tools: number; error?: string }>;
     remove(idOrName: string): Promise<{ removed: string } | { error: string }>;
   };
-  /** bot 间通信：from 向名为 target 的 bot 提问并拿到回复；depth 防止互相无限转发 */
-  askBot?: (from: Bot, target: string, message: string, depth: number, parentSessionId?: string, signal?: AbortSignal) => Promise<string>;
+  /** bot 间通信：from 向名为 target 的 bot 提问并拿到回复；depth 与 callChain 防止循环委派 */
+  askBot?: (from: Bot, target: string, message: string, depth: number, parentSessionId?: string, signal?: AbortSignal, callChain?: string[]) => Promise<string>;
   tasks?: Pick<Scheduler, "create" | "listForBot" | "delete"> & Partial<Pick<Scheduler, "list">>;
   /** 软件里不归 runtime 管的现状：项目等（main 提供） */
   appFacts?: () => { projects: { name: string; instructions?: string }[] };
@@ -78,10 +78,16 @@ export interface RuntimeDeps {
   codingPresence?: import("../coding-presence").CodingPresence;
   /** bot 内部浏览器。无则 browser.* 不可用 */
   browserPresence?: import("../browser-presence").BrowserPresence;
+  /** G12-N：本机 Mac 独占锁；电脑操控 / 截屏前占用 */
+  hostLock?: import("../host-lock").HostLock;
   /** Vault Login（密码只进 SecretStore）；无则 browser.fillLogin 不可用 */
   logins?: import("../login-store").LoginStore;
   /** 语义回想：返回注入上下文的一节（没开 / 没命中返回空串）；excludeSession 是当前会话（已在历史里） */
   recall?: (bot: Bot, query: string, excludeSession?: string) => Promise<string>;
+  /** 本地文件夹知识库 RAG（增量索引 + 精确行号检索） */
+  knowledgeBase?: import("../local-rag").LocalKnowledgeBase;
+  /** Bot 执行复杂多步任务时实时推送任务清单进度给前端顶部进度面板 */
+  onPlanUpdate?: (ev: { sessionId: string; botId: string; title?: string; steps: Array<{ title: string; status: "pending" | "in_progress" | "done" | "skipped" | "failed" }> }) => void;
   /** 每轮结束时上报这一轮的模型用量（主进程汇总成每日统计） */
   onUsage?: (u: { botId: string; providerId: string; model?: string; input: number; output: number; calls: number; cached: number }) => void;
   /** 图片生成接口配置（未配置时 image.* 工具提示用户去设置） */
@@ -104,6 +110,7 @@ export interface RuntimeOptions {
   injectSkills?: boolean;        // 是否注入技能描述
   budgetTokens?: number;         // G1：上下文 token 预算（默认 8000）
   depth?: number;                // bot 间转发深度（用户直聊为 0）
+  callChain?: string[];          // bot 间调用链（botId[]），用于拦截 A→B→A 环路
   signal?: AbortSignal;          // 停止生成
   skipUserRecord?: boolean;      // 群聊：用户消息已由调用方记录，只记 bot 回复
   /** 记忆提取用的用户原话（text 里带了群聊规则等包装时传）；null = 这一轮不从用户话里提取 */
@@ -120,6 +127,8 @@ export interface RuntimeOptions {
   unattended?: boolean;
   /** 内部：本轮走原生 function calling（影响工具说明的写法） */
   nativeTools?: boolean;
+  /** G12-M：检查器诊断（重连 / 引擎），不进气泡 */
+  onDiag?: (ev: { kind: "reconnect" | "engine" | "error"; title: string; detail?: string }) => void;
 }
 
 /** 一轮回复里共享的状态：联网来源按出现顺序编号，正文用 [n] 引用 */
@@ -128,6 +137,10 @@ export interface TurnCtx {
   userImages?: ContentBlock[];
   signal?: AbortSignal;
   unattended?: boolean;
+  /** 当前会话（B5 资源租约） */
+  sessionId?: string;
+  /** bot 间调用链（防 A→B→A 循环委派） */
+  callChain?: string[];
   /** 长工具运行中刷新卡片摘要（如 cli.agent 进度尾） */
   onToolProgress?: (text: string) => void;
 }

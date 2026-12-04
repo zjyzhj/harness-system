@@ -41,24 +41,29 @@ const TTS_PRESETS = {
 
 async function realmTtsFlow() {
   const cur = await api.realm.ttsConfig();
-  const modal = openModal(`
-    <h2>灵境 · 音色合成</h2>
-    <div class="hint">不限供应商：任意兼容 OpenAI <code>/audio/speech</code> 的服务均可。克隆方式按供应商能力选择；预设只是快捷填表。</div>
-    <div class="mx-seg" id="t-presets">${Object.entries(TTS_PRESETS).map(([k, v]) => `<button data-tp="${k}">${v.name}</button>`).join("")}</div>
+  const modal = sheet({
+    icon: "音",
+    title: "音色合成",
+    sub: "任意兼容 OpenAI 语音接口的服务都可以。预设只是快捷填表。",
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  body.innerHTML = `
+    <div class="mx-seg" id="t-presets">${Object.entries(TTS_PRESETS).map(([k, v]) => `<button type="button" data-tp="${k}">${v.name}</button>`).join("")}</div>
     <div class="kv">
-      <label>Base URL</label><input id="t-url" value="${esc(cur?.baseUrl || "")}" placeholder="https://你的中转或官方/v1" />
+      <label>接口地址</label><input id="t-url" value="${esc(cur?.baseUrl || "")}" placeholder="https://你的中转或官方/v1" />
       <label>模型</label><input id="t-model" value="${esc(cur?.model || "")}" placeholder="供应商模型 id" />
-      <label>API Key</label><input id="t-key" type="password" placeholder="${cur?.apiKey ? "已保存，留空不修改" : "sk-..."}" />
+      <label>密钥</label><input id="t-key" type="password" placeholder="${cur?.apiKey ? "已保存，留空不修改" : "sk-..."}" />
       <label>克隆方式</label><select id="t-mode">
-        <option value="inline" ${(cur?.cloneMode || "inline") === "inline" ? "selected" : ""}>inline · 每次附带参考音</option>
-        <option value="upload" ${cur?.cloneMode === "upload" ? "selected" : ""}>upload · 先上传注册音色</option>
-        <option value="none" ${cur?.cloneMode === "none" ? "selected" : ""}>none · 只用预设 voice 名</option>
+        <option value="inline" ${(cur?.cloneMode || "inline") === "inline" ? "selected" : ""}>随请求附带参考音</option>
+        <option value="upload" ${cur?.cloneMode === "upload" ? "selected" : ""}>先上传注册音色</option>
+        <option value="none" ${cur?.cloneMode === "none" ? "selected" : ""}>只用预设音色</option>
       </select>
-      <label>上传路径</label><input id="t-up" value="${esc(cur?.uploadPath || "")}" placeholder="upload 模式用，如 /uploads/audio/voice" />
-      <label>默认 voice</label><input id="t-dv" value="${esc(cur?.defaultVoice || "")}" placeholder="none 模式，如 alloy / coral" />
+      <label>上传路径</label><input id="t-up" value="${esc(cur?.uploadPath || "")}" placeholder="先上传时用，如 /uploads/audio/voice" />
+      <label>默认音色</label><input id="t-dv" value="${esc(cur?.defaultVoice || "")}" placeholder="只用预设音色时，如 alloy / coral" />
     </div>
-    <div class="actions"><button class="ghost-btn" id="t-cancel">取消</button><button class="primary-btn" id="t-save">保存</button></div>`);
-  modal.querySelectorAll("[data-tp]").forEach((btn) => (btn.onclick = () => {
+    <div class="actions"><button class="ghost-btn" id="t-cancel" type="button">取消</button><button class="primary-btn" id="t-save" type="button">保存</button></div>`;
+  body.querySelectorAll("[data-tp]").forEach((btn) => (btn.onclick = () => {
     const p = TTS_PRESETS[btn.dataset.tp];
     if (p.baseUrl) modal.querySelector("#t-url").value = p.baseUrl;
     if (p.model) modal.querySelector("#t-model").value = p.model;
@@ -73,8 +78,8 @@ async function realmTtsFlow() {
       const key = modal.querySelector("#t-key").value.trim();
       const baseUrl = modal.querySelector("#t-url").value.trim();
       const model = modal.querySelector("#t-model").value.trim();
-      if (!baseUrl || !model) return alert("请填写 Base URL 和模型");
-      if (!key && !cur?.apiKey) return alert("请填写 API Key");
+      if (!baseUrl || !model) return inlineAlert("请填写接口地址和模型");
+      if (!key && !cur?.apiKey) return inlineAlert("请填写密钥");
       try {
         await api.realm.ttsConfig({
           baseUrl,
@@ -86,7 +91,7 @@ async function realmTtsFlow() {
         });
         closeModal();
         resolve(true);
-      } catch (e) { alert(errText(e)); }
+      } catch (e) { inlineAlert(errText(e)); }
     };
   });
 }
@@ -95,10 +100,15 @@ async function realmCreateFlow() {
   const consent = await api.realm.consentText();
   const plist = await api.providers.list();
   const def = plist.find((p) => p.isDefault) || plist[0];
-  if (!def) return alert("请先在设置里配置一个对话模型");
-  const modal = openModal(`
-    <h2>新建灵境 Presence</h2>
-    <div class="hint">灵境用来留住想见的人——文本对话 + 真人音色。不是助手 bot，不会进 bot 列表。视频数字人以后再加。</div>
+  if (!def) return inlineAlert("请先在设置里配置一个对话模型");
+  const modal = sheet({
+    icon: "境",
+    title: "新建灵境里的人",
+    sub: "文本对话和真人音色都留在这里。不是助手，不会进 bot 列表。",
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  body.innerHTML = `
     <div class="kv">
       <label>称呼</label><input id="r-name" placeholder="怎么称呼 TA" />
       <label>关系</label><input id="r-rel" placeholder="如：外婆 / 挚友" />
@@ -113,12 +123,12 @@ async function realmCreateFlow() {
       </select>
     </div>
     <label class="check"><input type="checkbox" id="r-ok" /><span>${esc(consent)}</span></label>
-    <div class="actions"><button class="ghost-btn" id="r-cancel">取消</button><button class="primary-btn" id="r-go">创建</button></div>`);
-  modal.querySelector("#r-cancel").onclick = () => closeModal();
+    <div class="actions"><button class="ghost-btn" id="r-cancel" type="button">取消</button><button class="primary-btn" id="r-go" type="button">创建</button></div>`;
+  body.querySelector("#r-cancel").onclick = () => closeModal();
   modal.querySelector("#r-go").onclick = async () => {
-    if (!modal.querySelector("#r-ok").checked) return alert("须勾选授权声明");
+    if (!modal.querySelector("#r-ok").checked) return inlineAlert("须勾选授权声明");
     const name = modal.querySelector("#r-name").value.trim();
-    if (!name) return alert("请填写称呼");
+    if (!name) return inlineAlert("请填写称呼");
     try {
       const p = await api.realm.create({
         name,
@@ -133,7 +143,7 @@ async function realmCreateFlow() {
       closeModal();
       await openRealm(p.id);
     } catch (e) {
-      alert(errText(e));
+      inlineAlert(errText(e));
     }
   };
 }
@@ -146,39 +156,49 @@ async function realmVoiceBindFlow(p) {
   }
   const mode = cfg?.cloneMode || (/cosyvoice|fish/i.test(cfg?.model || "") ? "inline" : "inline");
   if (mode === "none") {
-    const modal = openModal(`
-      <h2>绑定 ${esc(p.name)} 的预设音色</h2>
-      <div class="hint">当前为 none 模式（无克隆）：填写供应商提供的 voice 名，如 OpenAI 的 coral / alloy。</div>
-      <div class="kv"><label>voice 名</label><input id="rv-voice" value="${esc(cfg?.defaultVoice || "")}" placeholder="coral" /></div>
-      <div class="actions"><button class="ghost-btn" id="rv-cancel">取消</button><button class="primary-btn" id="rv-go">保存</button></div>`);
+    const modal = sheet({
+      icon: "音",
+      title: `绑定 ${p.name} 的预设音色`,
+      sub: "当前不用克隆：填写供应商提供的音色名，如 coral / alloy。",
+    });
+    const body = modal.querySelector(".mx-body");
+    body.innerHTML = `
+      <div class="kv"><label>音色名</label><input id="rv-voice" value="${esc(cfg?.defaultVoice || "")}" placeholder="coral" /></div>
+      <div class="actions"><button class="ghost-btn" id="rv-cancel" type="button">取消</button><button class="primary-btn" id="rv-go" type="button">保存</button></div>`;
     modal.querySelector("#rv-cancel").onclick = () => closeModal();
     modal.querySelector("#rv-go").onclick = async () => {
       const name = modal.querySelector("#rv-voice").value.trim();
-      if (!name) return alert("请填写 voice 名");
+      if (!name) return inlineAlert("请填写音色名");
       try {
         realmPresence = await api.realm.setPresetVoice(p.id, name);
         closeModal();
         refreshRealmChrome();
         toast("音色已绑定");
-      } catch (e) { alert(errText(e)); }
+      } catch (e) { inlineAlert(errText(e)); }
     };
     return;
   }
-  const modal = openModal(`
-    <h2>绑定 ${esc(p.name)} 的音色</h2>
-    <div class="hint">上传一段 TA 的清晰人声（约 8–10 秒）。务必填写参考音里说的原话。当前克隆方式：<b>${esc(mode)}</b>（可在音色设置里改）。</div>
+  const modal = sheet({
+    icon: "音",
+    title: `绑定 ${p.name} 的音色`,
+    sub: "上传一段清晰人声，并填写参考音里说的原话。",
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  body.innerHTML = `
+    <div class="hint">当前克隆方式：${esc(mode)}。可在音色设置里改。</div>
     <div class="kv">
       <label>参考原文</label><textarea id="rv-text" rows="3" placeholder="录音里说的话，逐字填写"></textarea>
     </div>
     <div class="actions">
-      <button class="ghost-btn" id="rv-cancel">取消</button>
-      <button class="ghost-btn" id="rv-rec">录一段</button>
-      <button class="primary-btn" id="rv-file">选文件上传</button>
-    </div>`);
+      <button class="ghost-btn" id="rv-cancel" type="button">取消</button>
+      <button class="ghost-btn" id="rv-rec" type="button">录一段</button>
+      <button class="primary-btn" id="rv-file" type="button">选文件上传</button>
+    </div>`;
   modal.querySelector("#rv-cancel").onclick = () => closeModal();
   modal.querySelector("#rv-file").onclick = async () => {
     const refText = modal.querySelector("#rv-text").value.trim();
-    if (!refText) return alert("请先填写参考原文");
+    if (!refText) return inlineAlert("请先填写参考原文");
     try {
       const next = await api.realm.cloneVoice(p.id, refText);
       if (!next) return;
@@ -186,12 +206,12 @@ async function realmVoiceBindFlow(p) {
       realmPresence = next;
       refreshRealmChrome();
       toast("音色已绑定");
-    } catch (e) { alert(errText(e)); }
+    } catch (e) { inlineAlert(errText(e)); }
   };
   modal.querySelector("#rv-rec").onclick = async () => {
     const refText = modal.querySelector("#rv-text").value.trim();
-    if (!refText) return alert("请先填写参考原文（录音时说这几句）");
-    if (!(await api.voice.micAccess())) return alert("没有麦克风权限");
+    if (!refText) return inlineAlert("请先填写参考原文（录音时说这几句）");
+    if (!(await api.voice.micAccess())) return inlineAlert("没有麦克风权限");
     closeModal();
     await recordRealmRef(p.id, refText);
   };
@@ -200,7 +220,7 @@ async function realmVoiceBindFlow(p) {
 async function recordRealmRef(presenceId, refText) {
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-  catch (e) { return alert(`打不开麦克风：${e.message}`); }
+  catch (e) { return inlineAlert(`打不开麦克风：${e.message}`); }
   const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/mp4";
   const chunks = [];
   const rec = new MediaRecorder(stream, { mimeType: mime });
@@ -222,7 +242,7 @@ async function recordRealmRef(presenceId, refText) {
       refreshRealmChrome();
       toast("音色已绑定");
     } catch (e) {
-      alert(errText(e));
+      inlineAlert(errText(e));
     } finally {
       bar.classList.add("hidden");
       bar.innerHTML = "";
@@ -249,11 +269,10 @@ let realmDetailsTab = "info";
 async function openRealm(id) {
   if (typeof voiceMode !== "undefined" && voiceMode && typeof stopVoiceMode === "function") stopVoiceMode();
   const p = await api.realm.get(id);
-  if (!p) return alert("找不到该 Presence");
+  if (!p) return inlineAlert("找不到这个人");
   realmPresence = p;
   currentBot = null;
   currentGroup = null;
-  $("#coding-term")?.classList.add("hidden");
   if (typeof paintCodingDock === "function") paintCodingDock();
   currentSession = null;
   if (typeof renderRelayBar === "function") renderRelayBar();
@@ -269,12 +288,12 @@ async function openRealm(id) {
   // 右栏切到当前 Presence，避免残留上一个 bot 的详情/记忆
   if (typeof detailsPinned !== "undefined" && detailsPinned && window.innerWidth >= 1100) {
     const panel = $("#details");
-    panel?.classList.remove("hidden");
+    setPaneHidden(panel, false);
     document.body.classList.add("details-open");
   }
   if (!$("#details")?.classList.contains("hidden")) await renderRealmDetails();
   await loadRealmMessages();
-  $("#input").placeholder = `对 ${p.name} 说…（灵境 · AI 再现）· 🎙 可语音`;
+  $("#input").placeholder = `对 ${p.name} 说…（灵境 · AI 再现）· 可语音`;
   $("#input").focus();
 }
 
@@ -289,21 +308,26 @@ async function renderRealmDetails() {
   ]);
   if (realmPresence?.id !== p.id) return;
   const prov = providers.find((x) => x.id === p.providerId);
-  const voiceLabel = p.voice?.status === "ready"
-    ? (p.voice.remoteVoiceId ? `已绑定 · ${p.voice.remoteVoiceId}` : "音色已就绪")
-    : p.voice?.status === "error" ? `失败：${p.voice.error || "未知"}` : "尚未绑定";
+  const talking = typeof voiceMode !== "undefined" && voiceMode;
+  const voiceLabel = talking
+    ? (typeof statusLabelOf === "function" ? statusLabelOf("voice") : "通话中")
+    : p.voice?.status === "ready"
+      ? (p.voice.remoteVoiceId ? `音色已就绪 · ${p.voice.remoteVoiceId}` : "音色已就绪")
+      : p.voice?.status === "error"
+        ? `${typeof statusLabelOf === "function" ? statusLabelOf("error") : "失败"}：${p.voice.error || "未知"}`
+        : "还没配音色";
   const roleLabel = { self: "本人授权", "with-consent": "经同意", kin: "亲属/至亲" }[p.consent?.role] || p.consent?.role || "—";
   const sessHtml = sessions.length ? sessions.map((s) => `
     <div class="d-card sess-card ${s.id === realmSessionId ? "on" : ""}" data-sid="${esc(s.id)}">
       <div class="c-main"><div class="c-title">${esc(s.title || "对话")}</div>
         <div class="c-sub">${esc(fmtTime(s.updatedAt || s.createdAt))} · ${s.messageCount ?? 0} 条</div></div>
-    </div>`).join("") : `<div class="d-empty">还没有对话</div>`;
+    </div>`).join("") : (typeof emptyHtml === "function" ? emptyHtml("还没有对话", "在下面的输入框说一句，就会出现在这里。") : `<div class="d-empty">还没有对话</div>`);
   panel.innerHTML = `
     <button class="icon-btn d-close" title="关闭">✕</button>
     <div class="d-hero">
-      <div class="d-avatar realm-av" title="灵境 Presence"><span class="realm-dot" style="width:28px;height:28px"></span></div>
+      <div class="d-avatar realm-av" title="灵境"><span class="realm-dot" style="width:28px;height:28px"></span></div>
       <div class="d-name">${esc(p.name)}</div>
-      <div class="d-role">${esc(p.relation || "私密 Presence")} · 灵境</div>
+      <div class="d-role">${esc(p.relation || "私密对话")} · 灵境</div>
       <div class="d-actions d-hero-actions">
         <button class="ghost-btn" id="rd-voice">音色</button>
         <button class="ghost-btn" id="rd-edit">痕迹</button>
@@ -350,7 +374,7 @@ async function renderRealmDetails() {
     try {
       const path = await api.realm.previewVoice(p.id);
       await playRealmAudio(path);
-    } catch (e) { alert(errText(e)); }
+    } catch (e) { inlineAlert(errText(e)); }
   };
   const leave = panel.querySelector("#rd-leave");
   if (leave) leave.onclick = () => leaveRealm();
@@ -370,7 +394,7 @@ function renderRealmHeader() {
   const title = $("#chat-title");
   title.classList.add("realm-mode");
   title.innerHTML = `
-    <div class="realm-title"><span class="realm-badge">灵境</span><b>${esc(p.name)}</b><span class="hint">${esc(p.relation || "私密 Presence")} · ${esc(voice)}</span></div>
+    <div class="realm-title"><span class="realm-badge">灵境</span><b>${esc(p.name)}</b><span class="hint">${esc(p.relation || "私密对话")} · ${esc(voice)}</span></div>
     <div class="realm-sub">AI 再现 · 非真人在场 · 仅供私密联结</div>`;
   title.onclick = () => toggleDetails(true);
   const actions = $("#chat-actions");
@@ -391,7 +415,7 @@ function renderRealmHeader() {
     try {
       const path = await api.realm.previewVoice(p.id);
       await playRealmAudio(path);
-    } catch (e) { alert(errText(e)); }
+    } catch (e) { inlineAlert(errText(e)); }
   };
   $("#realm-talk-btn").onclick = () => {
     if (typeof voiceMode !== "undefined" && voiceMode) stopVoiceMode();
@@ -403,8 +427,14 @@ function renderRealmHeader() {
 }
 
 async function realmEditFlow(p) {
-  const modal = openModal(`
-    <h2>编辑痕迹 — ${esc(p.name)}</h2>
+  const modal = sheet({
+    icon: "境",
+    title: "编辑痕迹",
+    sub: p.name,
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  body.innerHTML = `
     <div class="kv">
       <label>称呼</label><input id="re-name" value="${esc(p.name)}" />
       <label>关系</label><input id="re-rel" value="${esc(p.relation || "")}" />
@@ -413,11 +443,11 @@ async function realmEditFlow(p) {
       <label>语料摘录</label><textarea id="re-corpus" rows="4">${esc(p.corpus || "")}</textarea>
     </div>
     <div class="actions">
-      <button class="ghost-btn danger" id="re-del">删除</button>
-      <button class="ghost-btn" id="re-arch">封存</button>
-      <button class="ghost-btn" id="re-cancel">取消</button>
-      <button class="primary-btn" id="re-save">保存</button>
-    </div>`);
+      <button class="ghost-btn danger" id="re-del" type="button">删除</button>
+      <button class="ghost-btn" id="re-arch" type="button">封存</button>
+      <button class="ghost-btn" id="re-cancel" type="button">取消</button>
+      <button class="primary-btn" id="re-save" type="button">保存</button>
+    </div>`;
   modal.querySelector("#re-cancel").onclick = () => closeModal();
   modal.querySelector("#re-save").onclick = async () => {
     realmPresence = await api.realm.update(p.id, {
@@ -445,6 +475,13 @@ async function realmEditFlow(p) {
   };
 }
 
+function detailsPickHtml() {
+  const inner = typeof emptyHtml === "function"
+    ? emptyHtml("先选一个对象", "选一只 bot，或打开灵境里的一个人，详情会出现在这里。")
+    : `<div class="d-empty" style="padding:24px">选一个 bot 或灵境里的人查看详情</div>`;
+  return `<button class="icon-btn d-close" title="关闭">✕</button>${inner}`;
+}
+
 function leaveRealm(opts) {
   const was = !!realmPresence;
   if (typeof voiceMode !== "undefined" && voiceMode && typeof stopVoiceMode === "function") stopVoiceMode();
@@ -461,7 +498,7 @@ function leaveRealm(opts) {
     // 没有选中 bot 时清空右栏，避免继续显示 Presence 或旧 bot
     const panel = $("#details");
     if (panel && !panel.classList.contains("hidden") && !currentBot && !currentGroup) {
-      panel.innerHTML = `<button class="icon-btn d-close" title="关闭">✕</button><div class="d-empty" style="padding:24px">选一个 bot 或灵境 Presence 查看详情</div>`;
+      panel.innerHTML = detailsPickHtml();
       panel.querySelector(".d-close").onclick = () => toggleDetails(false);
     }
     if (!currentBot && !currentGroup && typeof renderEmptyState === "function") renderEmptyState();
@@ -509,7 +546,7 @@ async function realmSend(text, opts = {}) {
     }
     return r;
   } catch (e) {
-    if (!quiet) alert(errText(e));
+    if (!quiet) inlineAlert(errText(e));
     else throw e;
     return null;
   } finally {
@@ -520,23 +557,33 @@ async function realmSend(text, opts = {}) {
 
 async function realmListFlow() {
   const list = await api.realm.list();
-  const modal = openModal(`
-    <h2>灵境</h2>
-    <div class="hint">把想见的人留在私密空间：文本对话 + 真人音色还原。与助手 bot 完全独立。</div>
+  const modal = sheet({
+    icon: "境",
+    title: "灵境",
+    sub: "把想见的人留在私密空间：文本对话 + 真人音色还原。与助手 bot 完全独立。",
+    wide: true,
+  });
+  const body = modal.querySelector(".mx-body");
+  const voiceLab = (p) => (p.voice?.status === "ready"
+    ? "音色就绪"
+    : p.voice?.status === "error"
+      ? (typeof statusLabelOf === "function" ? statusLabelOf("error") : "失败")
+      : "未绑音色");
+  body.innerHTML = `
     <div class="actions" style="margin-bottom:12px">
-      <button class="primary-btn" id="rl-new">＋ 新建 Presence</button>
-      <button class="ghost-btn" id="rl-tts">音色接口</button>
+      <button class="primary-btn" id="rl-new" type="button">新建一个人</button>
+      <button class="ghost-btn" id="rl-tts" type="button">音色接口</button>
     </div>
     <div class="realm-list">${list.length ? list.map((p) => `
-      <button class="realm-item" data-id="${esc(p.id)}">
+      <button class="realm-item" type="button" data-id="${esc(p.id)}">
         <b>${esc(p.name)}</b>
-        <span class="hint">${esc(p.relation || "")} · ${p.voice?.status === "ready" ? "音色就绪" : "未绑音色"}</span>
-      </button>`).join("") : `<p class="hint">还没有 Presence。点上方新建。</p>`}</div>
-    <div class="actions"><button class="ghost-btn" id="rl-close">关闭</button></div>`);
-  modal.querySelector("#rl-close").onclick = () => closeModal();
-  modal.querySelector("#rl-new").onclick = () => { closeModal(); realmCreateFlow(); };
-  modal.querySelector("#rl-tts").onclick = () => { closeModal(); realmTtsFlow(); };
-  modal.querySelectorAll(".realm-item").forEach((btn) => {
+        <span class="hint">${esc(p.relation || "")} · ${esc(voiceLab(p))}</span>
+      </button>`).join("") : (typeof emptyHtml === "function" ? emptyHtml("还没有灵境", "在「高级」里新建一个想见的人，对话和音色都留在这里。") : `<p class="hint">还没有灵境。</p>`)}</div>
+    <div class="actions"><button class="ghost-btn" id="rl-close" type="button">关闭</button></div>`;
+  body.querySelector("#rl-close").onclick = () => closeModal();
+  body.querySelector("#rl-new").onclick = () => { closeModal(); realmCreateFlow(); };
+  body.querySelector("#rl-tts").onclick = () => { closeModal(); realmTtsFlow(); };
+  body.querySelectorAll(".realm-item").forEach((btn) => {
     btn.onclick = () => { closeModal(); openRealm(btn.dataset.id); };
   });
 }

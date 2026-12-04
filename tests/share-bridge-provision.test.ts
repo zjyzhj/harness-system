@@ -203,7 +203,7 @@ describe("一键开通 provisionShareBridge", () => {
     expect(r.base).toBe("https://harness-share-bridge.demo-sub.workers.dev");
     expect(r.steps.find((s) => s.step.includes("/health"))?.ok).toBe(true);
     expect(shareBridgeStatus(home).configured).toBe(true);
-    expect(shareBridgeStatus(home).base).toBe(r.base);
+    expect(shareBridgeStatus(home).base).toBe(r.base ?? "");
     expect(shareBridgeCreds(home)?.putKey).toBeTruthy();
     expect(cloudflareCredsStatus(home).hasToken).toBe(true);
     expect(cloudflareCredsStatus(home).accountId).toBe("acct_1");

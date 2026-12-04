@@ -11,6 +11,7 @@ import type { ProviderCenter } from "../../core/provider-center";
 import type { ToolExecutor } from "../../core/tool-executor";
 import type { AgentStatus } from "../../core/types";
 import { registerCloudInboundTokens, unregisterCloudInboundTokens } from "../../core/share-bridge";
+import { buildCalendarEvents, startOfLocalDay, statusLabel, type CalView } from "../../core/routine-calendar";
 
 export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem; skills: SkillRegistry; scheduler: Scheduler; mcp: McpClient; providers: ProviderCenter; executor: ToolExecutor; statuses: Map<string, AgentStatus>; home: string }) {
   const { store, memory, skills, scheduler, mcp, providers, executor, statuses, home } = deps;
@@ -152,6 +153,18 @@ export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem;
     return skills.create(key, md);
   });
   ipcMain.handle("tasks:list", (_e, botId?: string) => botId ? scheduler.listForBot(botId) : scheduler.list());
+  /** G12 L1：例行日历事件 */
+  ipcMain.handle("tasks:calendar", (_e, opts?: { view?: CalView; botId?: string | null; day?: number }) => {
+    const view = opts?.view ?? "day";
+    const now = Date.now();
+    const start = opts?.day ? startOfLocalDay(opts.day) : startOfLocalDay(now);
+    const events = buildCalendarEvents(scheduler.list(), { view, now, botId: opts?.botId, startOfDay: start });
+    return {
+      view,
+      start,
+      events: events.map((e) => ({ ...e, statusLabel: statusLabel(e.status) })),
+    };
+  });
   ipcMain.handle("tasks:create", (_e, input: any) => {
     const t = scheduler.create(input);
     syncRegister(t.webhookToken);

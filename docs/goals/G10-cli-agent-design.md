@@ -210,24 +210,22 @@ cap: "cli:agent"
 3. **对话脑 ≠ 派工手脚**：详情「对话模型」与「派工 CLI」分栏；聊天 Cursor 无 `--mode ask`，靠空沙箱隔离。
 4. **两级 ui.ask（路径 → CLI）**：意图含糊时必须出路径卡（只看文件 / 打开终端 shell / 进 Coding CLI）；选进 CLI 且 ≥2 家已装、未点名、无 `agentCli` 时再出 CLI 卡。清晰意图禁止多此一举出卡。面板「打开」仍只起 shell。
 
-## 7.1b 三条路径表
+## 7.1b 三条路径表（G15 修订：无编码终端面板）
 
-对外三条路径（工具名对用户隐形）；意图卡 options 与此对齐：
+> **G15（2026-11-21）**：对齐 Grok chat-first。编码终端面板已移除；`fs.write` / `fs.edit` 可写用户工程；`cli.agent` 为可选外包。全部路径 **不亮** coding-term。
 
 | 路径 | 用户看到 | Bot 路径 | 终端面板 |
 |------|----------|----------|----------|
-| **看/找/交文件** | 对话卡片、图片/文件 | `fs.list` / `fs.read` / `file.send` | **不亮** |
-| **交互现场（shell）** | 终端黑底 + 对话 | `term.open` / 点「打开」 | **抢焦点亮起** |
-| **派工改仓（Coding CLI）** | 终端黑底 + 对话 | `cli.agent` | **抢焦点亮起**（含复用进入 `busy` 且面板已收起） |
+| **看/找/交文件** | 对话卡片、图片/文件 | `fs.list` / `fs.read` / `file.send` | **无** |
+| **原生改仓 / 短命令 / 后台 shell** | 同意卡 + 结果回写 | `fs.write` / `fs.edit` / `bash.run` / `term.*` | **无** |
+| **可选外包（Coding CLI）** | 同意卡 + 摘要 | `cli.agent` | **无** |
 
 硬规则：
 
-1. **`bash.run` / `fs.*` / `file.send` 永不自动打开终端面板**（短命令只有授权卡片）。
-2. **抢焦点**：`term.open`、用户点「打开」、`cli.agent`→`starting`，以及 **复用 agent 进入 `busy` 且面板已收起**。
-3. `term.read` / 已有活终端的后台刷新：可更新角标；用户主动收起后，非上述抢焦点条件**不**强弹。
-4. 「工程目录」名单 = **终端槽位键 + 派工默认 cwd**；≠ 浏览白名单；≠ 已批准改仓库（仍要 `cli:agent`）；≠ `fs.write`。
-5. 相册/下载/桌面等浏览：直接 `fs.list` / `fs.read`；**不要为浏览去 `term.open`**，也不要暗示「必须先加工程目录」。
-6. 冷 gaze（视线在未开槽目录）：UI `snapshot` 可为 null；提示词 / grounding 用 `groundingSnapshot` 带上其它活槽。
+1. **`bash.run` / `fs.*` / `file.send` / `term.*` / `cli.agent` 永不打开编码终端面板**（同意卡在聊天里）。
+2. 「工程目录」名单 = **终端槽位键 + 派工 / 写仓默认 cwd**；≠ 浏览白名单。
+3. 相册/下载/桌面等浏览：直接 `fs.list` / `fs.read`；**不要为浏览去 `term.open`**。
+4. 冷 gaze：提示词 / grounding 用 `groundingSnapshot` 带上其它活槽。
 
 ## 8. 风险
 

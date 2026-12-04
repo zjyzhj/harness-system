@@ -13,6 +13,9 @@ describe("例行产品化", () => {
   test("describeCron 人话", () => {
     expect(describeCron("0 9 * * *")).toBe("每天 09:00");
     expect(describeCron("0 9 * * 1-5")).toBe("工作日 09:00");
+    expect(describeCron("*/5 * * * *")).toBe("每 5 分钟");
+    expect(describeCron("*/60 * * * *")).toBe("每小时整点");
+    expect(describeCron("0 * * * *")).toBe("每小时第 0 分");
   });
 
   test("schedule:false 仅 Webhook，tick 不到点跑", async () => {

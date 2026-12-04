@@ -1,5 +1,5 @@
 /**
- * 每个 bot 的系统监听名单：用户手动勾选要盯的 App。
+ * 每个 bot 的系统观察名单（G15：无监听 UI；sys.* 仍可按名单/参数过滤）。
  * 存在 config.json → prefs.systemWatch[botId]
  */
 import { existsSync, readdirSync } from "node:fs";

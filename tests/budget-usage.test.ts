@@ -21,7 +21,8 @@ describe("按模型设定上下文预算", () => {
     expect(contextWindowOf(prov({ model: "deepseek-chat", contextTokens: 32_000 }))).toBe(32_000);
     expect(historyBudgetOf(64_000)).toBe(22_400);
     expect(historyBudgetOf(16_000)).toBe(8000);
-    expect(historyBudgetOf(1_000_000)).toBe(24_000);
+    expect(historyBudgetOf(200_000)).toBe(64_000);
+    expect(historyBudgetOf(1_000_000)).toBe(96_000);
     expect(turnBudgetOf(64_000)).toBe(25_600);
   });
 
