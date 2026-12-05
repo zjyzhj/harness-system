@@ -14,7 +14,7 @@ import { ActionRuleStore, actionSummary, type ActionRule } from "./action-rules"
 export type PermissionMode = "ask" | "auto" | "always";
 
 export type Cap =
-  | "notify" | "clipboard" | "fs" | "fs:send"
+  | "notify" | "clipboard" | "fs" | "fs:read" | "fs:send" | "secret:use"
   | "bash:read" | "bash:dev" | "bash:net" | "bash:io" | "bash:other"
   | "gui" | "screen" | "apple" | "net:local" | "skill:shared"
   | "cli:agent"
@@ -98,7 +98,9 @@ export const CAP_LABELS: Record<Cap, string> = {
   gui: "GUI 自动化",
   screen: "屏幕截图",
   apple: "AppleScript/应用控制",
+  "fs:read": "读取敏感文件 / 目录",
   "fs:send": "发送工作区以外的文件",
+  "secret:use": "外部导入 Bot 使用已有密钥",
   "net:local": "访问本机 / 局域网地址",
   "skill:shared": "修改共享技能",
   "cli:agent": "派本机 Coding CLI 改工程",

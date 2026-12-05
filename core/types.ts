@@ -54,6 +54,8 @@ export interface Bot {
   disabledSkills?: string[];
   /** 模型路由：复杂任务先让推理模型想清楚再执行并自检。默认主控 auto、其他 off */
   reasoning?: "auto" | "always" | "off";
+  /** 外部模板导入的 bot：首次使用账号级密钥前需用户确认一次 */
+  untrustedTemplate?: boolean;
   /** 左栏手动排序（越小越靠前） */
   order?: number;
   /**

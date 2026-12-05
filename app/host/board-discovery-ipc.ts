@@ -1,0 +1,360 @@
+/**
+ * G17：任务看板（IssueBoard）+ 自动派工 / 依赖唤醒 + Git Worktree + Live Steering + 零配置本机探测 IPC
+ */
+import { ipcMain } from "electron";
+import { join } from "node:path";
+import type { BotRuntime } from "../../core/bot-runtime";
+import type { IssueBoard, IssuePriority, IssueStatus } from "../../core/issue-board";
+import type { DurableRunJournal } from "../../core/run-journal";
+import { createWorktree, isGitRepo, listWorktrees, removeWorktree, worktreeDiffSummary, mergeWorktreeBranch } from "../../core/git-worktree";
+import { scanLocalRuntimes, type LocalModelCandidate } from "../../core/auto-discover";
+import type { ProviderCenter } from "../../core/provider-center";
+import type { Store } from "../../core/store";
+
+export interface IssueLiveRunSnapshot {
+  issueId: string;
+  botId: string;
+  sessionId: string;
+  startedAt: number;
+  lastEventAt: number;
+  currentTool?: string;
+  stepCount: number;
+  preview?: string;
+}
+
+export interface BoardDiscoveryIpcDeps {
+  home: string;
+  board: IssueBoard;
+  store: Store;
+  providers: ProviderCenter;
+  getRuntime: () => BotRuntime;
+  getRunJournal?: () => DurableRunJournal | null;
+  setBotStatus?: (botId: string, state: "running" | "idle" | "error", task?: string, sessionId?: string) => void;
+  sendUi: (channel: string, payload: unknown) => void;
+}
+
+export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
+  const { home, board, store, providers, getRuntime, getRunJournal, setBotStatus, sendUi } = deps;
+  const liveRuns = new Map<string, IssueLiveRunSnapshot & { ctrl: AbortController }>();
+  const worktreeBase = join(home, "worktrees");
+
+  const serializeLiveRuns = (): IssueLiveRunSnapshot[] =>
+    Array.from(liveRuns.values()).map(({ ctrl: _ctrl, ...rest }) => rest);
+
+  const emitLiveRuns = () => {
+    sendUi("issues:live", serializeLiveRuns());
+  };
+
+  /** 自动派工：为任务单创建/复用会话并拉起指派的 Bot 异步执行，完成后推入 in_review */
+  async function dispatchIssue(issueId: string, extraInstruction?: string): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
+    const it = board.get(issueId);
+    if (!it) return { ok: false, error: `找不到任务 ${issueId}` };
+    if (!it.assigneeBotId) return { ok: false, error: `任务 ${issueId} 尚未指派负责的智能体` };
+    const gate = board.canStart(issueId);
+    if (!gate.ok) {
+      return { ok: false, error: `前置任务未完成：${gate.blockers.map((b) => b.id).join("、")}` };
+    }
+    const bot = store.getBot(it.assigneeBotId);
+    if (!bot) return { ok: false, error: `找不到智能体 ${it.assigneeBotId}` };
+    if (liveRuns.has(issueId)) {
+      return { ok: true, sessionId: it.sessionId };
+    }
+
+    const sid = it.sessionId || `issue-${it.id.toLowerCase()}`;
+    store.ensureSession(sid, bot.id, `[${it.id}] ${it.title}`);
+    if (it.status !== "in_progress" || it.sessionId !== sid) {
+      board.update(issueId, { status: "in_progress", sessionId: sid });
+    }
+
+    const ctrl = new AbortController();
+    const now = Date.now();
+    const liveEntry: IssueLiveRunSnapshot & { ctrl: AbortController } = {
+      issueId,
+      botId: bot.id,
+      sessionId: sid,
+      startedAt: now,
+      lastEventAt: now,
+      stepCount: 0,
+      ctrl,
+    };
+    liveRuns.set(issueId, liveEntry);
+    setBotStatus?.(bot.id, "running", `[${it.id}] ${it.title}`, sid);
+    emitLiveRuns();
+
+    const workDirHint = it.worktreePath
+      ? `\n\n【独立 Git Worktree 隔离目录】请在 ${it.worktreePath}（分支 ${it.worktreeBranch || "harness"}）内执行所有文件读写与命令，勿改动源仓库工作区。`
+      : it.repoPath
+      ? `\n\n【关联仓库路径】${it.repoPath}`
+      : "";
+    const recentComments = it.comments.slice(-6).map((c) => `- [${c.authorName}/${c.kind}] ${c.body}`).join("\n");
+    const prompt = [
+      `【看板任务派工 · ${it.id}】${it.title}`,
+      it.description ? `任务说明：\n${it.description}` : "",
+      recentComments ? `近期评论与批注：\n${recentComments}` : "",
+      extraInstruction ? `本轮特别要求：\n${extraInstruction}` : "",
+      workDirHint,
+      `\n完成后请清晰汇报：1) 做了哪些改动/结果；2) 验证情况；3) 如需人工审阅或存在阻塞请明确说明。`,
+    ].filter(Boolean).join("\n\n");
+
+    const journal = getRunJournal?.() ?? null;
+    const jRun = journal?.startRun({ kind: "issue", botId: bot.id, sessionId: sid, issueId: it.id, prompt }) ?? null;
+    const rt = getRuntime();
+    let lastLiveEmit = 0;
+
+    void (async () => {
+      try {
+        const res = await rt.handleStream(
+          {
+            bot,
+            from: "user",
+            text: prompt,
+            sessionId: sid,
+            history: store.listMessages(sid).filter((m) => m.kind !== "event").slice(-24),
+          },
+          {
+            signal: ctrl.signal,
+            onBlock: (b) => {
+              const tNow = Date.now();
+              liveEntry.lastEventAt = tNow;
+              if (b.type === "tool_call") {
+                liveEntry.currentTool = (b as any).tool;
+                if ((b as any).status !== "running") {
+                  liveEntry.stepCount += 1;
+                  if (jRun) journal?.recordStep(jRun.runId, { phase: "tool", tool: (b as any).tool });
+                }
+              } else if (b.type === "text" && (b as any).text) {
+                const raw = `${liveEntry.preview ?? ""}${String((b as any).text)}`.replace(/\s+/g, " ");
+                liveEntry.preview = raw.slice(-140);
+              }
+              sendUi("chat:stream", { ...b, sessionId: sid, botId: bot.id });
+              if (tNow - lastLiveEmit >= 450 || b.type === "tool_call") {
+                lastLiveEmit = tNow;
+                emitLiveRuns();
+              }
+            },
+          },
+        );
+        if (ctrl.signal.aborted) {
+          if (jRun) journal?.finishRun(jRun.runId, "cancelled");
+          return;
+        }
+        const summary = (res.text || "").trim().slice(0, 1200) || "已完成本轮执行";
+        board.addComment(issueId, {
+          authorId: bot.id,
+          authorName: bot.name,
+          kind: "run_log",
+          body: summary,
+        });
+        const latest = board.get(issueId);
+        if (latest && latest.status === "in_progress") {
+          board.update(issueId, { status: "in_review" });
+        }
+        if (jRun) journal?.finishRun(jRun.runId, "completed");
+        sendUi("messages:new", { sessionId: sid, from: bot.id, to: "user" });
+      } catch (e) {
+        if (ctrl.signal.aborted) {
+          if (jRun) journal?.finishRun(jRun.runId, "cancelled");
+        } else {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          if (jRun) journal?.finishRun(jRun.runId, "failed", errMsg);
+          board.addComment(issueId, {
+            authorId: "system",
+            authorName: "执行器",
+            kind: "blocker",
+            body: `执行异常：${errMsg}`,
+          });
+          board.update(issueId, { status: "blocked" });
+        }
+      } finally {
+        liveRuns.delete(issueId);
+        setBotStatus?.(bot.id, "idle");
+        emitLiveRuns();
+        sendUi("chat:stream", { type: "stream_end", sessionId: sid, botId: bot.id });
+        sendUi("issues:changed", { id: issueId });
+      }
+    })();
+
+    return { ok: true, sessionId: sid };
+  }
+
+  // 订阅看板变更：推送前端刷新；收到依赖唤醒且已指派成员时自动派工
+  board.subscribe((ev) => {
+    sendUi("issues:changed", { kind: ev.kind, id: ev.issue.id, unlockedBy: ev.unlockedBy });
+    if (ev.kind === "wakeup" && ev.issue.status === "in_progress" && ev.issue.assigneeBotId) {
+      void dispatchIssue(ev.issue.id, `前置任务 ${ev.unlockedBy ?? ""} 已完成，现在自动唤醒你接力执行。`);
+    }
+  });
+
+  // ---- Issues IPC ----
+  ipcMain.handle("issues:list", (_e, filter?: { status?: IssueStatus; assigneeBotId?: string; parentId?: string }) => board.list(filter));
+  ipcMain.handle("issues:get", (_e, id: string) => board.get(String(id || "")));
+  ipcMain.handle("issues:create", (_e, input: {
+    title: string;
+    description?: string;
+    status?: IssueStatus;
+    priority?: IssuePriority;
+    assigneeBotId?: string;
+    reviewerBotId?: string;
+    parentId?: string;
+    blockedBy?: string[];
+    repoPath?: string;
+    labels?: string[];
+    autoStart?: boolean;
+  }) => {
+    const created = board.create(input);
+    if (input.autoStart && created.assigneeBotId && created.status !== "blocked") {
+      void dispatchIssue(created.id);
+    }
+    return created;
+  });
+  ipcMain.handle("issues:update", (_e, id: string, patch: any) => {
+    const r = board.update(String(id || ""), patch ?? {});
+    if (r.ok && patch?.status === "in_progress" && r.issue.assigneeBotId && patch?.autoDispatch !== false) {
+      void dispatchIssue(r.issue.id);
+    }
+    return r;
+  });
+  ipcMain.handle("issues:comment", (_e, id: string, body: string, kind?: "comment" | "review" | "steer" | "blocker") =>
+    board.addComment(String(id || ""), { authorId: "user", authorName: "你", kind: kind ?? "comment", body: String(body || "") }));
+  ipcMain.handle("issues:handoff", (_e, id: string, toBotId: string, note: string) => {
+    const bot = store.getBot(String(toBotId || ""));
+    if (!bot) return { ok: false, error: "找不到目标智能体" };
+    const r = board.handoff(String(id || ""), {
+      fromId: "user",
+      fromName: "你",
+      toBotId: bot.id,
+      toBotName: bot.name,
+      note: String(note || ""),
+      nextStatus: "in_progress",
+    });
+    if (r.ok) void dispatchIssue(r.issue.id, `交接说明：${note}`);
+    return r;
+  });
+  ipcMain.handle("issues:review", (_e, id: string, decision: "approve" | "request_changes", note?: string) => {
+    const r = board.review(String(id || ""), { decision, note });
+    if (r.ok && decision === "request_changes" && r.issue.assigneeBotId) {
+      void dispatchIssue(r.issue.id, `人工审阅批注打回，请按以下意见修改：\n${note || "请完善实现"}`);
+    }
+    return r;
+  });
+  ipcMain.handle("issues:remove", (_e, id: string) => board.remove(String(id || "")));
+  ipcMain.handle("issues:run", (_e, id: string, extra?: string) => dispatchIssue(String(id || ""), extra));
+  ipcMain.handle("issues:liveRuns", () => serializeLiveRuns());
+  ipcMain.handle("issues:stop", (_e, id: string) => {
+    const issueId = String(id || "");
+    const live = liveRuns.get(issueId);
+    if (live) {
+      live.ctrl.abort();
+      liveRuns.delete(issueId);
+      setBotStatus?.(live.botId, "idle");
+      emitLiveRuns();
+      sendUi("chat:stream", { type: "stream_end", sessionId: live.sessionId, botId: live.botId });
+    }
+    const it = board.get(issueId);
+    if (it && it.status === "in_progress") {
+      board.addComment(issueId, {
+        authorId: "user",
+        authorName: "你",
+        kind: "comment",
+        body: live ? "已手动停止当前执行，退回待办队列。" : "清理中断状态，退回待办队列。",
+      });
+      board.update(issueId, { status: "todo" });
+    }
+    return { ok: true, wasLive: !!live };
+  });
+  ipcMain.handle("issues:resume", (_e, id: string) =>
+    dispatchIssue(
+      String(id || ""),
+      "上一轮执行因应用重启或中断未能收尾。请先检查当前工作区已落盘的文件和本会话历史上下文，不要重复已完成的工作，直接从断点继续完成并提交审阅。",
+    ));
+
+  // ---- Git Worktree IPC ----
+  ipcMain.handle("issues:provisionWorktree", async (_e, id: string, repoPath?: string) => {
+    const it = board.get(String(id || ""));
+    if (!it) return { ok: false, error: "找不到任务" };
+    const repo = (repoPath || it.repoPath || "").trim();
+    if (!repo) return { ok: false, error: "请先指定 Git 仓库路径" };
+    const res = await createWorktree(repo, it.id, worktreeBase);
+    if (!res.ok) return res;
+    board.update(it.id, { repoPath: repo, worktreePath: res.worktreePath, worktreeBranch: res.branch });
+    board.addComment(it.id, {
+      authorId: "system",
+      authorName: "Worktree",
+      kind: "comment",
+      body: `已创建隔离工作树：${res.worktreePath}（分支 ${res.branch}）`,
+    });
+    return res;
+  });
+  ipcMain.handle("issues:worktreeDiff", async (_e, id: string) => {
+    const it = board.get(String(id || ""));
+    if (!it?.worktreePath) return { files: 0, summary: "未挂载独立 worktree" };
+    return worktreeDiffSummary(it.worktreePath);
+  });
+  ipcMain.handle("issues:mergeWorktree", async (_e, id: string, opts?: { dryRun?: boolean; cleanup?: boolean }) => {
+    const it = board.get(String(id || ""));
+    if (!it?.repoPath || !it?.worktreePath || !it?.worktreeBranch) {
+      return { ok: false, error: "该任务未关联 Git Worktree 分支" };
+    }
+    const res = await mergeWorktreeBranch(it.repoPath, it.worktreePath, it.worktreeBranch, {
+      commitMessage: `feat(${it.id}): ${it.title}`,
+      dryRun: opts?.dryRun,
+      cleanup: opts?.cleanup,
+    });
+    if (res.ok && !opts?.dryRun) {
+      board.addComment(it.id, {
+        authorId: "user",
+        authorName: "你",
+        kind: "comment",
+        body: res.summary || `已将 ${it.worktreeBranch} 合并回主分支`,
+      });
+      if (opts?.cleanup) {
+        board.update(it.id, { worktreePath: "", worktreeBranch: "" });
+      }
+      sendUi("issues:changed", { id: it.id });
+    }
+    return res;
+  });
+  ipcMain.handle("issues:removeWorktree", async (_e, id: string, deleteBranch?: boolean) => {
+    const it = board.get(String(id || ""));
+    if (!it?.repoPath || !it?.worktreePath) return { ok: false, error: "该任务未关联 worktree" };
+    const r = await removeWorktree(it.repoPath, it.worktreePath, { deleteBranch: !!deleteBranch, branch: it.worktreeBranch });
+    if (r.ok) {
+      board.update(it.id, { worktreePath: "", worktreeBranch: "" });
+    }
+    return r;
+  });
+  ipcMain.handle("worktree:list", (_e, repoPath: string) => listWorktrees(String(repoPath || "")));
+  ipcMain.handle("worktree:isGit", (_e, dir: string) => isGitRepo(String(dir || "")));
+
+  // ---- Live Steering IPC ----
+  ipcMain.handle("chat:steer", (_e, sessionId: string, text: string) => {
+    const r = getRuntime().steer(String(sessionId || ""), String(text || ""));
+    if (r.ok) {
+      sendUi("chat:stream", {
+        type: "text",
+        text: `\n> 🧭 **已注入实时纠偏**：${String(text).trim()}\n`,
+        sessionId: String(sessionId),
+      });
+    }
+    return r;
+  });
+
+  // ---- 零配置本机模型 / CLI 自动发现 IPC ----
+  ipcMain.handle("discovery:scan", () => scanLocalRuntimes());
+  ipcMain.handle("discovery:importProvider", (_e, candidate: LocalModelCandidate) => {
+    const existing = providers.list().find((p) => p.baseUrl === candidate.baseUrl && p.model === candidate.model);
+    if (existing) return { ok: true, provider: existing, existed: true };
+    const created = providers.addProvider({
+      kind: "openai-compat",
+      name: candidate.name,
+      baseUrl: candidate.baseUrl,
+      apiKey: candidate.source === "ollama" ? "ollama" : "lm-studio",
+      model: candidate.model,
+      isDefault: providers.list().length === 0,
+    });
+    sendUi("app:changed", "providers");
+    return { ok: true, provider: created, existed: false };
+  });
+
+  return { dispatchIssue };
+}

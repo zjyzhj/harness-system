@@ -12,6 +12,7 @@ import { threadStub } from "../coding-thread";
 import { formatCodingDirLine, formatPresenceLine } from "../coding-presence";
 import { formatBrowserPresenceLine } from "../browser-presence";
 import { readBotWatch } from "../system-watch";
+import { buildToolFilter } from "./tool-groups";
 
 /** 可选提示词附加（娱乐侧车等挂载；默认空 = Bot 完整设计不受干扰） */
 export type PromptExtras = {
@@ -23,7 +24,7 @@ export type PromptExtras = {
 
 export class PromptBuilder {
   private extras: PromptExtras = {};
-  constructor(private deps: RuntimeDeps, private toolsPrompt: (opts?: { compactForNative?: boolean }) => string) {}
+  constructor(private deps: RuntimeDeps, private toolsPrompt: (opts?: { compactForNative?: boolean; allowTool?: (name: string) => boolean }) => string) {}
 
   setExtras(extras: PromptExtras): void {
     this.extras = extras;
@@ -107,8 +108,9 @@ export class PromptBuilder {
         return props.length ? ` 参数 {${props.map((k) => (req.has(k) ? `${k}*` : k)).join(", ")}}` : "";
       };
       const mcpTools = this.deps.mcp?.listTools().map((t) => `- mcp:${t.serverId}/${t.name}: ${(t.description ?? t.name).split("\n")[0].slice(0, 160)}${mcpParams(t.inputSchema)}`).join("\n") ?? "";
+      const allowTool = buildToolFilter(bot, this.deps);
       const tools = [
-        this.toolsPrompt({ compactForNative: !!opts?.nativeTools }),
+        this.toolsPrompt({ compactForNative: !!opts?.nativeTools, allowTool }),
         skills ? `【技能】\n${skills}` : "",
         mcpTools ? `【MCP 工具】\n${mcpTools}` : "",
       ].filter(Boolean).join("\n\n");

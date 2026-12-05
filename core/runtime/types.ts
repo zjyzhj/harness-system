@@ -88,6 +88,14 @@ export interface RuntimeDeps {
   knowledgeBase?: import("../local-rag").LocalKnowledgeBase;
   /** Bot 执行复杂多步任务时实时推送任务清单进度给前端顶部进度面板 */
   onPlanUpdate?: (ev: { sessionId: string; botId: string; title?: string; steps: Array<{ title: string; status: "pending" | "in_progress" | "done" | "skipped" | "failed" }> }) => void;
+  /** G17：Multica 式任务看板（存在时向 Bot 开放 issue.* 原生工具） */
+  issues?: import("../issue-board").IssueBoard;
+  /** G17：当 Bot 创建并 autoStart 或 handoff 任务时，由宿主拉起目标 Bot 执行 */
+  onIssueDispatch?: (issueId: string) => void;
+  /** Wave 2：预算熔断 / 飞行模式 / 影子演练 / 分层路由治理器 */
+  governor?: import("../budget-governor").BudgetGovernor;
+  /** 今日累计 Token 用量查询（供预算熔断器实时校验） */
+  getTodayTokens?: () => number;
   /** 每轮结束时上报这一轮的模型用量（主进程汇总成每日统计） */
   onUsage?: (u: { botId: string; providerId: string; model?: string; input: number; output: number; calls: number; cached: number }) => void;
   /** 图片生成接口配置（未配置时 image.* 工具提示用户去设置） */

@@ -32,7 +32,25 @@ export function createUsageBook(file: string, providerName: (id: string) => stri
     };
     const today = localDay();
     const month = today.slice(0, 7);
-    return { today: sum([today]), month: sum(Object.keys(book.days).filter((d) => d.startsWith(month))) };
+    const recentDays: Array<{ day: string; input: number; output: number; cached: number; calls: number }> = [];
+    const now = Date.now();
+    for (let i = 6; i >= 0; i--) {
+      const d = localDay(now - i * 86_400_000);
+      const dayMap = book.days[d] ?? {};
+      let input = 0, output = 0, cached = 0, calls = 0;
+      for (const r of Object.values(dayMap)) {
+        input += r.input || 0;
+        output += r.output || 0;
+        cached += r.cached || 0;
+        calls += r.calls || 0;
+      }
+      recentDays.push({ day: d, input, output, cached, calls });
+    }
+    return {
+      today: sum([today]),
+      month: sum(Object.keys(book.days).filter((d) => d.startsWith(month))),
+      recentDays,
+    };
   };
   return { record, summary };
 }

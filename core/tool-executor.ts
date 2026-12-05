@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSy
 import { homedir } from "node:os";
 import { join, resolve, normalize, extname, dirname, basename, relative } from "node:path";
 import { analyzeCommand, HARMLESS_BUILTINS } from "./shell-parse";
+import { isSensitivePath } from "./runtime/tool-helpers";
 import { readCapped, safeFetch } from "./web-search";
 import type { SystemKit } from "./system-kit";
 import type { MemorySystem } from "./memory-system";
@@ -115,6 +116,8 @@ export class ToolExecutor {
           startLine: args.startLine != null ? Number(args.startLine) : undefined,
           endLine: args.endLine != null ? Number(args.endLine) : undefined,
           lineNumbers: args.lineNumbers === true,
+          botId: String(args.botId ?? "user"),
+          unattended: !!args.unattended,
         },
       );
       // G15：writeRoots 扩大写面（经同意的工程根）；extraRoots 仍主要给 bash 风险提示
@@ -128,18 +131,22 @@ export class ToolExecutor {
         !!(args.replaceAll ?? args.replace_all),
         snapCtx,
       );
-      case "fs.list": return this.fsList(String(args.path ?? "."), extraRoots);
+      case "fs.list": return this.fsList(String(args.path ?? "."), extraRoots, {
+        botId: String(args.botId ?? "user"),
+        unattended: !!args.unattended,
+      });
       case "fs.glob": return this.fsGlob(
         String(args.path ?? args.cwd ?? args.root ?? "."),
         String(args.pattern ?? args.glob ?? "**/*"),
         Math.min(Math.max(Number(args.limit ?? 80) || 80, 1), 200),
+        { botId: String(args.botId ?? "user"), unattended: !!args.unattended },
       );
       case "fs.search": return this.fsSearch(
         String(args.path ?? args.cwd ?? args.root ?? "."),
         String(args.query ?? args.q ?? args.pattern ?? ""),
         args.glob != null ? String(args.glob) : undefined,
         Math.min(Math.max(Number(args.limit ?? 40) || 40, 1), 100),
-        { regex: !!args.regex, caseSensitive: !!args.caseSensitive },
+        { regex: !!args.regex, caseSensitive: !!args.caseSensitive, botId: String(args.botId ?? "user"), unattended: !!args.unattended },
       );
       case "fs.mkdir": return this.fsMkdir(String(args.path ?? ""), Array.isArray(args.writeRoots) ? args.writeRoots.map(String).filter(Boolean) : []);
       case "fs.delete": return this.fsDelete(
@@ -199,13 +206,34 @@ export class ToolExecutor {
     return real;
   }
 
-  private fsRead(
+  /** 敏感路径读取门禁：必须人工一次一授权，无人值守直接拒绝 */
+  private async assertSensitiveRead(abs: string, real: string, action: string, opts?: { botId?: string; unattended?: boolean }): Promise<void> {
+    if (!isSensitivePath(abs) && !isSensitivePath(real)) return;
+    const botId = opts?.botId ?? "user";
+    if (opts?.unattended) {
+      this.audit?.append({ botId, cap: "fs:read", action, args: abs.slice(0, 300), granted: false, ok: false, detail: "无人值守拒绝敏感路径" });
+      throw new Error(`拒绝在无人值守模式下读取敏感路径: ${abs}`);
+    }
+    if (!this.consent) {
+      throw new Error(`拒绝读取敏感路径（未启用授权中心）: ${abs}`);
+    }
+    const r = await this.consent.request(botId, "fs:read", `读取敏感路径：\n${abs}${real !== abs ? `\n（实际指向 ${real}）` : ""}`, {
+      onceOnly: true,
+      requiresStrongConsent: true,
+      reasons: ["该路径可能包含 SSH/云凭据、系统钥匙串、环境变量或本软件配置文件"],
+    });
+    this.audit?.append({ botId, cap: "fs:read", action, args: abs.slice(0, 300), granted: r.granted, ok: r.granted });
+    if (!r.granted) throw new Error(`用户拒绝读取敏感路径: ${abs}`);
+  }
+
+  private async fsRead(
     p: string,
     offset = 0,
     _extraRoots: string[] = [],
-    opts?: { startLine?: number; endLine?: number; lineNumbers?: boolean },
-  ): string {
-    const { real: abs } = this.resolveFsPath(p);
+    opts?: { startLine?: number; endLine?: number; lineNumbers?: boolean; botId?: string; unattended?: boolean },
+  ): Promise<string> {
+    const { abs: normAbs, real: abs } = this.resolveFsPath(p);
+    await this.assertSensitiveRead(normAbs, abs, "fs.read", opts);
     if (!existsSync(abs)) throw new Error(`文件不存在: ${abs}`);
     const data = readFileSync(abs, "utf8");
     const hasLineRange = Number.isFinite(opts?.startLine) || Number.isFinite(opts?.endLine) || opts?.lineNumbers;
@@ -294,8 +322,9 @@ export class ToolExecutor {
     return `已编辑 ${abs}（替换 ${count} 处，现 ${next.length} 字符）`;
   }
 
-  private fsList(p: string, _extraRoots: string[] = []): string {
-    const { real: abs } = this.resolveFsPath(p);
+  private async fsList(p: string, _extraRoots: string[] = [], opts?: { botId?: string; unattended?: boolean }): Promise<string> {
+    const { abs: normAbs, real: abs } = this.resolveFsPath(p);
+    await this.assertSensitiveRead(normAbs, abs, "fs.list", opts);
     if (!existsSync(abs)) throw new Error(`目录不存在: ${abs}`);
     const entries = readdirSync(abs).slice(0, 100);
     return entries.map((e) => {
@@ -304,36 +333,45 @@ export class ToolExecutor {
     }).join("\n");
   }
 
-  /** 按 glob 找文件（只读，任意可读根；纯 Node 实现以兼容 Electron --target=node 打包） */
-  private async fsGlob(root: string, pattern: string, limit: number): Promise<string> {
-    const { real: abs } = this.resolveFsPath(root || ".");
+  /** 按 glob 找文件（只读，默认跳过敏感路径；纯 Node 实现以兼容 Electron --target=node 打包） */
+  private async fsGlob(root: string, pattern: string, limit: number, opts?: { botId?: string; unattended?: boolean }): Promise<string> {
+    const { abs: normAbs, real: abs } = this.resolveFsPath(root || ".");
+    await this.assertSensitiveRead(normAbs, abs, "fs.glob", opts);
     if (!existsSync(abs)) throw new Error(`目录不存在: ${abs}`);
     const st = statSync(abs);
     if (!st.isDirectory()) throw new Error(`fs.glob 需要目录: ${abs}`);
     const pat = (pattern || "**/*").trim() || "**/*";
-    const hits = scanGlobSync(abs, pat, limit).map((rel) => join(abs, rel));
+    const hits = scanGlobSync(abs, pat, limit * 2)
+      .map((rel) => join(abs, rel))
+      .filter((full) => !isSensitivePath(full))
+      .slice(0, limit);
     if (!hits.length) return `（在 ${abs} 下没有匹配 ${pat} 的文件）`;
     const more = hits.length >= limit ? `\n…（已截到 ${limit} 条，缩小 pattern 或换 path）` : "";
     return `在 ${abs} 匹配 ${pat}，共 ${hits.length} 条：\n${hits.map((h) => relative(abs, h) || basename(h)).join("\n")}${more}`;
   }
 
-  /** 内容搜索（只读）：优先调本机 rg（极速、尊重 .gitignore、无 400 文件上限），无 rg 时降级 JS 扫描 */
+  /** 内容搜索（只读）：优先调本机 rg（极速、尊重 .gitignore、无 400 文件上限），无 rg 时降级 JS 扫描；自动跳过敏感文件 */
   private async fsSearch(
     root: string,
     query: string,
     fileGlob: string | undefined,
     limit: number,
-    opts?: { regex?: boolean; caseSensitive?: boolean },
+    opts?: { regex?: boolean; caseSensitive?: boolean; botId?: string; unattended?: boolean },
   ): Promise<string> {
     const q = query.trim();
     if (!q) throw new Error("fs.search 需要 query");
-    const { real: abs } = this.resolveFsPath(root || ".");
+    const { abs: normAbs, real: abs } = this.resolveFsPath(root || ".");
+    await this.assertSensitiveRead(normAbs, abs, "fs.search", opts);
     if (!existsSync(abs)) throw new Error(`目录不存在: ${abs}`);
     const rgRes = await tryRipgrepSearch(abs, q, fileGlob, limit, opts);
     if (rgRes !== null) {
-      if (!rgRes.length) return `（在 ${abs} 下没有匹配「${q.slice(0, 40)}」的内容）`;
-      const more = rgRes.length >= limit ? `\n…（已截到 ${limit} 处命中）` : "";
-      return `搜索「${q.slice(0, 60)}」@ ${abs}：\n${rgRes.join("\n")}${more}`;
+      const safeRg = rgRes.filter((row) => {
+        const rel = row.split(":")[0] ?? "";
+        return !rel || !isSensitivePath(join(abs, rel));
+      });
+      if (!safeRg.length) return `（在 ${abs} 下没有匹配「${q.slice(0, 40)}」的内容）`;
+      const more = safeRg.length >= limit ? `\n…（已截到 ${limit} 处命中）` : "";
+      return `搜索「${q.slice(0, 60)}」@ ${abs}：\n${safeRg.join("\n")}${more}`;
     }
     // 兜底：纯 JS 扫描（支持正则与大小写控制）
     const defaultGlob = "**/*.{ts,tsx,js,jsx,mjs,cjs,json,md,swift,py,go,rs,css,html,vue,svelte}";
@@ -347,6 +385,7 @@ export class ToolExecutor {
     const relFiles = scanGlobSync(abs, (fileGlob || defaultGlob).trim() || defaultGlob, maxFiles);
     for (const rel of relFiles) {
       const full = join(abs, rel);
+      if (isSensitivePath(full)) continue;
       let text: string;
       try {
         const st = statSync(full);

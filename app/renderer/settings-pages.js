@@ -3269,7 +3269,7 @@ async function channelsFlow() {
   let editing = null;
   let notice = "";
 
-  const kindLabel = { telegram: "Telegram（双向长轮询）", feishu: "飞书机器人", wecom: "企业微信", slack: "Slack" };
+  const kindLabel = { telegram: "Telegram（双向长轮询）", feishu: "飞书机器人（出站推送）", wecom: "企业微信（出站推送）", slack: "Slack（出站推送）" };
 
   const render = async () => {
     const list = await api.channels.list().catch(() => []);

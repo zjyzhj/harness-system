@@ -28,7 +28,7 @@ describe("文件写面按真实路径判断（读不设工程白名单）", () =
     expect(r.output).toContain("top secret");
     const w = await ex.run("fs.write", { path: join(ws, "link", "new.txt"), content: "x" });
     expect(w.ok).toBe(false);
-    expect(w.output).toMatch(/可写工作区|白名单/);
+    expect(w.output).toMatch(/可写工作区|可写范围|白名单/);
   });
 
   test("断开的符号链接不能拿来写到工作区外", async () => {

@@ -1,0 +1,132 @@
+/**
+ * 外部消息渠道桥接 + 文件改动快照 + 任务进度面板 + 上下文压缩 + 本地知识库 IPC
+ * 从 app/main.ts 拆出，独立维护。
+ */
+import { app, dialog, ipcMain, type BrowserWindow } from "electron";
+import { realpathSync } from "node:fs";
+import { ChannelBridgeManager, type ChannelKind } from "../../core/channel-bridge";
+import type { FileCheckpointStore } from "../../core/file-checkpoint";
+import type { LocalKnowledgeBase } from "../../core/local-rag";
+import type { ProviderCenter } from "../../core/provider-center";
+import type { BotRuntime } from "../../core/bot-runtime";
+import { compactSession, getSessionContextStats } from "../../core/session-context";
+import type { Store } from "../../core/store";
+
+export interface PowerToolsIpcDeps {
+  home: string;
+  store: Store;
+  providers: ProviderCenter;
+  runtime: BotRuntime;
+  checkpoints: FileCheckpointStore;
+  knowledgeBase: LocalKnowledgeBase;
+  sessionPlans: Map<string, { title?: string; steps: Array<{ title: string; status: string }>; updatedAt: number }>;
+  getMainWin: () => BrowserWindow | null;
+  sendUi: (channel: string, payload: unknown) => void;
+}
+
+export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
+  const { home, store, providers, runtime, checkpoints, knowledgeBase, sessionPlans, getMainWin, sendUi } = deps;
+
+  // ---- 文件改动快照 & 一键撤销/重做/局部块回滚（File Checkpoint） ----
+  ipcMain.handle("checkpoints:list", (_e, sessionId?: string) => checkpoints.list(sessionId ? String(sessionId) : undefined));
+  ipcMain.handle("checkpoints:detail", (_e, id: string) => checkpoints.getFullDiff(String(id ?? "")));
+  ipcMain.handle("checkpoints:netBySession", (_e, sessionId: string) => checkpoints.netBySession(String(sessionId ?? "")));
+  ipcMain.handle("checkpoints:undo", (_e, id: string, opts?: { force?: boolean }) => checkpoints.undo(String(id ?? ""), opts));
+  ipcMain.handle("checkpoints:redo", (_e, id: string, opts?: { force?: boolean }) => checkpoints.redo(String(id ?? ""), opts));
+  ipcMain.handle("checkpoints:revertHunk", (_e, id: string, hunkIndex: number, opts?: { force?: boolean }) =>
+    checkpoints.revertHunk(String(id ?? ""), Number(hunkIndex) || 0, opts));
+  ipcMain.handle("checkpoints:undoBatch", (_e, ids: string[], opts?: { force?: boolean }) => checkpoints.undoBatch(Array.isArray(ids) ? ids : [], opts));
+
+  // ---- Agent 实时任务进度面板 ----
+  ipcMain.handle("plan:get", (_e, sessionId: string) => sessionPlans.get(String(sessionId || "")) ?? null);
+  ipcMain.handle("plan:clear", (_e, sessionId: string) => {
+    const sid = String(sessionId || "");
+    sessionPlans.delete(sid);
+    sendUi("plan:state", { sessionId: sid, steps: [] });
+    return { ok: true };
+  });
+
+  // ---- 外部消息渠道桥接（Telegram 双向长轮询 / 飞书・企微・Slack 出站推送） ----
+  const channelBridges = new ChannelBridgeManager(home, async (ev) => {
+    const bot = store.getBot(ev.botId) ?? store.listBots().find((b) => b.isMaster) ?? store.listBots()[0];
+    if (!bot) return "本机还没有可用的 bot";
+    store.ensureSession(ev.sessionId, bot.id, `${ev.kind.toUpperCase()} · ${ev.senderName || ev.chatId}`);
+    const r = await runtime.handleStream(
+      {
+        bot,
+        from: "user",
+        text: ev.text,
+        sessionId: ev.sessionId,
+        history: store.listMessages(ev.sessionId).filter((m) => m.kind !== "event").slice(-40),
+      },
+      { onBlock: () => {}, unattended: true },
+    );
+    sendUi("messages:new", { sessionId: ev.sessionId, from: bot.id, to: "user" });
+    return r.text;
+  });
+
+  app.on("before-quit", () => {
+    channelBridges.stopAll();
+  });
+
+  ipcMain.handle("channels:list", () => channelBridges.list());
+  ipcMain.handle("channels:upsert", (_e, input: { id?: string; kind: ChannelKind; name: string; botId: string; enabled?: boolean; botToken?: string; allowedChatIds?: string[]; webhookUrl?: string; signSecret?: string }) =>
+    channelBridges.upsert(input));
+  ipcMain.handle("channels:setEnabled", (_e, id: string, enabled: boolean) => channelBridges.setEnabled(String(id || ""), !!enabled));
+  ipcMain.handle("channels:remove", (_e, id: string) => channelBridges.remove(String(id || "")));
+  ipcMain.handle("channels:test", (_e, id: string, text?: string) => channelBridges.testSend(String(id || ""), text));
+
+  // ---- 上下文占用统计 & /compact 一键压缩 ----
+  ipcMain.handle("sessions:contextStats", (_e, sessionId: string) => {
+    const sid = String(sessionId || "");
+    const s = store.getSession(sid);
+    const bot = s ? store.getBot(s.botId) : undefined;
+    const prov = s?.modelOverride?.providerId
+      ? providers.get(s.modelOverride.providerId)
+      : bot?.providerId ? providers.get(bot.providerId) : providers.getDefault();
+    const model = s?.modelOverride?.model || bot?.model || prov?.model || "";
+    return getSessionContextStats(store, sid, model, prov ?? undefined);
+  });
+
+  ipcMain.handle("sessions:compact", async (_e, sessionId: string) => {
+    const sid = String(sessionId || "");
+    const s = store.getSession(sid);
+    const bot = s ? store.getBot(s.botId) : undefined;
+    const prov = s?.modelOverride?.providerId
+      ? providers.get(s.modelOverride.providerId)
+      : bot?.providerId ? providers.get(bot.providerId) : providers.getDefault();
+    const summarize = prov
+      ? async (transcript: string): Promise<string | null> => {
+          const res = await providers.complete(prov, {
+            system: "你是对话上下文压缩助手。请把以下历史对话提炼为结构化中文摘要，保留：1) 用户目标与约束；2) 已完成的改动/文件路径/决策；3) 尚未解决的问题。控制在 400 字以内，不要客套。",
+            user: transcript,
+            model: s?.modelOverride?.model || bot?.model || prov.model,
+          });
+          return res.text?.trim() || null;
+        }
+      : undefined;
+    const r = await compactSession(store, sid, { keepRecent: 4, summarize });
+    const mainWin = getMainWin();
+    if (r.ok && mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send("threads:changed", { botId: s?.botId });
+    }
+    return r;
+  });
+
+  // ---- 本地文件夹知识库 RAG ----
+  ipcMain.handle("kb:list", (_e, projectId?: string) => knowledgeBase.listFolders(projectId ? String(projectId) : undefined));
+  ipcMain.handle("kb:addFolder", (_e, folderPath: string, opts?: { name?: string; projectId?: string }) =>
+    knowledgeBase.addFolder(String(folderPath || ""), opts));
+  ipcMain.handle("kb:removeFolder", (_e, id: string) => knowledgeBase.removeFolder(String(id || "")));
+  ipcMain.handle("kb:reindex", (_e, id?: string) => (id ? knowledgeBase.reindexFolder(String(id)) : knowledgeBase.reindexAll()));
+  ipcMain.handle("kb:search", (_e, query: string, opts?: { limit?: number; folderId?: string; projectId?: string }) =>
+    knowledgeBase.search(String(query || ""), opts));
+  ipcMain.handle("kb:pickFolder", async () => {
+    const mainWin = getMainWin();
+    const r = await dialog.showOpenDialog(mainWin!, { title: "选择要索引的本地知识库文件夹", properties: ["openDirectory"] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    try { return realpathSync(r.filePaths[0]); } catch { return r.filePaths[0]; }
+  });
+
+  return { channelBridges };
+}

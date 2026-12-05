@@ -59,7 +59,7 @@ const SKIP_DIRS = new Set([
 ]);
 
 const MAX_FILE_BYTES = 512_000;
-const MAX_FILES_PER_FOLDER = 600;
+const MAX_FILES_PER_FOLDER = 5_000;
 const CHUNK_LINES = 32;
 const CHUNK_OVERLAP = 6;
 
@@ -149,11 +149,62 @@ function collectFiles(root: string, maxFiles = MAX_FILES_PER_FOLDER): string[] {
 export class LocalKnowledgeBase {
   private indexPath: string;
   private data: KnowledgeIndexFile;
+  /** 倒排索引：token -> Set<chunkId>，避免每次 search() 全量重分词 */
+  private inverted = new Map<string, Set<string>>();
+  private chunkById = new Map<string, KnowledgeChunk>();
+  private chunkTF = new Map<string, Map<string, number>>();
+  private chunkLen = new Map<string, number>();
+  private totalTokens = 0;
 
   constructor(homeDir: string) {
     mkdirSync(homeDir, { recursive: true });
     this.indexPath = join(homeDir, "knowledge-index.json");
     this.data = this.load();
+    this.rebuildInvertedIndex();
+  }
+
+  private indexChunk(ch: KnowledgeChunk): void {
+    this.chunkById.set(ch.id, ch);
+    const tokens = tokenizeHybrid(`${ch.relPath}\n${ch.text}`);
+    const tf = new Map<string, number>();
+    for (const tok of tokens) {
+      tf.set(tok, (tf.get(tok) ?? 0) + 1);
+      let set = this.inverted.get(tok);
+      if (!set) { set = new Set(); this.inverted.set(tok, set); }
+      set.add(ch.id);
+    }
+    this.chunkTF.set(ch.id, tf);
+    this.chunkLen.set(ch.id, tokens.length);
+    this.totalTokens += tokens.length;
+  }
+
+  private removeChunkFromIndex(chunkId: string): void {
+    const tf = this.chunkTF.get(chunkId);
+    if (tf) {
+      for (const tok of tf.keys()) {
+        const set = this.inverted.get(tok);
+        if (set) {
+          set.delete(chunkId);
+          if (set.size === 0) this.inverted.delete(tok);
+        }
+      }
+      this.chunkTF.delete(chunkId);
+    }
+    const len = this.chunkLen.get(chunkId) ?? 0;
+    this.totalTokens = Math.max(0, this.totalTokens - len);
+    this.chunkLen.delete(chunkId);
+    this.chunkById.delete(chunkId);
+  }
+
+  private rebuildInvertedIndex(): void {
+    this.inverted.clear();
+    this.chunkById.clear();
+    this.chunkTF.clear();
+    this.chunkLen.clear();
+    this.totalTokens = 0;
+    for (const meta of Object.values(this.data.files)) {
+      for (const ch of meta.chunks) this.indexChunk(ch);
+    }
   }
 
   private load(): KnowledgeIndexFile {
@@ -204,6 +255,7 @@ export class LocalKnowledgeBase {
     const [removed] = this.data.folders.splice(idx, 1);
     for (const [k, meta] of Object.entries(this.data.files)) {
       if (meta.chunks.some((c) => c.folderId === removed.id)) {
+        for (const c of meta.chunks) this.removeChunkFromIndex(c.id);
         delete this.data.files[k];
       }
     }
@@ -233,7 +285,9 @@ export class LocalKnowledgeBase {
         if (text.includes("\0")) continue; // 跳过二进制文件
         const rel = relative(folder.path, abs) || basename(abs);
         const chunks = chunkTextByLines(folder.id, abs, rel, text);
+        if (prev) for (const c of prev.chunks) this.removeChunkFromIndex(c.id);
         this.data.files[key] = { mtimeMs: st.mtimeMs, size: st.size, chunks };
+        for (const c of chunks) this.indexChunk(c);
         chunkCount += chunks.length;
       } catch { /* ignore unreadable */ }
     }
@@ -241,6 +295,7 @@ export class LocalKnowledgeBase {
     // 清理已删除的文件缓存
     for (const key of Object.keys(this.data.files)) {
       if (key.startsWith(`${folder.id}::`) && !seen.has(key)) {
+        for (const c of this.data.files[key]!.chunks) this.removeChunkFromIndex(c.id);
         delete this.data.files[key];
       }
     }
@@ -272,42 +327,59 @@ export class LocalKnowledgeBase {
     }
     if (!folderMap.size) return [];
 
-    const scored: KnowledgeSearchHit[] = [];
-    for (const meta of Object.values(this.data.files)) {
-      for (const ch of meta.chunks) {
-        const folder = folderMap.get(ch.folderId);
-        if (!folder) continue;
-        const textLower = ch.text.toLowerCase();
-        const pathLower = ch.relPath.toLowerCase();
-        const docTokens = new Set(tokenizeHybrid(ch.text));
-        let hits = 0;
-        let tfBonus = 0;
-        for (const tok of qTokens) {
-          if (docTokens.has(tok)) {
-            hits++;
-            // 文件名命中额外加权
-            if (pathLower.includes(tok)) tfBonus += 0.5;
-          }
-        }
-        if (hits === 0) continue;
-        let score = hits / qTokens.length + tfBonus * 0.2;
-        if (textLower.includes(qLower)) score += 0.85;
-        if (pathLower.includes(qLower)) score += 0.45;
-        // 轻微惩罚超长块中稀疏匹配
-        const density = hits / Math.max(1, Math.log2(docTokens.size + 4));
-        score += density * 0.3;
+    // 倒排索引召回候选集 + BM25 打分（不再全量扫盘重分词）
+    const candidates = new Set<string>();
+    for (const tok of qTokens) {
+      const posting = this.inverted.get(tok);
+      if (posting) for (const id of posting) candidates.add(id);
+    }
+    if (!candidates.size) return [];
 
-        scored.push({
-          folderId: folder.id,
-          folderName: folder.name,
-          path: ch.path,
-          relPath: ch.relPath,
-          startLine: ch.startLine,
-          endLine: ch.endLine,
-          score: Number(score.toFixed(3)),
-          snippet: ch.text.slice(0, 680),
-        });
+    const N = Math.max(1, this.chunkById.size);
+    const avgLen = Math.max(1, this.totalTokens / N);
+    const k1 = 1.2;
+    const b = 0.75;
+    const scored: KnowledgeSearchHit[] = [];
+
+    for (const chunkId of candidates) {
+      const ch = this.chunkById.get(chunkId);
+      if (!ch) continue;
+      const folder = folderMap.get(ch.folderId);
+      if (!folder) continue;
+      const tfMap = this.chunkTF.get(chunkId);
+      if (!tfMap) continue;
+      const dl = this.chunkLen.get(chunkId) ?? avgLen;
+      const pathLower = ch.relPath.toLowerCase();
+      const textLower = ch.text.toLowerCase();
+
+      let bm25 = 0;
+      let matched = 0;
+      let pathBonus = 0;
+      for (const tok of qTokens) {
+        const tf = tfMap.get(tok) ?? 0;
+        if (!tf) continue;
+        matched++;
+        const df = this.inverted.get(tok)?.size ?? 1;
+        const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+        bm25 += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (dl / avgLen))));
+        if (pathLower.includes(tok)) pathBonus += 0.35;
       }
+      if (matched === 0) continue;
+
+      let score = bm25 + (matched / qTokens.length) * 0.6 + pathBonus;
+      if (textLower.includes(qLower)) score += 0.9;
+      if (pathLower.includes(qLower)) score += 0.5;
+
+      scored.push({
+        folderId: folder.id,
+        folderName: folder.name,
+        path: ch.path,
+        relPath: ch.relPath,
+        startLine: ch.startLine,
+        endLine: ch.endLine,
+        score: Number(score.toFixed(3)),
+        snippet: ch.text.slice(0, 680),
+      });
     }
 
     scored.sort((a, b) => b.score - a.score);

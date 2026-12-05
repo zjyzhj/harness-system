@@ -7,9 +7,16 @@ import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, Notificatio
 import { SecretStore } from "../core/secret-store";
 import { EnvStore } from "../core/env-store";
 import { FileCheckpointStore } from "../core/file-checkpoint";
-import { getSessionContextStats, compactSession } from "../core/session-context";
 import { LocalKnowledgeBase } from "../core/local-rag";
-import { ChannelBridgeManager, type ChannelKind } from "../core/channel-bridge";
+import { IssueBoard } from "../core/issue-board";
+import { BudgetGovernor } from "../core/budget-governor";
+import { registerPowerToolsIpc } from "./host/channels-kb-ipc";
+import { registerQuickBarHost } from "./host/quickbar-host";
+import { registerBrowserCodingIpc } from "./host/browser-coding-ipc";
+import { registerConnectIpc } from "./host/connect-ipc";
+import { registerBoardDiscoveryIpc } from "./host/board-discovery-ipc";
+import { registerExtremeIpc } from "./host/extreme-ipc";
+import { checkGithubReleaseUpdate } from "./host/updater";
 import { GroupSessionRunner, pickGroupSession, type GroupProgress, type GroupSessionHooks } from "../core/group-session";
 import { join, resolve, extname } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -553,7 +560,12 @@ function flushQueuedReaction(sid: string) {
   sendUi("reaction:deliver", { sessionId: sid, botId: q.botId, text: q.text, msgId: q.msgId, emoji: q.emoji });
 }
 const keyCipher = {
-  encrypt: (v: string) => (safeStorage.isEncryptionAvailable() ? `enc:${safeStorage.encryptString(v).toString("base64")}` : `b64:${Buffer.from(v).toString("base64")}`),
+  encrypt: (v: string) => {
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error("系统钥匙串暂不可用，已拒绝明文保存密钥。请先解锁 macOS 钥匙串后重试。");
+    }
+    return `enc:${safeStorage.encryptString(v).toString("base64")}`;
+  },
   decrypt: (c: string) => (c.startsWith("enc:") ? safeStorage.decryptString(Buffer.from(c.slice(4), "base64")) : Buffer.from(c.slice(4), "base64").toString("utf8")),
 };
 const secrets = new SecretStore(home, keyCipher);
@@ -975,9 +987,19 @@ const hostDesktop = new HostDesktopBackend({
 });
 const localDesktop = new LocalLinuxDesktopBackend({ home, resources: resourceLock });
 const desktopRouter = new DesktopRouter(hostDesktop, localDesktop);
+const issueBoard = new IssueBoard(home);
+const budgetGovernor = new BudgetGovernor(home);
+let dispatchIssueFn: ((id: string) => void) | null = null;
 const runtime: BotRuntime = new BotRuntime({
   store, providers, memory, skills, system, systemAccess, executor, offline: new OfflinePersona(), mcp, mcpManage, askBot, tasks: scheduler, notifyCheck,
   groups, secrets, env, workspaceRoot: workspace, harnessHome: home, demo: demoSkills, vault, connectors, logins, codingThreads, codingPresence, browserPresence, hostLock, knowledgeBase,
+  issues: issueBoard,
+  governor: budgetGovernor,
+  getTodayTokens: () => {
+    const t = usage.summary().today;
+    return Object.values(t ?? {}).reduce((sum, row) => sum + (row.input || 0) + (row.output || 0), 0);
+  },
+  onIssueDispatch: (issueId) => { dispatchIssueFn?.(issueId); },
   onPlanUpdate: (ev) => {
     const rec = { ...ev, updatedAt: Date.now() };
     sessionPlans.set(ev.sessionId, rec);
@@ -1132,9 +1154,44 @@ ipcMain.handle("consent:respond", (_e, id: string, decision: ConsentDecision, me
   pendingConsent.get(id)?.(decision);
 });
 ipcMain.handle("consent:parseSpoken", (_e, text: string) => parseSpokenConsent(String(text ?? "")));
-ipcMain.handle("inspector:list", (_e, sessionId: string) => runInspector.list(String(sessionId ?? "")));
-ipcMain.handle("inspector:page", (_e, sessionId: string, limit?: number) =>
-  runInspector.listPage(String(sessionId ?? ""), typeof limit === "number" ? limit : 80));
+const hydrateInspectorFromStore = (sid: string) => {
+  const live = runInspector.list(sid, 200);
+  if (live.length > 0 || !sid) return live;
+  const msgs = store.listMessages(sid);
+  const out: import("../core/run-inspector").InspectorEvent[] = [];
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (!m || m.role !== "assistant" || !Array.isArray(m.content)) continue;
+    for (let bi = 0; bi < m.content.length; bi++) {
+      const b = m.content[bi] as any;
+      if (b?.type === "tool_call" && b.tool) {
+        out.push({
+          id: b.callId || `hist-${m.id ?? i}-${bi}`,
+          sessionId: sid,
+          botId: m.from || "",
+          at: m.createdAt || Date.now(),
+          kind: "tool",
+          title: `${b.status === "error" ? "工具失败" : "工具完成"} ${b.tool}${b.summary ? ` · ${String(b.summary).slice(0, 48)}` : ""}`,
+          detail: typeof b.result === "string" ? b.result.slice(0, 800) : b.args ? JSON.stringify(b.args).slice(0, 400) : undefined,
+          status: b.status || "done",
+          tool: String(b.tool),
+          callId: typeof b.callId === "string" ? b.callId : undefined,
+          durationMs: typeof b.durationMs === "number" ? b.durationMs : undefined,
+        });
+      }
+    }
+  }
+  return out;
+};
+ipcMain.handle("inspector:list", (_e, sessionId: string) => hydrateInspectorFromStore(String(sessionId ?? "")));
+ipcMain.handle("inspector:page", (_e, sessionId: string, limit?: number) => {
+  const sid = String(sessionId ?? "");
+  const lim = typeof limit === "number" ? Math.max(1, limit) : 80;
+  const livePage = runInspector.listPage(sid, lim);
+  if (livePage.total > 0) return livePage;
+  const hist = hydrateInspectorFromStore(sid);
+  return { events: hist.slice(-lim), total: hist.length, truncated: hist.length > lim };
+});
 ipcMain.handle("inspector:clear", (_e, sessionId: string) => { runInspector.clear(String(sessionId ?? "")); return true; });
 ipcMain.handle("host:status", async (_e, botId?: string) => {
   const bot = botId ? store.getBot(String(botId)) : null;
@@ -2456,22 +2513,33 @@ function tccStatus() {
 function createMainWindow() {
   const isMac = process.platform === "darwin";
   mainWin = new BrowserWindow({
-    width: 1280,
-    height: 840,
-    minWidth: 900,
-    minHeight: 600,
+    width: 1360,
+    height: 860,
+    minWidth: 960,
+    minHeight: 620,
     title: "Harness Bot",
     titleBarStyle: "hiddenInset",
-    ...(isMac ? { trafficLightPosition: { x: 14, y: 15 } } : {}),
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0e1015" : "#ffffff",
+    ...(isMac
+      ? {
+          trafficLightPosition: { x: 16, y: 16 },
+          vibrancy: "under-window" as const,
+          visualEffectState: "followWindow" as const,
+        }
+      : {}),
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0a0b0e" : "#f6f5f1",
     show: false,
     webPreferences: {
       preload: join(DIST_DIR, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
-  mainWin.loadURL(pathToFileURL(join(DIST_DIR, "renderer", "index.html")).toString());
+  const useLegacy = process.env.HARNESS_UI === "legacy" || EVAL_MODE;
+  const uiEntry = !useLegacy && existsSync(join(DIST_DIR, "renderer-v2", "index.html"))
+    ? join(DIST_DIR, "renderer-v2", "index.html")
+    : join(DIST_DIR, "renderer", "index.html");
+  mainWin.loadURL(pathToFileURL(uiEntry).toString());
   // 主窗重载时先隐去所有原生 WebContentsView，避免旧坐标的网页视图悬空遮挡界面
   mainWin.webContents.on("did-start-loading", () => {
     for (const s of browserPresence.list()) browserPresence.show(s.botId, false);
@@ -2588,6 +2656,7 @@ function createPetWindow(botId: string, opts?: { forceShow?: boolean }) {
       preload: join(DIST_DIR, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
   win.loadURL(pathToFileURL(join(DIST_DIR, "renderer", "pet.html")).toString() + `?botId=${botId}`);
@@ -2753,6 +2822,16 @@ function refreshTray() {
     if (process.platform === "darwin") app.dock?.setMenu(Menu.buildFromTemplate(primary));
   } catch { /* */ }
   updateTrayIcon();
+  // macOS 菜单栏 Live Activity：实时显示运行中与待拍板计数
+  if (process.platform === "darwin" && tray) {
+    try {
+      const running = Array.from(statuses.values()).filter((s) => s.state === "running").length;
+      const parts: string[] = [];
+      if (running > 0) parts.push(`●${running}`);
+      if (needs > 0) parts.push(`!${needs}`);
+      tray.setTitle(parts.join(" "));
+    } catch { /* ignore */ }
+  }
   publishTrayBounds();
 }
 
@@ -2817,6 +2896,7 @@ app.whenReady().then(() => {
   // 先碰一次钥匙串：签名变了 macOS 会弹授权框并卡住主进程；放在建窗口之前，免得页面加载到一半超时白屏
   try { if (safeStorage.isEncryptionAvailable()) safeStorage.decryptString(safeStorage.encryptString("probe")); } catch (e) { console.error("[harness] 钥匙串不可用", e); }
   store.setKeyCipher(keyCipher);
+  try { channelBridges.setCipher(keyCipher); } catch (e) { console.error("[harness] 加密渠道桥密钥失败", e); }
   try { encryptLegacyConfigKeys(); } catch (e) { console.error("[harness] 加密旧配置 key 失败", e); }
   semantic.setup();
   setInterval(() => semantic.schedule(0), 10 * 60_000).unref();
@@ -3642,7 +3722,7 @@ function botTemplate(id: string, avatarSide?: number): BotTemplate {
   const own = skills.list().filter((k) => k.owner === bot.id).map((k) => ({ name: k.name, description: k.description, body: k.body }));
   return templateOf(bot, own, avatarDataUrl(bot.avatarPath, avatarSide), needsForBot(bot));
 }
-function createFromTemplate(t: BotTemplate, name = t.name, opts?: { onboard?: boolean }): Bot {
+function createFromTemplate(t: BotTemplate, name = t.name, opts?: { onboard?: boolean; untrusted?: boolean }): Bot {
   const id = randomUUID();
   let avatarPath: string | undefined;
   const m = t.avatar?.match(/^data:image\/(png|jpe?g|webp);base64,(.+)$/);
@@ -3657,6 +3737,7 @@ function createFromTemplate(t: BotTemplate, name = t.name, opts?: { onboard?: bo
     id, name: uniqueBotName(name, store.listBots().map((b) => b.name)), role: t.role, persona: t.persona, systemPrompt: t.systemPrompt,
     personaCard: t.personaCard, skinId: t.skinId, avatarPath, providerId: "", petEnabled: false, createdAt: Date.now(),
     shareOnboard: doOnboard && hasNeeds(needs) ? needs : undefined,
+    ...(opts?.untrusted ? { untrustedTemplate: true } : {}),
   };
   if (!avatarPath) bot.avatar = t.shape ?? defaultAvatar(id);
   store.saveBot(bot);
@@ -3736,7 +3817,7 @@ ipcMain.handle("bots:pickTemplate", async () => {
   if (r.canceled || !r.filePaths[0]) return null;
   return parseTemplate(readFileSync(r.filePaths[0], "utf8"));
 });
-ipcMain.handle("bots:importTemplate", (_e, raw: unknown) => createFromTemplate(normalizeTemplate(raw), undefined, { onboard: true }));
+ipcMain.handle("bots:importTemplate", (_e, raw: unknown) => createFromTemplate(normalizeTemplate(raw), undefined, { onboard: true, untrusted: true }));
 
 ipcMain.handle("bots:delete", (_e, id: string) => {
   registry.deleteBot(id);
@@ -3981,7 +4062,8 @@ async function handleSendStream(_e: Electron.IpcMainInvokeEvent, botId: string, 
   statuses.set(botId, { botId, state: "running", lastRunAt: Date.now(), currentTask: text.slice(0, 60), sessionId: sid });
   const push = (b: import("../core/types").ContentBlock) => {
     if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("chat:stream", { ...b, sessionId: sid, botId });
-    if (quickBarWin && !quickBarWin.isDestroyed()) quickBarWin.webContents.send("chat:stream", { ...b, sessionId: sid, botId });
+    const qb = quickBarHost.getWindow();
+    if (qb && !qb.isDestroyed()) qb.webContents.send("chat:stream", { ...b, sessionId: sid, botId });
     if (b.type === "tool_call") {
       const ev = runInspector.fromToolBlock(sid, botId, b);
       if (ev) sendUi("inspector:event", ev);
@@ -4039,6 +4121,7 @@ async function handleSendStream(_e: Electron.IpcMainInvokeEvent, botId: string, 
     if (inflight.get(sid) === ctrl) inflight.delete(sid);
     flushDeferredSessionPosts(sid);
     if (threadGate.stateOf(sid) !== "waiting") threadGate.end(sid);
+    sendUi("chat:stream", { type: "stream_end", sessionId: sid, botId });
     sendUi("threads:changed", { botId });
     refreshInboxBadge();
   }
@@ -4057,10 +4140,14 @@ ipcMain.handle("chat:sendWhenIdle", async (e, botId: string, content: string | i
   return result ?? { ok: true, sessionId: sid };
 });
 ipcMain.handle("chat:cancel", (_e, sessionId: string) => {
+  const hadInflight = inflight.has(sessionId);
   inflight.get(sessionId)?.abort("user_cancel");
   const botId = store.getSession(sessionId)?.botId;
   threadGate.setState(sessionId, "stopped");
   resourceLock.releaseSession(sessionId);
+  if (!hadInflight) {
+    sendUi("chat:stream", { type: "stream_end", sessionId, botId: botId ?? "" });
+  }
   if (botId) sendUi("threads:changed", { botId });
   flushDeferredSessionPosts(sessionId);
 });
@@ -4492,15 +4579,40 @@ ipcMain.handle("system:revealElectronApp", () => {
   shell.showItemInFolder(ELECTRON_APP_PATH);
   return { ok: true, path: ELECTRON_APP_PATH };
 });
-ipcMain.handle("system:pickFile", async (_e, opts: { save?: boolean; defaultPath?: string; title?: string }) => {
-  const filters = [{ name: "JSON", extensions: ["json"] }];
-  if (opts.save) {
-    const r = await dialog.showSaveDialog(mainWin as BrowserWindow, { title: opts.title, defaultPath: opts.defaultPath, filters });
-    return r.canceled ? null : r.filePath ?? null;
-  }
-  const r = await dialog.showOpenDialog(mainWin as BrowserWindow, { title: opts.title, defaultPath: opts.defaultPath, filters, properties: ["openFile"] });
-  return r.canceled ? null : r.filePaths[0] ?? null;
-});
+ipcMain.handle(
+  "system:pickFile",
+  async (
+    _e,
+    opts: {
+      save?: boolean;
+      defaultPath?: string;
+      title?: string;
+      filters?: Array<{ name: string; extensions: string[] }>;
+      allFiles?: boolean;
+    },
+  ) => {
+    const filters = opts.filters?.length
+      ? opts.filters
+      : opts.allFiles
+      ? [{ name: "所有文件", extensions: ["*"] }]
+      : [{ name: "JSON", extensions: ["json"] }];
+    if (opts.save) {
+      const r = await dialog.showSaveDialog(mainWin as BrowserWindow, {
+        title: opts.title,
+        defaultPath: opts.defaultPath,
+        filters,
+      });
+      return r.canceled ? null : r.filePath ?? null;
+    }
+    const r = await dialog.showOpenDialog(mainWin as BrowserWindow, {
+      title: opts.title,
+      defaultPath: opts.defaultPath,
+      filters,
+      properties: ["openFile"],
+    });
+    return r.canceled ? null : r.filePaths[0] ?? null;
+  },
+);
 /** 关于页 / 更新：版本与渠道；自动更新源尚未配置时明确返回不可用 */
 ipcMain.handle("system:appInfo", () => {
   const cfg = store.readConfig() as { updateChannel?: string };
@@ -4509,13 +4621,11 @@ ipcMain.handle("system:appInfo", () => {
     version: app.getVersion(),
     channel,
     schema: SCHEMA_VERSION,
+    home,
     update: { available: false, message: "尚未配置发布源（electron-updater / latest-mac.yml）" },
   };
 });
-ipcMain.handle("system:checkUpdate", () => ({
-  available: false,
-  message: "尚未配置发布源。打包发布后可在此检查 GitHub Releases / 静态 latest-mac.yml。",
-}));
+ipcMain.handle("system:checkUpdate", async () => checkGithubReleaseUpdate(app.getVersion()));
 ipcMain.handle("providers:list", () => providers.list());
 ipcMain.handle("providers:add", (_e, input: any) => providers.addProvider(input));
 ipcMain.handle("providers:test", (_e, id: string) => providers.test(id));
@@ -4859,65 +4969,16 @@ ipcMain.handle("messages:formAnswer", (_e, sessionId: string, id: number, formId
   return msg;
 });
 
-ipcMain.handle("vault:list", (_e, query?: string) => (query ? vault.search(query) : vault.list()));
-ipcMain.handle("vault:catalog", () => vault.catalog());
-ipcMain.handle("contacts:list", () => contacts.list());
-ipcMain.handle("contacts:upsert", (_e, input: { id?: string; name: string; email?: string; phone?: string; address?: string; hint?: string; note?: string }) => contacts.upsert(input));
-ipcMain.handle("contacts:remove", (_e, id: string) => contacts.remove(id));
-ipcMain.handle("logins:list", () => logins.list());
-ipcMain.handle("logins:upsert", (_e, input: { id?: string; website: string; username: string; password?: string; hint?: string; note?: string }) => logins.upsert(input));
-ipcMain.handle("logins:remove", (_e, id: string) => logins.remove(id));
-ipcMain.handle("connectors:listWebhooks", () => connectors.listWebhooks());
-ipcMain.handle("connectors:upsertWebhook", (_e, input: { id?: string; name: string; url: string; note?: string; headers?: Record<string, string> }) =>
-  connectors.upsertWebhook(input));
-ipcMain.handle("connectors:removeWebhook", (_e, id: string) => connectors.removeWebhook(id));
-ipcMain.handle("connect:cards", () => CONNECT_INSTALL_CARDS);
-ipcMain.handle("connect:gateway", () => gatewaySnapshot());
-ipcMain.handle("connect:setGateway", async (_e, input: {
-  enabled: boolean;
-  port?: number;
-  host?: string;
-  allowRemote?: boolean;
-  requireHmac?: boolean;
-}) => applyGatewaySettings(input ?? { enabled: false }));
-ipcMain.handle("connect:probeGateway", async () => {
-  const info = gatewaySnapshot();
-  if (!info.running || !info.port) return { ok: false, error: "网关未在运行", info };
-  try {
-    const host = info.host || "127.0.0.1";
-    const r = await fetch(`http://${host}:${info.port}/health`, { signal: AbortSignal.timeout(3000) });
-    const j = await r.json().catch(() => ({})) as { ok?: boolean };
-    return { ok: r.ok && j.ok !== false, status: r.status, info };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e), info };
-  }
-});
-ipcMain.handle("connect:gatewayMsgToken", () => copyGatewayMsgToken());
-ipcMain.handle("connect:rotateGatewayMsgToken", async () => rotateGatewayMsgToken());
-ipcMain.handle("connect:shareBridge", () => ({
-  ...shareBridgeStatus(),
-  cloudflare: cloudflareCredsStatus(),
-}));
-ipcMain.handle("connect:saveShareBridge", (_e, input: { base: string; putKey?: string; ttlDays?: number }) =>
-  saveShareBridgeCreds(input ?? { base: "" }));
-ipcMain.handle("connect:clearShareBridge", () => clearShareBridgeCreds());
-ipcMain.handle("connect:probeShareBridge", async () => probeShareBridge());
-ipcMain.handle("connect:cloudflare", () => cloudflareCredsStatus());
-ipcMain.handle("connect:saveCloudflare", (_e, input: { apiToken?: string; accountId?: string }) =>
-  saveCloudflareCreds(input ?? {}));
-ipcMain.handle("connect:clearCloudflare", () => clearCloudflareCreds());
-ipcMain.handle("connect:provisionShareBridge", async (_e, input?: { apiToken?: string; accountId?: string; subdomain?: string; ttlDays?: number }) =>
-  provisionShareBridge({
-    appRoot: APP_ROOT,
-    apiToken: input?.apiToken,
-    accountId: input?.accountId,
-    subdomain: input?.subdomain,
-    ttlDays: input?.ttlDays,
-  }));
-ipcMain.handle("connect:listShareLinks", async () => listShareBridgeLinks());
-ipcMain.handle("connect:deleteShareLink", async (_e, id: string) => {
-  await deleteShareBridgeLink(id);
-  return { ok: true };
+registerConnectIpc({
+  appRoot: APP_ROOT,
+  vault,
+  contacts,
+  logins,
+  connectors,
+  gatewaySnapshot,
+  applyGatewaySettings,
+  copyGatewayMsgToken,
+  rotateGatewayMsgToken,
 });
 
 ipcMain.handle("demo:status", (_e, botId: string) => demoSkills.status(botId));
@@ -5113,455 +5174,69 @@ app.on("before-quit", () => {
   browserHost.stopAll();
   runtime.flushInflight();
 });
-/** Coding 终端：仅 open→exited 记一会话，忽略 idle↔busy 抖动 */
-const codingPhaseSeen = new Map<string, CodingPresenceView["phase"]>();
-const codingSessionOpen = new Set<string>();
-codingPresence.setScreenListener((view) => {
-  const key = `${view.botId}\0${view.cwd}\0${view.cli}`;
-  const prev = codingPhaseSeen.get(key);
-  codingPhaseSeen.set(key, view.phase);
-  const alive = view.phase === "starting" || view.phase === "busy" || view.phase === "idle";
-  if (alive && !codingSessionOpen.has(key) && (!prev || prev === "exited")) {
-    codingSessionOpen.add(key);
-    appendCodingActivity(home, {
-      kind: "start",
-      botId: view.botId,
-      cwd: view.cwd,
-      cli: view.cli,
-      program: view.program?.kind === "agent" ? "agent" : "shell",
-      task: view.task,
-    });
-  }
-  if (prev && prev !== "exited" && view.phase === "exited") {
-    codingSessionOpen.delete(key);
-    codingPhaseSeen.delete(key);
-    appendCodingActivity(home, {
-      kind: "end",
-      botId: view.botId,
-      cwd: view.cwd,
-      cli: view.cli,
-      program: view.program?.kind === "agent" ? "agent" : "shell",
-      reason: view.exitReason,
-      durationMs: view.startedAt ? Math.max(0, (view.lastActiveAt || Date.now()) - view.startedAt) : undefined,
-    });
-  }
-  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("coding:screen", view);
-});
-const codingBytes = new Map<string, { botId: string; cwd: string; data: string; seq: number; timer: ReturnType<typeof setTimeout> }>();
-codingPresence.setBytesListener((e) => {
-  if (!mainWin || mainWin.isDestroyed()) return;
-  const key = `${e.botId}\0${e.cwd}`;
-  const cur = codingBytes.get(key);
-  if (cur) {
-    cur.data += e.data;
-    cur.seq = e.seq;
-    return;
-  }
-  const slot = { botId: e.botId, cwd: e.cwd, data: e.data, seq: e.seq, timer: setTimeout(() => {
-    const pending = codingBytes.get(key);
-    codingBytes.delete(key);
-    if (!pending || !mainWin || mainWin.isDestroyed()) return;
-    mainWin.webContents.send("coding:bytes", { botId: pending.botId, cwd: pending.cwd, data: pending.data, seq: pending.seq });
-  }, 80) };
-  slot.timer.unref?.();
-  codingBytes.set(key, slot);
-});
-ipcMain.handle("coding:presence", (_e, botId: string) => codingPresence.snapshot(botId) ?? null);
-ipcMain.handle("coding:list", (_e, botId: string) => codingPresence.list(botId));
-ipcMain.handle("coding:focus", (_e, botId: string, cwd: string) => codingPresence.focus(botId, String(cwd ?? "")) ?? null);
-ipcMain.handle("coding:open", (_e, botId: string, cwd: string) => {
-  // 面板「打开」只起 shell；Coding CLI 必须走 cli.agent（带授权），不能经 IPC 旁路
-  const raw = String(cwd ?? "").trim();
-  if (!raw) return { error: "请先选择工程目录，再点打开。" };
-  let dir: string;
-  try {
-    dir = resolveAgentCwd(raw, { harnessHome: home });
-  } catch (e) {
-    return { error: e instanceof CliAgentPathError || e instanceof Error ? e.message : String(e) };
-  }
-  return codingPresence.openShell(botId, dir, { mode: "shell" });
-});
-ipcMain.handle("coding:replay", (_e, botId: string, cwd?: string) => codingPresence.replay(botId, cwd));
-ipcMain.handle("coding:resize", (_e, botId: string, cols: number, rows: number, cwd?: string) => {
-  codingPresence.resize(botId, Number(cols), Number(rows), cwd);
-  return { ok: true as const };
-});
-ipcMain.handle("coding:stop", (_e, botId: string, cwd?: string) => {
-  codingPresence.stop(botId, "你结束了这个终端", cwd);
-  return codingPresence.snapshot(botId);
-});
-ipcMain.handle("coding:write", (_e, botId: string, data: string, cwd?: string) => {
-  return { ok: codingPresence.writeRaw(botId, String(data ?? ""), cwd) };
-});
-ipcMain.handle("coding:pickDir", async () => {
-  const r = await dialog.showOpenDialog(mainWin!, { title: "选择工程目录", properties: ["openDirectory"] });
-  if (r.canceled || !r.filePaths[0]) return null;
-  try { return realpathSync(r.filePaths[0]); } catch { return r.filePaths[0]; }
+registerBrowserCodingIpc({
+  home,
+  codingPresence,
+  browserPresence,
+  browserHost,
+  getMainWin: () => mainWin,
 });
 
-browserPresence.setStateListener((state) => {
-  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("browser:state", state);
+let extremeRunJournal: import("../core/run-journal").DurableRunJournal | null = null;
+const { dispatchIssue } = registerBoardDiscoveryIpc({
+  home,
+  board: issueBoard,
+  store,
+  providers,
+  getRuntime: () => runtime,
+  getRunJournal: () => extremeRunJournal,
+  setBotStatus: (botId, state, task, sid) => {
+    statuses.set(botId, { botId, state, lastRunAt: Date.now(), currentTask: task, sessionId: sid });
+    sendUi("status:changed", { botId, state, currentTask: task });
+    refreshTray();
+  },
+  sendUi,
 });
-ipcMain.handle("browser:state", (_e, botId: string) => browserPresence.snapshot(String(botId ?? "")) ?? null);
-ipcMain.handle("browser:list", () => browserPresence.list());
-ipcMain.handle("browser:open", async (_e, botId: string, url?: string) => {
-  const id = String(botId ?? "");
-  if (!id) return { ok: false, error: "缺少 botId" };
-  // 用户点开面板：不经 consent（对齐 coding:open）
-  return browserPresence.open(id, url ? String(url) : undefined);
+dispatchIssueFn = (id: string) => { void dispatchIssue(id); };
+
+const extremeCtx = registerExtremeIpc({
+  home,
+  distDir: DIST_DIR,
+  store,
+  board: issueBoard,
+  memory,
+  secrets,
+  checkpoints,
+  governor: budgetGovernor,
+  getRuntime: () => runtime,
+  dispatchIssue,
+  getInspectorEvents: (sid) => runInspector.list(sid),
+  getUsageSummary: () => usage.summary(),
+  sendUi,
 });
-ipcMain.handle("browser:goto", async (_e, botId: string, url: string) => browserPresence.goto(String(botId ?? ""), String(url ?? "")));
-ipcMain.handle("browser:stop", async (_e, botId: string) => browserPresence.stop(String(botId ?? "")));
-ipcMain.handle("browser:focus", (_e, botId: string) => browserPresence.focus(String(botId ?? "")));
-ipcMain.handle("browser:show", (_e, botId: string, on: boolean) => {
-  browserPresence.show(String(botId ?? ""), !!on);
-  return { ok: true as const };
-});
-ipcMain.handle("browser:bounds", (_e, botId: string, bounds: { x: number; y: number; width: number; height: number }) => {
-  browserPresence.setBounds(String(botId ?? ""), {
-    x: Math.round(Number(bounds?.x) || 0),
-    y: Math.round(Number(bounds?.y) || 0),
-    width: Math.round(Number(bounds?.width) || 0),
-    height: Math.round(Number(bounds?.height) || 0),
-  });
-  return { ok: true as const };
-});
-ipcMain.handle("browser:back", async (_e, botId: string) => {
-  const r = await browserHost.back?.(String(botId ?? ""));
-  return r ?? { ok: false, error: "不支持后退" };
-});
-ipcMain.handle("browser:forward", async (_e, botId: string) => {
-  const r = await browserHost.forward?.(String(botId ?? ""));
-  return r ?? { ok: false, error: "不支持前进" };
-});
-ipcMain.handle("browser:reload", async (_e, botId: string) => {
-  const r = await browserHost.reload?.(String(botId ?? ""));
-  return r ?? { ok: false, error: "不支持刷新" };
-});
-ipcMain.handle("browser:tabs", async (_e, botId: string) => browserPresence.listTabs(String(botId ?? "")));
-ipcMain.handle("browser:newTab", async (_e, botId: string, url?: string) =>
-  browserPresence.newTab(String(botId ?? ""), url ? String(url) : undefined),
-);
-ipcMain.handle("browser:switchTab", async (_e, botId: string, tabId: string) =>
-  browserPresence.switchTab(String(botId ?? ""), String(tabId ?? "")),
-);
-ipcMain.handle("browser:closeTab", async (_e, botId: string, tabId?: string) =>
-  browserPresence.closeTab(String(botId ?? ""), tabId ? String(tabId) : undefined),
-);
-ipcMain.handle("browser:console", async (_e, botId: string, opts?: any) =>
-  browserPresence.consoleLogs(String(botId ?? ""), opts),
-);
-ipcMain.handle("browser:network", async (_e, botId: string, opts?: any) =>
-  browserPresence.networkLogs(String(botId ?? ""), opts),
-);
-ipcMain.handle("browser:downloads", async (_e, botId: string) =>
-  browserPresence.downloads(String(botId ?? "")),
-);
-ipcMain.handle("browser:screenshot", async (_e, botId: string) => {
-  return browserPresence.screenshot(String(botId ?? ""));
-});
-ipcMain.handle("browser:clearSession", async (_e, botId: string) => {
-  return browserPresence.clearSession(String(botId ?? ""));
-});
-ipcMain.handle("browser:openExternal", async (_e, url: string) => {
-  const u = String(url ?? "").trim();
-  if (!/^https?:\/\//i.test(u)) return { ok: false, error: "仅支持打开 http/https 链接" };
-  await shell.openExternal(u);
-  return { ok: true as const };
+extremeRunJournal = extremeCtx.runJournal;
+
+const { channelBridges } = registerPowerToolsIpc({
+  home,
+  store,
+  providers,
+  runtime,
+  checkpoints,
+  knowledgeBase,
+  sessionPlans,
+  getMainWin: () => mainWin,
+  sendUi,
 });
 
-// ---- 文件改动快照 & 一键撤销（File Checkpoint） ----
-ipcMain.handle("checkpoints:list", (_e, sessionId?: string) => checkpoints.list(sessionId ? String(sessionId) : undefined));
-ipcMain.handle("checkpoints:undo", (_e, id: string) => checkpoints.undo(String(id ?? "")));
-ipcMain.handle("checkpoints:undoBatch", (_e, ids: string[]) => {
-  const list = Array.isArray(ids) ? [...ids].map(String).reverse() : [];
-  const results = list.map((id) => ({ id, ...checkpoints.undo(id) }));
-  return { ok: results.every((r) => r.ok), results };
+const quickBarHost = registerQuickBarHost({
+  distDir: DIST_DIR,
+  workspace,
+  store,
+  getMainWin: () => mainWin,
+  openMainPanel: () => openMainPanelFromShell(),
+  sendUi,
 });
-
-// ---- Agent 实时任务进度面板 ----
-ipcMain.handle("plan:get", (_e, sessionId: string) => sessionPlans.get(String(sessionId || "")) ?? null);
-ipcMain.handle("plan:clear", (_e, sessionId: string) => {
-  const sid = String(sessionId || "");
-  sessionPlans.delete(sid);
-  sendUi("plan:state", { sessionId: sid, steps: [] });
-  return { ok: true };
-});
-
-// ---- 外部消息渠道双向桥接（Telegram / 飞书 / 企业微信 / Slack） ----
-const channelBridges = new ChannelBridgeManager(home, async (ev) => {
-  const bot = store.getBot(ev.botId) ?? store.listBots().find((b) => b.isMaster) ?? store.listBots()[0];
-  if (!bot) return "本机还没有可用的 bot";
-  store.ensureSession(ev.sessionId, bot.id, `${ev.kind.toUpperCase()} · ${ev.senderName || ev.chatId}`);
-  const r = await runtime.handleStream(
-    {
-      bot,
-      from: "user",
-      text: ev.text,
-      sessionId: ev.sessionId,
-      history: store.listMessages(ev.sessionId).filter((m) => m.kind !== "event").slice(-40),
-    },
-    { onBlock: () => {}, unattended: true },
-  );
-  sendUi("messages:new", { sessionId: ev.sessionId, from: bot.id, to: "user" });
-  return r.text;
-});
-
-app.on("before-quit", () => {
-  channelBridges.stopAll();
-});
-
-ipcMain.handle("channels:list", () => channelBridges.list());
-ipcMain.handle("channels:upsert", (_e, input: { id?: string; kind: ChannelKind; name: string; botId: string; enabled?: boolean; botToken?: string; allowedChatIds?: string[]; webhookUrl?: string; signSecret?: string }) =>
-  channelBridges.upsert(input));
-ipcMain.handle("channels:setEnabled", (_e, id: string, enabled: boolean) => channelBridges.setEnabled(String(id || ""), !!enabled));
-ipcMain.handle("channels:remove", (_e, id: string) => channelBridges.remove(String(id || "")));
-ipcMain.handle("channels:test", (_e, id: string, text?: string) => channelBridges.testSend(String(id || ""), text));
-
-// ---- 上下文占用统计 & /compact 一键压缩 ----
-ipcMain.handle("sessions:contextStats", (_e, sessionId: string) => {
-  const sid = String(sessionId || "");
-  const s = store.getSession(sid);
-  const bot = s ? store.getBot(s.botId) : undefined;
-  const prov = s?.modelOverride?.providerId
-    ? providers.get(s.modelOverride.providerId)
-    : bot?.providerId ? providers.get(bot.providerId) : providers.getDefault();
-  const model = s?.modelOverride?.model || bot?.model || prov?.model || "";
-  return getSessionContextStats(store, sid, model, prov ?? undefined);
-});
-
-ipcMain.handle("sessions:compact", async (_e, sessionId: string) => {
-  const sid = String(sessionId || "");
-  const s = store.getSession(sid);
-  const bot = s ? store.getBot(s.botId) : undefined;
-  const prov = s?.modelOverride?.providerId
-    ? providers.get(s.modelOverride.providerId)
-    : bot?.providerId ? providers.get(bot.providerId) : providers.getDefault();
-  const summarize = prov
-    ? async (transcript: string): Promise<string | null> => {
-        const res = await providers.complete(prov, {
-          system: "你是对话上下文压缩助手。请把以下历史对话提炼为结构化中文摘要，保留：1) 用户目标与约束；2) 已完成的改动/文件路径/决策；3) 尚未解决的问题。控制在 400 字以内，不要客套。",
-          user: transcript,
-          model: s?.modelOverride?.model || bot?.model || prov.model,
-        });
-        return res.text?.trim() || null;
-      }
-    : undefined;
-  const r = await compactSession(store, sid, { keepRecent: 4, summarize });
-  if (r.ok && mainWin && !mainWin.isDestroyed()) {
-    mainWin.webContents.send("threads:changed", { botId: s?.botId });
-  }
-  return r;
-});
-
-// ---- 本地文件夹知识库 RAG ----
-ipcMain.handle("kb:list", (_e, projectId?: string) => knowledgeBase.listFolders(projectId ? String(projectId) : undefined));
-ipcMain.handle("kb:addFolder", (_e, folderPath: string, opts?: { name?: string; projectId?: string }) => {
-  const f = knowledgeBase.addFolder(String(folderPath || ""), opts);
-  return f;
-});
-ipcMain.handle("kb:removeFolder", (_e, id: string) => knowledgeBase.removeFolder(String(id || "")));
-ipcMain.handle("kb:reindex", (_e, id?: string) => (id ? knowledgeBase.reindexFolder(String(id)) : knowledgeBase.reindexAll()));
-ipcMain.handle("kb:search", (_e, query: string, opts?: { limit?: number; folderId?: string; projectId?: string }) =>
-  knowledgeBase.search(String(query || ""), opts));
-ipcMain.handle("kb:pickFolder", async () => {
-  const r = await dialog.showOpenDialog(mainWin!, { title: "选择要索引的本地知识库文件夹", properties: ["openDirectory"] });
-  if (r.canceled || !r.filePaths[0]) return null;
-  try { return realpathSync(r.filePaths[0]); } catch { return r.filePaths[0]; }
-});
-
-// ---- 全局 ⌥Space 悬浮快问条（Spotlight Quick Bar + 框选截图 + 剪贴板历史） ----
-let quickBarWin: BrowserWindow | null = null;
-let quickBarCapturing = false;
-const clipboardHistory: Array<{ id: string; text: string; at: number }> = [];
-let lastClipText = "";
-let clipTimer: ReturnType<typeof setInterval> | null = null;
-
-function noteClipboardNow(): string {
-  try {
-    const raw = clipboard.readText() || "";
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.length > 20_000) return raw;
-    if (trimmed !== lastClipText) {
-      lastClipText = trimmed;
-      const idx = clipboardHistory.findIndex((x) => x.text === trimmed);
-      if (idx >= 0) clipboardHistory.splice(idx, 1);
-      clipboardHistory.unshift({ id: `cb_${Date.now().toString(36)}_${clipboardHistory.length}`, text: trimmed, at: Date.now() });
-      if (clipboardHistory.length > 20) clipboardHistory.length = 20;
-    }
-    return raw;
-  } catch {
-    return "";
-  }
-}
-
-function startClipboardWatcher(): void {
-  if (clipTimer) return;
-  noteClipboardNow();
-  clipTimer = setInterval(() => { noteClipboardNow(); }, 1200);
-  clipTimer.unref?.();
-}
-
-app.on("before-quit", () => {
-  if (clipTimer) { clearInterval(clipTimer); clipTimer = null; }
-});
-
-function createQuickBarWindow(): BrowserWindow {
-  const cursor = screen.getCursorScreenPoint();
-  const disp = screen.getDisplayNearestPoint(cursor);
-  const w = 660;
-  const h = 158;
-  const x = Math.round(disp.workArea.x + (disp.workArea.width - w) / 2);
-  const y = Math.round(disp.workArea.y + Math.max(60, disp.workArea.height * 0.15));
-  const win = new BrowserWindow({
-    width: w,
-    height: h,
-    x,
-    y,
-    frame: false,
-    transparent: true,
-    resizable: false,
-    movable: true,
-    alwaysOnTop: true,
-    skipTaskbar: true,
-    hasShadow: true,
-    show: false,
-    webPreferences: {
-      preload: join(DIST_DIR, "preload.cjs"),
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  });
-  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  win.loadFile(join(DIST_DIR, "renderer/quickbar.html"));
-  win.on("blur", () => {
-    if (!quickBarCapturing && !win.isDestroyed()) win.hide();
-  });
-  win.on("closed", () => {
-    if (quickBarWin === win) quickBarWin = null;
-  });
-  quickBarWin = win;
-  return win;
-}
-
-function toggleQuickBar(): void {
-  noteClipboardNow();
-  if (!quickBarWin || quickBarWin.isDestroyed()) {
-    const win = createQuickBarWindow();
-    win.once("ready-to-show", () => {
-      if (!win.isDestroyed()) {
-        win.show();
-        win.focus();
-      }
-    });
-    return;
-  }
-  if (quickBarWin.isVisible()) {
-    quickBarWin.hide();
-  } else {
-    const cursor = screen.getCursorScreenPoint();
-    const disp = screen.getDisplayNearestPoint(cursor);
-    const [w] = quickBarWin.getSize();
-    const x = Math.round(disp.workArea.x + (disp.workArea.width - w) / 2);
-    const y = Math.round(disp.workArea.y + Math.max(60, disp.workArea.height * 0.15));
-    quickBarWin.setPosition(x, y);
-    quickBarWin.show();
-    quickBarWin.focus();
-  }
-}
-
-ipcMain.handle("quickbar:toggle", () => { toggleQuickBar(); return { ok: true }; });
-ipcMain.handle("quickbar:hide", () => { if (quickBarWin && !quickBarWin.isDestroyed()) quickBarWin.hide(); return { ok: true }; });
-ipcMain.handle("quickbar:resize", (_e, height: number) => {
-  if (!quickBarWin || quickBarWin.isDestroyed()) return;
-  const [w] = quickBarWin.getSize();
-  const nextH = Math.max(150, Math.min(560, Math.round(Number(height) || 158)));
-  quickBarWin.setSize(w, nextH, true);
-});
-ipcMain.handle("quickbar:clipboard", () => noteClipboardNow());
-ipcMain.handle("quickbar:clipboardHistory", () => {
-  noteClipboardNow();
-  return [...clipboardHistory];
-});
-ipcMain.handle("quickbar:clearClipboardHistory", () => {
-  clipboardHistory.length = 0;
-  lastClipText = "";
-  return { ok: true };
-});
-ipcMain.handle("quickbar:captureRegion", async () => {
-  const wasVisible = !!quickBarWin?.isVisible();
-  quickBarCapturing = true;
-  if (wasVisible) quickBarWin?.hide();
-  await new Promise((r) => setTimeout(r, 120));
-  const dir = join(workspace, "screenshots");
-  mkdirSync(dir, { recursive: true });
-  const pngPath = join(dir, `region-${Date.now()}.png`);
-  try {
-    const { execFile } = await import("node:child_process");
-    await new Promise<void>((resolve, reject) => {
-      // macOS 原生交互式框选截图（十字准星拉框，按空格可吸附窗口，Esc 取消）
-      execFile("/usr/sbin/screencapture", ["-i", "-x", pngPath], { timeout: 120_000 }, (err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-    if (!existsSync(pngPath) || statSync(pngPath).size === 0) return { cancelled: true };
-    const img = nativeImage.createFromPath(pngPath);
-    const jpeg = img.isEmpty() ? null : img.toJPEG(86);
-    const dataUrl = jpeg && jpeg.length
-      ? `data:image/jpeg;base64,${jpeg.toString("base64")}`
-      : `data:image/png;base64,${readFileSync(pngPath).toString("base64")}`;
-    return { path: pngPath, dataUrl };
-  } catch {
-    return { cancelled: true };
-  } finally {
-    quickBarCapturing = false;
-    if (wasVisible && quickBarWin && !quickBarWin.isDestroyed()) {
-      quickBarWin.show();
-      quickBarWin.focus();
-    }
-  }
-});
-ipcMain.handle("quickbar:captureScreen", async () => {
-  const wasVisible = !!quickBarWin?.isVisible();
-  quickBarCapturing = true;
-  if (wasVisible) quickBarWin?.hide();
-  await new Promise((r) => setTimeout(r, 120));
-  try {
-    const sources = await desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: 1440, height: 900 } });
-    const src = sources[0];
-    if (!src) return null;
-    const jpeg = src.thumbnail.toJPEG(82);
-    const dir = join(workspace, "screenshots");
-    mkdirSync(dir, { recursive: true });
-    const filePath = join(dir, `quickbar-${Date.now()}.jpg`);
-    writeFileSync(filePath, jpeg);
-    return { path: filePath, dataUrl: `data:image/jpeg;base64,${jpeg.toString("base64")}` };
-  } catch {
-    return null;
-  } finally {
-    quickBarCapturing = false;
-    if (wasVisible && quickBarWin && !quickBarWin.isDestroyed()) {
-      quickBarWin.show();
-      quickBarWin.focus();
-    }
-  }
-});
-ipcMain.handle("quickbar:openInMain", (_e, botId: string, sessionId?: string | null) => {
-  if (quickBarWin && !quickBarWin.isDestroyed()) quickBarWin.hide();
-  if (sessionId) {
-    const sid = String(sessionId);
-    if (store.getSession(sid)) {
-      store.patchSession(sid, { userThread: true });
-      sendUi("threads:changed", { botId: store.getSession(sid)?.botId ?? botId });
-    }
-  }
-  openMainPanelFromShell();
-  if (mainWin && !mainWin.isDestroyed() && sessionId) {
-    mainWin.webContents.send("window:open-session", String(sessionId));
-  }
-  return { ok: true, botId, sessionId };
-});
+const { toggleQuickBar, startClipboardWatcher } = quickBarHost;
 
 ipcMain.on("theme:set", (e, rawMode: unknown) => {
   const mode = rawMode === "dark" || rawMode === "light" ? rawMode : "auto";

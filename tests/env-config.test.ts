@@ -95,7 +95,7 @@ describe("bot 记得自己配置过什么", () => {
     expect(sys).toContain("FEISHU_APP_SECRET（飞书 App Secret）：发提审通知 [账号级共用] · 你在");
     expect(sys).not.toContain("s3cr3t-value");
     expect(sys).toContain("共有 2 个 bot");
-    expect(sys.indexOf("【团队】")).toBeLessThan(sys.indexOf("【交互】"));
+    expect(sys.indexOf("【团队】")).toBeLessThan(sys.indexOf("【交互原则】"));
   });
 
   test("runShell 注入环境变量", async () => {

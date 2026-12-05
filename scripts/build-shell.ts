@@ -20,12 +20,11 @@ await $`bun build ${join(root, "app/main.ts")} --outfile ${join(dist, "main.cjs"
 await $`bun build ${join(root, "app/preload.ts")} --outfile ${join(dist, "preload.cjs")} --format cjs --target node --external electron`.quiet();
 
 cpSync(rendererSrc, rendererDist, { recursive: true });
-const xtermCss = join(root, "node_modules", "@xterm", "xterm", "css", "xterm.css");
-if (existsSync(xtermCss)) cpSync(xtermCss, join(rendererDist, "xterm.css"));
-await $`bun build ${join(root, "app/renderer/xterm-bundle.ts")} --outfile ${join(rendererDist, "xterm-bundle.js")} --format iife --target browser`.quiet();
 // G14 Wave 0：状态词典 → renderer 全局 statusLabelOf
 await $`bun build ${join(root, "core/status-dict.ts")} --outfile ${join(rendererDist, "status-dict.js")} --format iife --target browser`.quiet();
 await $`bun build ${join(root, "core/consent-copy.ts")} --outfile ${join(rendererDist, "consent-copy.js")} --format iife --target browser`.quiet();
 // G14 Wave 3：本机 QR（覆盖任意手写 qr-svg.js）
 await $`bun build ${join(root, "app/renderer/qr-bundle.ts")} --outfile ${join(rendererDist, "qr-svg.js")} --format iife --target browser`.quiet();
-console.log("✅ shell built → dist/");
+// P4：现代化 React 19 + TypeScript + Tailwind v4 前端（Strangler Fig 双轨并行）
+await $`bunx vite build --config ${join(root, "app/renderer-v2/vite.config.ts")}`.quiet();
+console.log("✅ shell + renderer-v2 built → dist/");

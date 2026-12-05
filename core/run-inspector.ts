@@ -16,6 +16,7 @@ export type InspectorEvent = {
   status?: string;
   tool?: string;
   callId?: string;
+  durationMs?: number;
 };
 
 const CAP = 200;
@@ -36,6 +37,7 @@ export class RunInspector {
       status: input.status,
       tool: input.tool,
       callId: input.callId,
+      durationMs: input.durationMs,
     };
     const list = this.bySession.get(ev.sessionId) ?? [];
     list.push(ev);
@@ -61,28 +63,44 @@ export class RunInspector {
     this.bySession.delete(sessionId);
   }
 
-  /** 从流式 tool_call 块提炼一条检查器事件 */
+  /** 从流式 tool_call 块提炼一条检查器事件（同 callId 结束时自动结算真实耗时） */
   fromToolBlock(
     sessionId: string,
     botId: string,
-    b: { tool?: string; callId?: string; status?: string; result?: string; args?: Record<string, unknown> },
+    b: { tool?: string; callId?: string; status?: string; result?: string; args?: Record<string, unknown>; durationMs?: number },
   ): InspectorEvent | null {
     if (!b.tool) return null;
+    const now = Date.now();
+    let durationMs = typeof b.durationMs === "number" && b.durationMs >= 0 ? b.durationMs : undefined;
+    if (durationMs === undefined && b.callId && b.status && b.status !== "running") {
+      const list = this.bySession.get(sessionId);
+      if (list) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          const prev = list[i];
+          if (prev?.callId === b.callId && prev.status === "running") {
+            durationMs = Math.max(1, now - prev.at);
+            break;
+          }
+        }
+      }
+    }
     const argHint = toolArgHint(b.tool, b.args);
     const title = b.status === "running"
       ? `工具 ${b.tool}${argHint ? ` · ${argHint}` : ""}`
       : b.status === "error"
-        ? `工具失败 ${b.tool}`
-        : `工具完成 ${b.tool}`;
+        ? `工具失败 ${b.tool}${argHint ? ` · ${argHint}` : ""}`
+        : `工具完成 ${b.tool}${argHint ? ` · ${argHint}` : ""}`;
     return this.push({
       sessionId,
       botId,
+      at: now,
       kind: "tool",
       title,
       detail: b.result?.slice(0, 800) || (b.args ? JSON.stringify(b.args).slice(0, 400) : undefined),
       status: b.status,
       tool: b.tool,
       callId: b.callId,
+      durationMs,
     });
   }
 }

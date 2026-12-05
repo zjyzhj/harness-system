@@ -1,6 +1,6 @@
 import { contentText, type Bot, type ChatMessage, type ContentBlock, type PetState, type Provider, type SearchHit, type Session, type ThreadFolder } from "./types";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, chmodSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, chmodSync, rmSync, openSync, readSync, statSync, closeSync } from "node:fs";
 import { appendLinesSafe, parseJsonl, readJsonSafe, writeFileAtomic, writeJsonAtomic } from "./atomic-fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
@@ -17,8 +17,36 @@ const isCipherText = (v: string | undefined): v is string => !!v && /^(enc|b64):
 
 const MSG_FILE = "messages.json";           // 旧格式：{ sid: ChatMessage[] }
 const MSG_DIR = "sessions";                 // G1 新格式：sessions/<sid>.jsonl（append-only）
+const META_FILE = "store-meta.json";        // 持久化 nextMsgId，避免启动全量扫描 jsonl
 const ATTACH_DIR = "attachments";           // 消息里的图片落盘处（jsonl 里只存路径）
 const INLINE_IMAGE_RE = /^data:image\/([\w+.-]+);base64,(.+)$/s;
+const MAX_CACHED_SESSIONS = 24;
+
+/** 仅读取文件尾部最多 8KiB 提取最大消息 id（冷升级一次性用，不加载全量消息） */
+function readTailMaxId(filePath: string): number {
+  let fd: number | null = null;
+  try {
+    const size = statSync(filePath).size;
+    if (size <= 0) return 0;
+    const chunk = Math.min(size, 8192);
+    const buf = Buffer.alloc(chunk);
+    fd = openSync(filePath, "r");
+    readSync(fd, buf, 0, chunk, size - chunk);
+    const lines = buf.toString("utf8").split("\n").filter((l) => l.trim().startsWith("{"));
+    let maxId = 0;
+    for (const line of lines) {
+      try {
+        const obj = JSON.parse(line) as { id?: number };
+        if (typeof obj.id === "number" && obj.id > maxId) maxId = obj.id;
+      } catch { /* partial head line */ }
+    }
+    return maxId;
+  } catch {
+    return 0;
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch {}
+  }
+}
 
 /**
  * 纯 JS 文件存储（兼容 bun / Node / Electron，零原生依赖）。
@@ -34,7 +62,8 @@ export class Store {
   private providers: Record<string, Provider> = {};
   private bots: Record<string, Bot> = {};
   private sessions: Record<string, Session> = {};
-  private messagesBySession: Record<string, ChatMessage[]> = {};
+  /** 真懒加载 LRU 缓存：仅按需缓存最近活跃会话，启动时不读盘 */
+  private messageCache = new Map<string, ChatMessage[]>();
   private pets: Record<string, PetState> = {};
   private threadFolders: Record<string, ThreadFolder> = {};
   private nextMsgId = 1;
@@ -54,9 +83,8 @@ export class Store {
     this.ensureConfig();
     // G1：旧格式升级到 jsonl（幂等：仅当 messages.json 存在且 sessions/ 为空）
     this.migrateMessagesToJsonl();
-    // 恢复 nextMsgId：扫描 jsonl（新）或 messages.json（旧，迁移后仍可回滚读取）
-    this.scanMsgIds();
-    // 懒加载缓存：构造时不再全量读消息（10k 消息秒开的关键）
+    // 恢复 nextMsgId：优先读 store-meta.json（O(1)），缺失时仅读尾部 8KiB，绝不把全量消息加载进内存
+    this.initNextMsgId();
   }
 
   // ---------- 迁移：messages.json → sessions/<sid>.jsonl ----------
@@ -93,26 +121,55 @@ export class Store {
     } catch (e) {
       // 迁移失败：回滚（删掉半写文件），仍用旧格式内存路径
       try { if (existsSync(msgDir)) rmSync(msgDir, { recursive: true, force: true }); } catch {}
-      this.messagesBySession = this.load(MSG_FILE, {});
+      const fallback = this.load<Record<string, ChatMessage[]>>(MSG_FILE, {});
+      for (const [k, v] of Object.entries(fallback)) this.cacheSet(k, v);
     }
   }
 
-  private scanMsgIds() {
+  private cacheGet(sid: string): ChatMessage[] | undefined {
+    const arr = this.messageCache.get(sid);
+    if (!arr) return undefined;
+    this.messageCache.delete(sid);
+    this.messageCache.set(sid, arr);
+    return arr;
+  }
+
+  private cacheSet(sid: string, msgs: ChatMessage[]): void {
+    this.messageCache.delete(sid);
+    this.messageCache.set(sid, msgs);
+    while (this.messageCache.size > MAX_CACHED_SESSIONS) {
+      const oldest = this.messageCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.messageCache.delete(oldest);
+    }
+  }
+
+  /** 当前驻留在内存缓存中的会话数量（观测 / 测试用） */
+  cachedSessionCount(): number {
+    return this.messageCache.size;
+  }
+
+  private initNextMsgId() {
+    const meta = this.load<{ nextMsgId?: number }>(META_FILE, {});
+    if (typeof meta.nextMsgId === "number" && Number.isFinite(meta.nextMsgId) && meta.nextMsgId >= 1) {
+      this.nextMsgId = Math.floor(meta.nextMsgId);
+      return;
+    }
     const msgDir = join(this.home, MSG_DIR);
+    let maxId = 0;
     if (existsSync(msgDir)) {
       for (const f of readdirSync(msgDir)) {
         if (!f.endsWith(".jsonl")) continue;
-        const sid = basename(f, ".jsonl");
-        const arr = this.readSession(sid);
-        this.messagesBySession[sid] = arr;
-        for (const m of arr) this.nextMsgId = Math.max(this.nextMsgId, (m as any).id ?? 0) + 1;
+        const id = readTailMaxId(join(msgDir, f));
+        if (id > maxId) maxId = id;
       }
     } else {
-      // 旧格式兜底（迁移失败场景）
-      for (const arr of Object.values(this.messagesBySession)) {
-        for (const m of arr) this.nextMsgId = Math.max(this.nextMsgId, (m as any).id ?? 0) + 1;
+      for (const arr of this.messageCache.values()) {
+        for (const m of arr) maxId = Math.max(maxId, (m as any).id ?? 0);
       }
     }
+    this.nextMsgId = maxId + 1;
+    if (maxId > 0) this.persist(META_FILE, { nextMsgId: this.nextMsgId });
   }
 
   // ---------- 基础 IO ----------
@@ -262,9 +319,10 @@ export class Store {
       this.sessions[sid] = { id: sid, botId: m.to, title: contentText(m.content).slice(0, 24) || "新会话", createdAt: now, updatedAt: now, messageCount: 0, lastSeq: 0, tokenEstimate: 0 };
     }
     const msg = { ...m, content: this.offloadImages(m.content), id: this.nextMsgId++ };
-    const arr = this.messagesBySession[sid] || (this.messagesBySession[sid] = []);
-    arr.push(msg);
+    const cached = this.cacheGet(sid);
+    if (cached) cached.push(msg);
     this.appendLines(sid, [JSON.stringify(msg)]);
+    this.persist(META_FILE, { nextMsgId: this.nextMsgId });
     const s = this.sessions[sid];
     s.updatedAt = now;
     s.messageCount = (s.messageCount ?? 0) + 1;
@@ -287,15 +345,16 @@ export class Store {
     return { msgs, hasMore: start > 0 };
   }
 
-  /** 兼容旧签名：会话全量消息（保留） */
+  /** 兼容旧签名：会话全量消息（按需懒加载 + LRU 缓存） */
   listMessages(sessionId: string): ChatMessage[] {
-    if (this.messagesBySession[sessionId]) return this.messagesBySession[sessionId];
+    const cached = this.cacheGet(sessionId);
+    if (cached) return cached;
     const arr = this.readSession(sessionId);
-    this.messagesBySession[sessionId] = arr;
+    this.cacheSet(sessionId, arr);
     return arr;
   }
 
-  /** 全文搜索（标题 + 消息），线性扫描 ≤万级足够 */
+  /** 全文搜索（标题 + 消息），冷会话直接流式读盘不污染热缓存 */
   searchMessages(opts?: { q?: string; botId?: string; from?: number; to?: number; limit?: number }): SearchHit[] {
     const { q, botId, from, to, limit = 50 } = opts ?? {};
     const kw = (q ?? "").trim().toLowerCase();
@@ -309,7 +368,7 @@ export class Store {
         hits.push({ sessionId: sid, botId: s.botId, msgId: -1, snippet: s.title, createdAt: s.updatedAt, role: "session" });
         if (hits.length >= limit) break;
       }
-      const msgs = this.listMessages(sid);
+      const msgs = this.messageCache.get(sid) ?? this.readSession(sid);
       for (const m of msgs) {
         const t = contentText(m.content).toLowerCase();
         if (t.includes(kw)) {
@@ -353,7 +412,7 @@ export class Store {
   deleteMessages(sessionId: string, ids: number[]) {
     const drop = new Set(ids);
     const kept = this.listMessages(sessionId).filter((m) => !drop.has((m as any).id));
-    this.messagesBySession[sessionId] = kept;
+    this.cacheSet(sessionId, kept);
     this.rewriteSession(sessionId, kept);
     const s = this.sessions[sessionId];
     if (s) {
@@ -370,7 +429,7 @@ export class Store {
     if (idx < 0) return null;
     const next = mutate(list[idx]);
     const kept = list.map((m, i) => (i === idx ? next : m));
-    this.messagesBySession[sessionId] = kept;
+    this.cacheSet(sessionId, kept);
     this.rewriteSession(sessionId, kept);
     if (notify) {
       for (const fn of this.messageListeners) {
@@ -411,7 +470,7 @@ export class Store {
       if (!readFileSync(join(dir, f), "utf8").includes('"dataUrl":"data:image')) continue;
       const sid = basename(f, ".jsonl");
       const msgs = this.readSession(sid).map((m) => ({ ...m, content: this.offloadImages(m.content) }));
-      this.messagesBySession[sid] = msgs;
+      if (this.messageCache.has(sid)) this.cacheSet(sid, msgs);
       this.rewriteSession(sid, msgs);
       n++;
     }
@@ -421,7 +480,7 @@ export class Store {
   /** 删除会话（含 jsonl 文件） */
   deleteSession(sessionId: string) {
     delete this.sessions[sessionId];
-    delete this.messagesBySession[sessionId];
+    this.messageCache.delete(sessionId);
     try { rmSync(this.msgPath(sessionId), { force: true }); } catch {}
     this.persist("sessions.json", this.sessions);
   }

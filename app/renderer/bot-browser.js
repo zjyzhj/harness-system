@@ -114,6 +114,29 @@ function scheduleBrowserBounds() {
   });
 }
 
+function syncBottomDockGeometry() {
+  const active = !!(botBrowserOpen && bbDock === "bottom");
+  document.body.classList.toggle("bb-bottom-open", active);
+  const root = document.documentElement;
+  if (!active) {
+    root.style.removeProperty("--bb-bottom-left");
+    root.style.removeProperty("--bb-bottom-width");
+    root.style.removeProperty("--bb-bottom-h");
+    return;
+  }
+  const chat = document.getElementById("chat");
+  const { box } = bbEls();
+  const h = Math.round(box?.getBoundingClientRect().height || bbHeight || 360);
+  root.style.setProperty("--bb-bottom-h", `${h}px`);
+  if (chat) {
+    const r = chat.getBoundingClientRect();
+    if (r.width > 0) {
+      root.style.setProperty("--bb-bottom-left", `${Math.round(r.left + 12)}px`);
+      root.style.setProperty("--bb-bottom-width", `${Math.max(320, Math.round(r.width - 24))}px`);
+    }
+  }
+}
+
 function applyBrowserDock() {
   const { box } = bbEls();
   if (!box) return;
@@ -123,13 +146,18 @@ function applyBrowserDock() {
   box.classList.toggle("bb-dock-bottom", !isRight);
   if (isRight) {
     box.style.height = "";
-    const w = Math.min(Math.max(bbWidth, 360), Math.floor(window.innerWidth * 0.7));
+    const railW = document.getElementById("activity-rail")?.getBoundingClientRect().width || 52;
+    const sideEl = document.getElementById("sidebar");
+    const sideW = sideEl && getComputedStyle(sideEl).display !== "none" ? sideEl.getBoundingClientRect().width : 0;
+    const maxByChat = Math.max(320, Math.floor(window.innerWidth - railW - sideW - 320));
+    const w = Math.min(Math.max(bbWidth, 320), Math.floor(window.innerWidth * 0.7), maxByChat);
     box.style.width = `${w}px`;
   } else {
     box.style.width = "";
-    const h = Math.min(Math.max(bbHeight, 240), Math.floor(window.innerHeight * 0.68));
+    const h = Math.min(Math.max(bbHeight, 240), Math.floor(window.innerHeight * 0.62));
     box.style.height = `${h}px`;
   }
+  syncBottomDockGeometry();
   const dockBtn = document.getElementById("bb-dock");
   if (dockBtn) dockBtn.title = isRight ? "当前：右侧并排（点此切到底部）" : "当前：底部浮窗（点此切到右侧并排）";
 }
@@ -163,14 +191,17 @@ function showBotBrowser(on) {
       }
       void refreshBrowserState(++bbPaintGen);
     }
-  } else if (currentBot) {
-    bbOccluded = false;
-    api.browser.show(currentBot.id, false);
-    api.browser.bounds(currentBot.id, { x: 0, y: 0, width: 0, height: 0 });
-    paintBrowserHint("");
   } else {
-    bbOccluded = false;
-    paintBrowserHint("");
+    syncBottomDockGeometry();
+    if (currentBot) {
+      bbOccluded = false;
+      api.browser.show(currentBot.id, false);
+      api.browser.bounds(currentBot.id, { x: 0, y: 0, width: 0, height: 0 });
+      paintBrowserHint("");
+    } else {
+      bbOccluded = false;
+      paintBrowserHint("");
+    }
   }
 }
 
@@ -437,9 +468,10 @@ function bindBotBrowser() {
           try { localStorage.setItem("harness.bbWidth", String(bbWidth)); } catch {}
         } else {
           const dy = startY - ev.clientY;
-          bbHeight = Math.round(Math.min(Math.max(startH + dy, 220), Math.floor(window.innerHeight * 0.75)));
+          bbHeight = Math.round(Math.min(Math.max(startH + dy, 220), Math.floor(window.innerHeight * 0.68)));
           box.style.height = `${bbHeight}px`;
           try { localStorage.setItem("harness.bbHeight", String(bbHeight)); } catch {}
+          syncBottomDockGeometry();
         }
         scheduleBrowserBounds();
       };
@@ -459,13 +491,17 @@ function bindBotBrowser() {
   // 监听 #bb-stage 与布局容器尺寸变化（切换右栏详情 / 工作台 / 侧栏时实时同步原生视图坐标）
   if (typeof ResizeObserver === "function" && stage) {
     bbResizeObs = new ResizeObserver(() => {
+      if (botBrowserOpen && bbDock === "bottom") syncBottomDockGeometry();
       if (botBrowserOpen && !bbOccluded) scheduleBrowserBounds();
     });
     bbResizeObs.observe(stage);
-    const main = document.getElementById("chat-main") || document.body;
-    if (main && main !== stage) bbResizeObs.observe(main);
+    const chat = document.getElementById("chat");
+    if (chat && chat !== stage) bbResizeObs.observe(chat);
   }
-  window.addEventListener("resize", () => { if (botBrowserOpen && !bbOccluded) scheduleBrowserBounds(); });
+  window.addEventListener("resize", () => {
+    if (botBrowserOpen && bbDock === "bottom") syncBottomDockGeometry();
+    if (botBrowserOpen && !bbOccluded) scheduleBrowserBounds();
+  });
 
   // 监听弹窗、灯箱、命令面板与各类菜单，自动隐藏原生 WebContentsView 防止浮层被网页遮挡
   if (typeof MutationObserver === "function") {

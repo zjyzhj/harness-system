@@ -1,0 +1,62 @@
+/**
+ * 前后端共享强类型 IPC 契约：
+ * - 统一定义主进程 ↔ preload ↔ renderer-v2 的接口与事件类型
+ * - 避免渲染层散落 95 处无类型 window.* 与字符串 channel 拼写漂移
+ */
+import type { IpcMainInvokeEvent } from "electron";
+import type { StreamBlock } from "../app/preload";
+
+export interface IpcEventMap {
+  "pet:event": { type: string; text?: string; title?: string };
+  "chat:stream": StreamBlock;
+  "window:open-session": string | null;
+  "bot:created": { botId: string; sessionId: string };
+  "pet:cursor": { x: number; y: number };
+  "chat:b2b": { parentSessionId: string; botId: string; block: StreamBlock };
+  "status:changed": { botId: string; state: string; currentTask?: string };
+  "messages:new": { sessionId: string; from: string; to: string };
+  "app:changed": string;
+  "consent:request": {
+    id: string;
+    botId: string;
+    sessionId?: string;
+    cap: string;
+    description: string;
+    requiresStrongConsent?: boolean;
+    onceOnly?: boolean;
+    reasons?: string[];
+    suggestAllowRule?: string;
+  };
+  "consent:resolved": { id: string; decision: string };
+  "group:progress": Record<string, unknown>;
+  "notify:state": { state: "ok" | "blocked"; reason?: string };
+  "notify:chip": { text: string; tone?: string };
+  "reaction:deliver": { sessionId: string; botId: string; text: string; msgId: number; emoji: string };
+  "inbox:changed": { count?: number };
+  "inbox:openNeeds": { sessionId?: string };
+  "threads:changed": { botId?: string; sessionId?: string };
+  "chat:suggestions": { sessionId: string; items: string[] };
+  "files:changed": { botId?: string; path?: string };
+  "bots:importLink": { raw: string };
+  "app:openAbout": Record<string, never>;
+  "coding:screen": Record<string, unknown>;
+  "coding:bytes": { botId: string; cwd: string; data: string; seq: number };
+  "browser:state": Record<string, unknown>;
+  "inspector:event": Record<string, unknown>;
+  "host:changed": Record<string, unknown>;
+  "places:changed": Record<string, unknown>;
+  "plan:state": { sessionId: string; title?: string; steps: Array<{ title: string; status: string }> };
+  "theme:changed": { dark: boolean; mode?: "auto" | "light" | "dark" };
+}
+
+export type IpcEventChannel = keyof IpcEventMap;
+
+export type Unsubscribe = () => void;
+
+export type TypedIpcHandler<Args extends unknown[], Result> = (
+  event: IpcMainInvokeEvent,
+  ...args: Args
+) => Result | Promise<Result>;
+
+/** 从 preload 导出的完整 window.harness 类型 */
+export type { HarnessApi, HarnessBridge, StreamBlock } from "../app/preload";

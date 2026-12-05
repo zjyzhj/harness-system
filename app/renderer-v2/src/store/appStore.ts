@@ -1,0 +1,1376 @@
+import { create } from "zustand";
+import { getBridge, formatError } from "../lib/bridge";
+import { applyStreamBlockToDraft, createEmptyStreamDraft, type StreamDraft } from "../lib/streamDraft";
+import type { StreamBlock } from "@shared/ipc-contract";
+
+export type { StreamDraft };
+export { applyStreamBlockToDraft, createEmptyStreamDraft };
+
+export type SpaceId = "mission" | "board" | "chat" | "automation" | "assets" | "capabilities" | "settings";
+export type StageTab = "diffs" | "browser" | "artifact" | "timeline";
+export type ThemeMode = "auto" | "light" | "dark";
+export type PaletteId = "default" | "forest" | "midnight";
+export type DensityMode = "comfortable" | "standard" | "compact";
+
+// rAF 高频流式合帧缓冲：100 tok/s 爆发时每帧最多触发一次状态合并，且严格保留 text/thinking 到达顺序
+const rafPending = new Map<
+  string,
+  { botId: string; chunks: Array<{ type: "text" | "thinking"; text: string; ms?: number }> }
+>();
+let rafHandle: number | null = null;
+// 记录正在由本渲染进程发起 sendStream 的单聊会话，防止 400ms 崩溃保护草稿（meta.partial）或 status:idle 抢先清掉流式气泡
+const activeSendSessions = new Set<string>();
+// 防止快速连续点击切换智能体或会话时，先发后至的旧 IPC 响应反向覆盖最新选中态
+let selectBotSeq = 0;
+let selectSessionSeq = 0;
+
+export interface IssueCardItem {
+  id: string;
+  title: string;
+  description: string;
+  status: "backlog" | "todo" | "in_progress" | "in_review" | "done" | "blocked";
+  priority: "urgent" | "high" | "medium" | "low";
+  assigneeBotId?: string;
+  reviewerBotId?: string;
+  parentId?: string;
+  blockedBy: string[];
+  repoPath?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  sessionId?: string;
+  labels: string[];
+  comments: Array<{ id: string; authorId: string; authorName: string; kind: string; body: string; createdAt: number }>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface IssueLiveRunItem {
+  issueId: string;
+  botId: string;
+  sessionId: string;
+  startedAt: number;
+  lastEventAt: number;
+  currentTool?: string;
+  stepCount: number;
+  preview?: string;
+}
+
+export interface GroupItem {
+  id: string;
+  name: string;
+  members: string[];
+  settings?: { goal?: string; relay?: boolean; maxTurns?: number };
+}
+
+export interface BotItem {
+  id: string;
+  name: string;
+  role: string;
+  persona: string;
+  providerId?: string;
+  model?: string;
+  agentCwd?: string;
+  isMaster?: boolean;
+  pinned?: boolean;
+  hidden?: boolean;
+  avatar?: { shape: string; color: string };
+  untrustedTemplate?: boolean;
+}
+
+export interface GroupProgressState {
+  sessionId: string;
+  groupId: string;
+  state: string;
+  turn?: number;
+  max?: number;
+  total?: number;
+  speaker?: string;
+  next?: string[];
+  round?: number;
+  reason?: string;
+}
+
+export interface ThreadItem {
+  id: string;
+  title: string;
+  updatedAt: number;
+  folderId?: string | null;
+  runState: string;
+  live: boolean;
+}
+
+export interface ChatMsg {
+  id?: number;
+  sessionId: string;
+  from: string;
+  to: string;
+  role: "user" | "assistant" | "system";
+  kind?: string;
+  content: string | any[];
+  createdAt: number;
+  meta?: Record<string, any>;
+}
+
+export interface ConsentPrompt {
+  id: string;
+  botId: string;
+  sessionId?: string;
+  cap: string;
+  description: string;
+  requiresStrongConsent?: boolean;
+  onceOnly?: boolean;
+  reasons?: string[];
+}
+
+export interface CheckpointItem {
+  id: string;
+  path: string;
+  tool?: string;
+  botId?: string;
+  sessionId?: string;
+  existed: boolean;
+  added: number;
+  removed: number;
+  diffLines: string[];
+  truncated?: boolean;
+  createdAt?: number;
+  undone?: boolean;
+}
+
+export interface ArtifactItem {
+  id?: string;
+  title: string;
+  language: string;
+  code: string;
+  filePath?: string;
+  imageSrc?: string;
+  source?: string;
+}
+
+export interface B2bRelayEntry {
+  botId: string;
+  text: string;
+  tools: string[];
+  updatedAt: number;
+}
+
+export interface BrowserSnapshot {
+  botId: string;
+  open?: boolean;
+  url?: string;
+  title?: string;
+  loading?: boolean;
+  takeover?: boolean;
+  takeoverReason?: string;
+  lastAction?: string;
+}
+
+export interface PlanState {
+  title?: string;
+  steps: Array<{ title: string; status: string }>;
+}
+
+export interface ToastItem {
+  id: string;
+  title: string;
+  detail?: string;
+  tone: "info" | "success" | "warn" | "error";
+  action?: { label: string; onClick: () => void };
+}
+
+interface AppState {
+  ready: boolean;
+  bridgeAvailable: boolean;
+  space: SpaceId;
+  hubSection: string;
+  theme: ThemeMode;
+  palette: PaletteId;
+  density: DensityMode;
+  sidebarOpen: boolean;
+  dark: boolean;
+  cmdOpen: boolean;
+  shortcutsOpen: boolean;
+  editingBotId: string | null;
+  toasts: ToastItem[];
+  errorBanner: string | null;
+
+  // Live Stage（右侧实时舞台）
+  stageOpen: boolean;
+  stageTab: StageTab;
+  stageWidth: number;
+  activeArtifact: ArtifactItem | null;
+  checkpoints: CheckpointItem[];
+  browserState: BrowserSnapshot | null;
+
+  // 核心实体
+  bots: BotItem[];
+  groups: GroupItem[];
+  issues: IssueCardItem[];
+  liveIssueRuns: Record<string, IssueLiveRunItem>;
+  activeBotId: string | null;
+  activeGroupId: string | null;
+  threads: ThreadItem[];
+  activeSessionId: string | null;
+  messages: ChatMsg[];
+  loadingMessages: boolean;
+  streaming: Record<string, StreamDraft>;
+  groupProgress: Record<string, GroupProgressState>;
+  b2bRelays: Record<string, Record<string, B2bRelayEntry>>;
+  botStatuses: Record<string, { state: string; currentTask?: string }>;
+  consents: ConsentPrompt[];
+  planBySession: Record<string, PlanState>;
+  inbox: { needs: any[]; info: any[]; done: any[] };
+  demoStatus: { recording: boolean; title?: string; stepCount?: number } | null;
+  contextStats: { ratio?: number; liveTokens?: number; summaryTokens?: number; budgetTokens?: number; totalMessages?: number; canCompact?: boolean } | null;
+
+  init: () => Promise<void>;
+  setSpace: (space: SpaceId, section?: string) => void;
+  setTheme: (mode: ThemeMode) => void;
+  setPalette: (palette: PaletteId) => void;
+  setDensity: (density: DensityMode) => void;
+  setSidebarOpen: (open: boolean) => void;
+  setCmdOpen: (open: boolean) => void;
+  setShortcutsOpen: (open: boolean) => void;
+  setEditingBotId: (botId: string | null) => void;
+  pushToast: (toast: Omit<ToastItem, "id">) => void;
+  dismissToast: (id: string) => void;
+  clearError: () => void;
+
+  openStage: (tab: StageTab) => void;
+  closeStage: () => void;
+  setStageWidth: (w: number) => void;
+  setActiveArtifact: (artifact: ArtifactItem | null) => void;
+  refreshCheckpoints: (sessionId?: string) => Promise<void>;
+  refreshInbox: () => Promise<void>;
+  refreshDemoStatus: (botId?: string) => Promise<void>;
+  refreshIssues: () => Promise<void>;
+  refreshGroups: () => Promise<void>;
+
+  refreshBots: () => Promise<void>;
+  selectBot: (botId: string) => Promise<void>;
+  selectGroup: (groupId: string) => Promise<void>;
+  createBot: (prompt: string) => Promise<BotItem | null>;
+  deleteBot: (botId: string) => Promise<boolean>;
+  createGroup: (name: string, members: string[], goal?: string) => Promise<void>;
+  refreshThreads: (botId?: string) => Promise<void>;
+  renameThread: (sessionId: string, title: string) => Promise<void>;
+  deleteThread: (sessionId: string) => Promise<void>;
+  selectSession: (sessionId: string) => Promise<void>;
+  refreshActiveMessages: (sessionId: string, opts?: { clearStreaming?: boolean; clearBotId?: string }) => Promise<void>;
+  deleteMessage: (sessionId: string, msgId: number) => Promise<boolean>;
+  newThread: () => Promise<void>;
+  sendMessage: (text: string, opts?: { think?: boolean; attachments?: Array<{ type: "image" | "file"; path?: string; name?: string; dataUrl?: string }> }) => Promise<void>;
+  steerActiveSession: (text: string) => Promise<boolean>;
+  cancelStream: (sessionId?: string) => Promise<void>;
+  compactActiveSession: () => Promise<string>;
+  respondConsent: (id: string, decision: string) => Promise<void>;
+  undoCheckpoint: (id: string, opts?: { force?: boolean }) => Promise<{ ok: boolean; conflict?: boolean; error?: string; action?: string; path?: string }>;
+  redoCheckpoint: (id: string, opts?: { force?: boolean }) => Promise<{ ok: boolean; conflict?: boolean; error?: string; action?: string; path?: string }>;
+  revertHunk: (id: string, hunkIndex: number, opts?: { force?: boolean }) => Promise<{ ok: boolean; conflict?: boolean; error?: string }>;
+  undoAllSessionCheckpoints: (opts?: { force?: boolean }) => Promise<{ ok: boolean; count: number; hasConflict?: boolean }>;
+  handleStreamChunk: (chunk: StreamBlock & { sessionId?: string; botId?: string }) => void;
+}
+
+function applyThemeClass(mode: ThemeMode): boolean {
+  const prefersDark = typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+  const dark = mode === "dark" || (mode === "auto" && prefersDark);
+  if (typeof document !== "undefined") {
+    document.documentElement.classList.toggle("dark", dark);
+  }
+  return dark;
+}
+
+const DEFAULT_SECTION: Record<Exclude<SpaceId, "chat" | "mission" | "board">, string> = {
+  automation: "tasks",
+  assets: "kb",
+  capabilities: "skills",
+  settings: "models",
+};
+
+/** 从消息内容自动提取可预览的 Artifact（HTML / SVG / 长代码块） */
+export function extractLatestArtifact(messages: ChatMsg[]): ArtifactItem | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.role !== "assistant") continue;
+    const rawText = Array.isArray(m.content)
+      ? m.content.filter((b) => b.type === "text").map((b) => String(b.text ?? "")).join("\n")
+      : String(m.content ?? "");
+    const re = /```(html|svg|mermaid|json|csv|tsx|jsx|ts|js|python|css)\s*\n([\s\S]*?)```/gi;
+    let match: RegExpExecArray | null;
+    let best: ArtifactItem | null = null;
+    while ((match = re.exec(rawText)) !== null) {
+      const lang = (match[1] || "text").toLowerCase();
+      const code = (match[2] || "").trim();
+      if (["html", "svg", "mermaid", "json", "csv"].includes(lang) || code.split("\n").length >= 8) {
+        best = {
+          title:
+            lang === "html"
+              ? "HTML 实时预览"
+              : lang === "svg"
+              ? "SVG 矢量预览"
+              : lang === "mermaid"
+              ? "Mermaid 架构图"
+              : lang === "json"
+              ? "JSON 结构树"
+              : lang === "csv"
+              ? "CSV 数据表"
+              : `代码产物 (${lang.toUpperCase()})`,
+          language: lang,
+          code,
+        };
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+export const useAppStore = create<AppState>((set, get) => ({
+  ready: false,
+  bridgeAvailable: !!getBridge(),
+  space: "mission",
+  hubSection: "models",
+  theme: (typeof localStorage !== "undefined" ? (localStorage.getItem("harness_theme") as ThemeMode) : null) || "auto",
+  palette: (typeof localStorage !== "undefined" ? (localStorage.getItem("harness_palette") as PaletteId) : null) || "default",
+  density: (typeof localStorage !== "undefined" ? (localStorage.getItem("harness_density") as DensityMode) : null) || "standard",
+  sidebarOpen: typeof window !== "undefined" ? window.innerWidth >= 920 : true,
+  dark: false,
+  cmdOpen: false,
+  shortcutsOpen: false,
+  editingBotId: null,
+  toasts: [],
+  errorBanner: null,
+
+  stageOpen: false,
+  stageTab: "diffs",
+  stageWidth: (typeof localStorage !== "undefined" ? Math.min(760, Math.max(360, Number(localStorage.getItem("harness_stage_w")) || 460)) : 460),
+  activeArtifact: null,
+  checkpoints: [],
+  browserState: null,
+
+  bots: [],
+  groups: [],
+  issues: [],
+  liveIssueRuns: {},
+  activeBotId: null,
+  activeGroupId: null,
+  threads: [],
+  activeSessionId: null,
+  messages: [],
+  loadingMessages: false,
+  streaming: {},
+  groupProgress: {},
+  b2bRelays: {},
+  botStatuses: {},
+  consents: [],
+  planBySession: {},
+  inbox: { needs: [], info: [], done: [] },
+  demoStatus: null,
+  contextStats: null,
+
+  init: async () => {
+    const dark = applyThemeClass(get().theme);
+    const pal = get().palette;
+    const den = get().density;
+    if (typeof document !== "undefined") {
+      if (pal === "default") document.documentElement.removeAttribute("data-palette");
+      else document.documentElement.setAttribute("data-palette", pal);
+      document.documentElement.setAttribute("data-density", den);
+    }
+    set({ dark });
+
+    const api = getBridge();
+    if (!api) {
+      set({ ready: true, bridgeAvailable: false });
+      return;
+    }
+
+    api.onChatStream?.((chunk) => get().handleStreamChunk(chunk as any));
+    api.onGroupProgress?.((ev: GroupProgressState) => {
+      if (!ev?.sessionId) return;
+      set((s) => {
+        if (ev.state === "done" || ev.state === "idle" || ev.state === "stopped") {
+          const next = { ...s.groupProgress };
+          delete next[ev.sessionId];
+          return { groupProgress: next };
+        }
+        return { groupProgress: { ...s.groupProgress, [ev.sessionId]: ev } };
+      });
+    });
+    api.onB2bStream?.((ev) => {
+      const sid = ev.parentSessionId;
+      if (!sid || !ev.botId) return;
+      set((s) => {
+        const sess = { ...(s.b2bRelays[sid] ?? {}) };
+        const prev = sess[ev.botId] ?? { botId: ev.botId, text: "", tools: [], updatedAt: Date.now() };
+        const next: B2bRelayEntry = { ...prev, tools: [...prev.tools], updatedAt: Date.now() };
+        if (ev.block.type === "text" && ev.block.text) next.text += ev.block.text;
+        else if (ev.block.type === "tool_call" && ev.block.tool && !next.tools.includes(ev.block.tool)) {
+          next.tools.push(ev.block.tool);
+        }
+        sess[ev.botId] = next;
+        return { b2bRelays: { ...s.b2bRelays, [sid]: sess } };
+      });
+    });
+    api.onStatus?.((st) => {
+      set((s) => {
+        const nextStatuses = { ...s.botStatuses, [st.botId]: { state: st.state, currentTask: st.currentTask } };
+        // 若某个后台运行的智能体已回到 idle/error，清理其残留流式草稿；
+        // 但正在由 sendMessage 管理的会话交由其 finally 原子切换，避免出现空白闪烁
+        if (st.state === "idle" || st.state === "error") {
+          let changed = false;
+          const nextStreaming = { ...s.streaming };
+          for (const [sid, draft] of Object.entries(nextStreaming)) {
+            if (draft.botId === st.botId && !activeSendSessions.has(sid)) {
+              rafPending.delete(sid);
+              delete nextStreaming[sid];
+              changed = true;
+            }
+          }
+          // 同时清理尚在 rAF 队列中未提交的残留块，防止下一帧复活僵尸流式气泡
+          for (const [entrySid, pendingBuf] of rafPending.entries()) {
+            if (pendingBuf.botId === st.botId && !activeSendSessions.has(entrySid)) {
+              rafPending.delete(entrySid);
+            }
+          }
+          if (changed) return { botStatuses: nextStatuses, streaming: nextStreaming };
+        }
+        return { botStatuses: nextStatuses };
+      });
+    });
+    api.onNewMessage?.((ev: any) => {
+      const sid = ev?.sessionId as string | undefined;
+      const isPartial = Boolean(ev?.meta?.partial);
+      const isActiveSend = !!sid && activeSendSessions.has(sid);
+
+      // 后端每 400ms 落盘的崩溃保护草稿（meta.partial === true）：
+      // 若当前会话正在流式输出，必须忽略它，绝不能删除 streaming 或把半成品刷进列表造成跳变与双份气泡！
+      if (isPartial && sid && (isActiveSend || get().streaming[sid])) {
+        return;
+      }
+
+      // 正在由本页 sendMessage 管理的单聊会话，由其 finally 一次性原子替换，避免中途重复拉取与闪动
+      if (isActiveSend) {
+        return;
+      }
+
+      const { activeSessionId, activeBotId } = get();
+      if (sid && sid === activeSessionId) {
+        // 先拉取落盘消息再原子移除对应流式草稿，杜绝先消失再出现的空窗跳动
+        void get().refreshActiveMessages(sid, {
+          clearStreaming: !isPartial && !!ev?.from && ev.from !== "user",
+          clearBotId: ev?.from,
+        });
+      } else if (sid && !isPartial && ev?.from && ev.from !== "user") {
+        rafPending.delete(sid);
+        set((s) => {
+          const cur = s.streaming[sid];
+          if (!cur) return s;
+          if (!cur.botId || cur.botId === ev.from) {
+            const next = { ...s.streaming };
+            delete next[sid];
+            return { streaming: next };
+          }
+          return s;
+        });
+      }
+      if (activeBotId) void get().refreshThreads(activeBotId);
+      void get().refreshInbox();
+    });
+    api.onThreadsChanged?.((ev: { botId?: string }) => {
+      const { activeBotId } = get();
+      if (!ev?.botId || ev.botId === activeBotId) void get().refreshThreads(activeBotId ?? undefined);
+    });
+    api.onInboxChanged?.(() => { void get().refreshInbox(); });
+    api.onAppChanged?.(() => {
+      void get().refreshBots();
+      void get().refreshGroups();
+      void get().refreshDemoStatus();
+    });
+    api.onIssuesChanged?.(() => {
+      void get().refreshIssues();
+    });
+    api.onIssuesLive?.((list: IssueLiveRunItem[]) => {
+      const map: Record<string, IssueLiveRunItem> = {};
+      if (Array.isArray(list)) {
+        for (const r of list) if (r?.issueId) map[r.issueId] = r;
+      }
+      set({ liveIssueRuns: map });
+    });
+    api.onPlanState?.((ev: { sessionId?: string; title?: string; steps?: Array<{ title: string; status: string }> }) => {
+      if (!ev?.sessionId) return;
+      set((s) => ({
+        planBySession: {
+          ...s.planBySession,
+          [ev.sessionId!]: { title: ev.title, steps: ev.steps ?? [] },
+        },
+      }));
+    });
+    api.onBrowserState?.((st: BrowserSnapshot) => {
+      const curBot = get().activeBotId;
+      if (!st) return;
+      if (!curBot || st.botId === curBot) {
+        set({ browserState: st });
+        // 当 Bot 打开浏览器或请求人工接管时，自动打开右侧活体浏览器舞台
+        if (st.open && (st.takeover || !get().stageOpen)) {
+          set({ stageOpen: true, stageTab: "browser" });
+        }
+      }
+    });
+    api.onConsentRequest?.((req: ConsentPrompt) => {
+      set((s) => ({ consents: [...s.consents.filter((c) => c.id !== req.id), req] }));
+      void get().refreshInbox();
+    });
+    api.onConsentResolved?.((ev: { id: string }) => {
+      set((s) => ({ consents: s.consents.filter((c) => c.id !== ev.id) }));
+      void get().refreshInbox();
+    });
+    api.onOpenSession?.((sid) => {
+      if (sid) {
+        set({ space: "chat" });
+        void get().selectSession(sid);
+      }
+    });
+    api.onSuggestions?.((ev: { sessionId?: string; msgId?: number; suggestions?: string[] }) => {
+      if (!ev?.sessionId || !ev?.msgId || !Array.isArray(ev.suggestions) || ev.suggestions.length === 0) return;
+      if (get().activeSessionId !== ev.sessionId) return;
+      set((s) => ({
+        messages: s.messages.map((m) =>
+          m.id === ev.msgId ? { ...m, meta: { ...m.meta, suggestions: ev.suggestions } } : m,
+        ),
+      }));
+    });
+    api.onOpenAbout?.(() => set({ space: "settings", hubSection: "about" }));
+
+    await Promise.all([get().refreshBots(), get().refreshGroups(), get().refreshIssues(), get().refreshInbox()]);
+    const bots = get().bots;
+    const initial = bots.find((b) => b.isMaster) ?? bots[0];
+    if (initial) {
+      set({ activeBotId: initial.id });
+      await get().refreshThreads(initial.id);
+      const firstThread = get().threads[0];
+      if (firstThread) {
+        await get().selectSession(firstThread.id);
+      }
+      await get().refreshDemoStatus(initial.id);
+    }
+    set({ ready: true, bridgeAvailable: true });
+  },
+
+  setSpace: (space, section) => {
+    const prevBot = get().activeBotId;
+    // 离开对话舞台时立即隐藏原生 WebContentsView，避免原生浏览器悬浮遮挡 Hub/总控台
+    if (space !== "chat" && prevBot) {
+      void getBridge()?.browser.show(prevBot, false);
+    }
+    if (space === "chat" || space === "mission" || space === "board") {
+      set({ space });
+      if (space === "mission") void get().refreshInbox();
+      if (space === "board") void get().refreshIssues();
+    } else {
+      set({ space, hubSection: section || DEFAULT_SECTION[space] });
+    }
+  },
+
+  setTheme: (mode) => {
+    try { localStorage.setItem("harness_theme", mode); } catch { /* ignore */ }
+    const dark = applyThemeClass(mode);
+    getBridge()?.theme?.set(mode);
+    set({ theme: mode, dark });
+  },
+
+  setPalette: (palette) => {
+    try { localStorage.setItem("harness_palette", palette); } catch { /* ignore */ }
+    if (typeof document !== "undefined") {
+      if (palette === "default") document.documentElement.removeAttribute("data-palette");
+      else document.documentElement.setAttribute("data-palette", palette);
+    }
+    set({ palette });
+  },
+
+  setDensity: (density) => {
+    try { localStorage.setItem("harness_density", density); } catch { /* ignore */ }
+    if (typeof document !== "undefined") {
+      document.documentElement.setAttribute("data-density", density);
+    }
+    set({ density });
+  },
+
+  setSidebarOpen: (open) => set({ sidebarOpen: open }),
+
+  setCmdOpen: (open) => {
+    const botId = get().activeBotId;
+    if (open && botId) void getBridge()?.browser.show(botId, false);
+    set({ cmdOpen: open });
+  },
+
+  setShortcutsOpen: (open) => {
+    const botId = get().activeBotId;
+    if (open && botId) void getBridge()?.browser.show(botId, false);
+    set({ shortcutsOpen: open });
+  },
+
+  setEditingBotId: (botId) => {
+    const curBot = get().activeBotId;
+    if (botId && curBot) void getBridge()?.browser.show(curBot, false);
+    set({ editingBotId: botId });
+  },
+
+  pushToast: (toast) => {
+    const id = `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    set((s) => ({ toasts: [...s.toasts.slice(-3), { ...toast, id }] }));
+    setTimeout(() => {
+      get().dismissToast(id);
+    }, toast.action ? 6000 : 3800);
+  },
+
+  dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+  clearError: () => set({ errorBanner: null }),
+
+  openStage: (tab) => {
+    const botId = get().activeBotId;
+    if (tab !== "browser" && botId) void getBridge()?.browser.show(botId, false);
+    set({ stageOpen: true, stageTab: tab });
+    if (tab === "diffs") void get().refreshCheckpoints();
+  },
+
+  closeStage: () => {
+    const botId = get().activeBotId;
+    if (botId) void getBridge()?.browser.show(botId, false);
+    set({ stageOpen: false });
+  },
+
+  setStageWidth: (w) => {
+    const maxW = typeof window !== "undefined" ? Math.max(520, Math.min(1100, Math.round(window.innerWidth * 0.72))) : 960;
+    const clamped = Math.round(Math.min(maxW, Math.max(360, w)));
+    try { localStorage.setItem("harness_stage_w", String(clamped)); } catch { /* ignore */ }
+    set({ stageWidth: clamped });
+  },
+
+  setActiveArtifact: (artifact) => {
+    const botId = get().activeBotId;
+    if (artifact && botId) void getBridge()?.browser.show(botId, false);
+    set({ activeArtifact: artifact, ...(artifact ? { stageOpen: true, stageTab: "artifact" as const } : {}) });
+  },
+
+  refreshCheckpoints: async (sessionId) => {
+    const api = getBridge();
+    const sid = sessionId ?? get().activeSessionId;
+    if (!api) return;
+    try {
+      const list = (await api.checkpoints.list(sid ?? undefined)) as CheckpointItem[];
+      set({ checkpoints: list ?? [] });
+    } catch { /* ignore */ }
+  },
+
+  refreshInbox: async () => {
+    const api = getBridge();
+    if (!api) return;
+    try {
+      const res = await api.inbox.list();
+      if (res) set({ inbox: res });
+    } catch { /* ignore */ }
+  },
+
+  refreshDemoStatus: async (botId) => {
+    const api = getBridge();
+    const id = botId ?? get().activeBotId;
+    if (!api || !id) return;
+    try {
+      const st = await api.demo.status(id);
+      set({ demoStatus: st ?? null });
+    } catch { /* ignore */ }
+  },
+
+  refreshIssues: async () => {
+    const api = getBridge();
+    if (!api) return;
+    try {
+      const [list, liveList] = await Promise.all([
+        api.issues.list() as Promise<IssueCardItem[]>,
+        api.issues.liveRuns().catch(() => []) as Promise<IssueLiveRunItem[]>,
+      ]);
+      const liveMap: Record<string, IssueLiveRunItem> = {};
+      for (const r of liveList ?? []) if (r?.issueId) liveMap[r.issueId] = r;
+      set({ issues: list ?? [], liveIssueRuns: liveMap });
+    } catch { /* ignore */ }
+  },
+
+  refreshGroups: async () => {
+    const api = getBridge();
+    if (!api) return;
+    try {
+      const list = (await api.groups.list()) as GroupItem[];
+      set({ groups: list ?? [] });
+    } catch { /* ignore */ }
+  },
+
+  refreshBots: async () => {
+    const api = getBridge();
+    if (!api) return;
+    try {
+      const list = (await api.bots.list()) as BotItem[];
+      const sorted = [...list]
+        .filter((b) => !b.hidden)
+        .sort((a, b) => Number(!!b.isMaster) - Number(!!a.isMaster) || Number(!!b.pinned) - Number(!!a.pinned));
+      set({ bots: sorted });
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+    }
+  },
+
+  selectBot: async (botId) => {
+    const reqSeq = ++selectBotSeq;
+    const prevBot = get().activeBotId;
+    if (prevBot && prevBot !== botId) void getBridge()?.browser.show(prevBot, false);
+    set({ activeBotId: botId, activeGroupId: null, space: "chat" });
+    await Promise.all([
+      get().refreshThreads(botId),
+      get().refreshDemoStatus(botId),
+      getBridge()?.browser.state(botId).then((st) => {
+        if (selectBotSeq === reqSeq && get().activeBotId === botId) {
+          set({ browserState: st ?? null });
+        }
+      }).catch(() => {}),
+    ]);
+    if (selectBotSeq !== reqSeq || get().activeBotId !== botId) return;
+    const threads = get().threads;
+    if (threads.length > 0) {
+      await get().selectSession(threads[0]!.id);
+    } else {
+      await get().newThread();
+    }
+  },
+
+  selectGroup: async (groupId) => {
+    selectBotSeq++;
+    const prevBot = get().activeBotId;
+    if (prevBot) void getBridge()?.browser.show(prevBot, false);
+    const sid = `group-${groupId}`;
+    set({ activeGroupId: groupId, space: "chat", threads: [] });
+    await get().selectSession(sid);
+  },
+
+  createGroup: async (name, members, goal) => {
+    const api = getBridge();
+    if (!api || !name.trim() || members.length < 2) return;
+    try {
+      const g = (await api.groups.create(name.trim(), members, { settings: { goal, relay: true, maxTurns: 6 } })) as GroupItem;
+      await get().refreshGroups();
+      if (g?.id) await get().selectGroup(g.id);
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+    }
+  },
+
+  createBot: async (prompt) => {
+    const api = getBridge();
+    if (!api || !prompt.trim()) return null;
+    try {
+      const created = (await api.bots.create(prompt.trim())) as BotItem;
+      await get().refreshBots();
+      return created;
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+      return null;
+    }
+  },
+
+  deleteBot: async (botId) => {
+    const api = getBridge();
+    if (!api || !botId) return false;
+    try {
+      await api.bots.remove(botId);
+      await get().refreshBots();
+      if (get().activeBotId === botId) {
+        const nextBot = get().bots[0];
+        if (nextBot) await get().selectBot(nextBot.id);
+        else set({ activeBotId: null, activeSessionId: null, threads: [], messages: [] });
+      }
+      if (get().editingBotId === botId) set({ editingBotId: null });
+      return true;
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+      return false;
+    }
+  },
+
+  refreshThreads: async (botId) => {
+    const api = getBridge();
+    const id = botId ?? get().activeBotId;
+    if (!api || !id) return;
+    try {
+      const res = await api.threads.list(id);
+      if (get().activeBotId === id && !get().activeGroupId) {
+        set({ threads: res?.threads ?? [] });
+      }
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+    }
+  },
+
+  renameThread: async (sessionId, title) => {
+    const api = getBridge();
+    const clean = title.trim();
+    if (!api || !sessionId || !clean) return;
+    try {
+      await api.sessions.rename(sessionId, clean);
+      await get().refreshThreads();
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+    }
+  },
+
+  deleteThread: async (sessionId) => {
+    const api = getBridge();
+    if (!api || !sessionId) return;
+    try {
+      await api.sessions.remove(sessionId);
+      await get().refreshThreads();
+      if (get().activeSessionId === sessionId) {
+        const first = get().threads[0];
+        if (first) await get().selectSession(first.id);
+        else set({ activeSessionId: null, messages: [] });
+      }
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+    }
+  },
+
+  refreshActiveMessages: async (sessionId, opts) => {
+    const api = getBridge();
+    if (!api || get().activeSessionId !== sessionId) return;
+    try {
+      const [msgs, stats, cps] = await Promise.all([
+        api.messages.list(sessionId) as Promise<ChatMsg[]>,
+        api.sessions.contextStats(sessionId).catch(() => null),
+        api.checkpoints.list(sessionId).catch(() => []) as Promise<CheckpointItem[]>,
+      ]);
+      if (get().activeSessionId === sessionId) {
+        const artifact = extractLatestArtifact(msgs ?? []);
+        if (opts?.clearStreaming) rafPending.delete(sessionId);
+        set((s) => {
+          let nextStreaming = s.streaming;
+          const curDraft = s.streaming[sessionId];
+          const lastMsg = (msgs ?? [])[(msgs ?? []).length - 1];
+          // 防御性清理：若该会话不在前端主动流式中，且最后一条非 partial 回复已落盘且时间不早于草稿起点，自动回收僵尸草稿
+          const looksAlreadyFinished =
+            !!curDraft &&
+            !activeSendSessions.has(sessionId) &&
+            !!lastMsg &&
+            lastMsg.role === "assistant" &&
+            !lastMsg.meta?.partial &&
+            lastMsg.createdAt >= curDraft.startedAt - 2000 &&
+            (!curDraft.botId || lastMsg.from === curDraft.botId) &&
+            (s.botStatuses[curDraft.botId]?.state ?? "idle") !== "running";
+          if ((opts?.clearStreaming || looksAlreadyFinished) && curDraft) {
+            if (!opts?.clearBotId || !curDraft.botId || curDraft.botId === opts.clearBotId || looksAlreadyFinished) {
+              rafPending.delete(sessionId);
+              nextStreaming = { ...s.streaming };
+              delete nextStreaming[sessionId];
+            }
+          }
+          return {
+            messages: msgs ?? [],
+            contextStats: stats,
+            checkpoints: cps ?? [],
+            activeArtifact: s.activeArtifact ?? artifact,
+            ...(nextStreaming !== s.streaming ? { streaming: nextStreaming } : {}),
+          };
+        });
+      }
+    } catch { /* ignore */ }
+  },
+
+  deleteMessage: async (sessionId, msgId) => {
+    const api = getBridge();
+    if (!api || !sessionId || !msgId) return false;
+    try {
+      await api.messages.remove(sessionId, [msgId]);
+      if (get().activeSessionId === sessionId) {
+        set((s) => ({ messages: s.messages.filter((m) => m.id !== msgId) }));
+        const stats = await api.sessions.contextStats(sessionId).catch(() => null);
+        if (get().activeSessionId === sessionId && stats) set({ contextStats: stats });
+      }
+      get().pushToast({ tone: "info", title: "已删除该条消息" });
+      return true;
+    } catch (e) {
+      get().pushToast({ tone: "error", title: "删除消息失败", detail: formatError(e) });
+      return false;
+    }
+  },
+
+  selectSession: async (sessionId) => {
+    const api = getBridge();
+    if (!api) return;
+    const reqSeq = ++selectSessionSeq;
+    const isSameSession = get().activeSessionId === sessionId && get().messages.length > 0;
+    set({ activeSessionId: sessionId, ...(isSameSession ? {} : { loadingMessages: true }) });
+    try {
+      const [msgs, stats, cps, plan, sessInfo] = await Promise.all([
+        api.messages.list(sessionId) as Promise<ChatMsg[]>,
+        api.sessions.contextStats(sessionId).catch(() => null),
+        api.checkpoints.list(sessionId).catch(() => []) as Promise<CheckpointItem[]>,
+        api.plan.get(sessionId).catch(() => null) as Promise<PlanState | null>,
+        api.sessions.get(sessionId).catch(() => null) as Promise<{ botId?: string } | null>,
+      ]);
+      if (selectSessionSeq === reqSeq && get().activeSessionId === sessionId) {
+        const artifact = extractLatestArtifact(msgs ?? []);
+        const isGroupSess = sessionId.startsWith("group-");
+        const ownerBotId = !isGroupSess && sessInfo?.botId ? sessInfo.botId : null;
+        const needSwitchBot = !!ownerBotId && ownerBotId !== get().activeBotId;
+        set((s) => ({
+          ...(needSwitchBot ? { activeBotId: ownerBotId, activeGroupId: null } : {}),
+          messages: msgs ?? [],
+          contextStats: stats,
+          checkpoints: cps ?? [],
+          activeArtifact: isSameSession ? (s.activeArtifact ?? artifact) : artifact,
+          planBySession: plan ? { ...s.planBySession, [sessionId]: plan } : s.planBySession,
+          loadingMessages: false,
+        }));
+        if (needSwitchBot && ownerBotId) {
+          void get().refreshThreads(ownerBotId);
+        }
+      }
+    } catch (e) {
+      if (selectSessionSeq === reqSeq) {
+        set({ loadingMessages: false, errorBanner: formatError(e) });
+      }
+    }
+  },
+
+  newThread: async () => {
+    const api = getBridge();
+    const botId = get().activeBotId;
+    if (!api || !botId) return;
+    try {
+      const s = (await api.threads.create(botId)) as { id: string };
+      await get().refreshThreads(botId);
+      if (s?.id) await get().selectSession(s.id);
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+    }
+  },
+
+  sendMessage: async (text, opts) => {
+    const api = getBridge();
+    const { activeBotId, activeGroupId, activeSessionId } = get();
+    const trimmed = text.trim();
+    const attachments = opts?.attachments ?? [];
+    if (!api || (!trimmed && attachments.length === 0)) return;
+
+    const payload: unknown = attachments.length
+      ? [
+          ...(trimmed ? [{ type: "text", text: trimmed }] : []),
+          ...attachments.map((a) =>
+            a.type === "image"
+              ? { type: "image", dataUrl: a.dataUrl, path: a.path, alt: a.name }
+              : { type: "file", path: a.path, name: a.name },
+          ),
+        ]
+      : trimmed;
+
+    // 群聊模式
+    if (activeGroupId) {
+      const sid = activeSessionId || `group-${activeGroupId}`;
+      const optimistic: ChatMsg = {
+        sessionId: sid,
+        from: "user",
+        to: activeGroupId,
+        role: "user",
+        kind: "chat",
+        content: payload as any,
+        createdAt: Date.now(),
+      };
+      set((s) => ({
+        messages: [...s.messages, optimistic],
+        streaming: {
+          ...s.streaming,
+          [sid]: createEmptyStreamDraft(sid, ""),
+        },
+        errorBanner: null,
+      }));
+      try {
+        await api.groups.chat(activeGroupId, payload, sid);
+      } catch (e) {
+        set({ errorBanner: formatError(e) });
+      } finally {
+        rafPending.delete(sid);
+        set((s) => {
+          const nextGp = { ...s.groupProgress };
+          delete nextGp[sid];
+          return { groupProgress: nextGp };
+        });
+        if (get().activeSessionId === sid) {
+          await get().refreshActiveMessages(sid, { clearStreaming: true });
+        } else {
+          set((s) => {
+            const next = { ...s.streaming };
+            delete next[sid];
+            return { streaming: next };
+          });
+        }
+      }
+      return;
+    }
+
+    if (!activeBotId) return;
+    let sid = activeSessionId;
+    if (!sid) {
+      await get().newThread();
+      sid = get().activeSessionId;
+    }
+    if (!sid) return;
+
+    const optimistic: ChatMsg = {
+      sessionId: sid,
+      from: "user",
+      to: activeBotId,
+      role: "user",
+      kind: "chat",
+      content: payload as any,
+      createdAt: Date.now(),
+    };
+
+    activeSendSessions.add(sid);
+    set((s) => {
+      const nextRelays = { ...s.b2bRelays };
+      delete nextRelays[sid!];
+      return {
+        messages: [...s.messages, optimistic],
+        b2bRelays: nextRelays,
+        streaming: {
+          ...s.streaming,
+          [sid!]: createEmptyStreamDraft(sid!, activeBotId),
+        },
+        errorBanner: null,
+      };
+    });
+
+    try {
+      await api.chat.sendStream(activeBotId, payload, sid, { think: opts?.think });
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+    } finally {
+      rafPending.delete(sid!);
+      try {
+        if (get().activeSessionId === sid) {
+          // 原子替换：拉齐最终落盘消息的同时移除流式气泡，彻底消除消失空窗与闪烁
+          await get().refreshActiveMessages(sid, { clearStreaming: true });
+        }
+      } finally {
+        activeSendSessions.delete(sid!);
+        // 兜底：若用户中途切走了会话，仍需清理该会话的流式草稿
+        set((s) => {
+          if (!s.streaming[sid!]) return s;
+          const next = { ...s.streaming };
+          delete next[sid!];
+          return { streaming: next };
+        });
+      }
+      await Promise.all([get().refreshThreads(activeBotId), get().refreshInbox(), get().refreshDemoStatus(activeBotId)]);
+    }
+  },
+
+  steerActiveSession: async (text) => {
+    const api = getBridge();
+    const sid = get().activeSessionId;
+    if (!api || !sid || !text.trim()) return false;
+    try {
+      const r = await api.chat.steer(sid, text.trim());
+      return !!r?.ok;
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+      return false;
+    }
+  },
+
+  cancelStream: async (sessionId) => {
+    const api = getBridge();
+    const sid = sessionId ?? get().activeSessionId;
+    if (!api || !sid) return;
+    rafPending.delete(sid);
+    await api.chat.cancel(sid).catch(() => {});
+    // 若后端已不在运行（例如残留状态），立即清理流式草稿并同步消息
+    if (!activeSendSessions.has(sid)) {
+      if (get().activeSessionId === sid) {
+        await get().refreshActiveMessages(sid, { clearStreaming: true });
+      } else {
+        set((s) => {
+          if (!s.streaming[sid]) return s;
+          const next = { ...s.streaming };
+          delete next[sid];
+          return { streaming: next };
+        });
+      }
+      return;
+    }
+    // 兜底：若底层连接挂死超过 2.5s 仍未结束，强制解锁前端停止按钮与流式态
+    setTimeout(() => {
+      if (!activeSendSessions.has(sid)) return;
+      rafPending.delete(sid);
+      activeSendSessions.delete(sid);
+      if (get().activeSessionId === sid) {
+        void get().refreshActiveMessages(sid, { clearStreaming: true });
+      } else {
+        set((s) => {
+          if (!s.streaming[sid]) return s;
+          const next = { ...s.streaming };
+          delete next[sid];
+          return { streaming: next };
+        });
+      }
+    }, 2500);
+  },
+
+  compactActiveSession: async () => {
+    const api = getBridge();
+    const sid = get().activeSessionId;
+    if (!api || !sid) return "没有活跃会话";
+    try {
+      const r = (await api.sessions.compact(sid)) as { ok: boolean; error?: string; compactedCount?: number };
+      if (!r?.ok) return r?.error || "压缩未执行（消息数较少）";
+      await get().refreshActiveMessages(sid);
+      return `已压缩 ${r.compactedCount ?? ""} 条历史消息`;
+    } catch (e) {
+      return formatError(e);
+    }
+  },
+
+  respondConsent: async (id, decision) => {
+    const api = getBridge();
+    if (!api) return;
+    try {
+      await api.consent.respond(id, decision);
+      set((s) => ({ consents: s.consents.filter((c) => c.id !== id) }));
+      await get().refreshInbox();
+    } catch (e) {
+      set({ errorBanner: formatError(e) });
+    }
+  },
+
+  undoCheckpoint: async (id, opts) => {
+    const api = getBridge();
+    if (!api) return { ok: false, error: "桥接不可用" };
+    const r = await api.checkpoints.undo(id, opts);
+    if (r?.ok) {
+      await get().refreshCheckpoints();
+      const shortName = r.path ? r.path.split("/").pop() : id;
+      get().pushToast({
+        tone: "success",
+        title: r.action === "deleted" ? `已撤销新建并移除文件：${shortName}` : `已恢复原内容：${shortName}`,
+        detail: r.path,
+        action: {
+          label: "重做（恢复改动）",
+          onClick: () => { void get().redoCheckpoint(id); },
+        },
+      });
+      return r;
+    }
+    if (r?.conflict) {
+      get().pushToast({
+        tone: "warn",
+        title: "检测到外部修改，已暂停撤销",
+        detail: r.error,
+        action: {
+          label: "强制覆盖撤销",
+          onClick: () => { void get().undoCheckpoint(id, { force: true }); },
+        },
+      });
+      return r;
+    }
+    if (r?.error) {
+      get().pushToast({ tone: "error", title: "撤销失败", detail: r.error });
+    }
+    return r ?? { ok: false, error: "未知错误" };
+  },
+
+  redoCheckpoint: async (id, opts) => {
+    const api = getBridge();
+    if (!api) return { ok: false, error: "桥接不可用" };
+    const r = await api.checkpoints.redo(id, opts);
+    if (r?.ok) {
+      await get().refreshCheckpoints();
+      const shortName = r.path ? r.path.split("/").pop() : id;
+      get().pushToast({
+        tone: "success",
+        title: `已重做改动：${shortName}`,
+        detail: r.path,
+        action: {
+          label: "再次撤销",
+          onClick: () => { void get().undoCheckpoint(id); },
+        },
+      });
+      return r;
+    }
+    if (r?.conflict) {
+      get().pushToast({
+        tone: "warn",
+        title: "检测到外部修改，已暂停重做",
+        detail: r.error,
+        action: {
+          label: "强制覆盖重做",
+          onClick: () => { void get().redoCheckpoint(id, { force: true }); },
+        },
+      });
+      return r;
+    }
+    if (r?.error) {
+      get().pushToast({ tone: "error", title: "重做失败", detail: r.error });
+    }
+    return r ?? { ok: false, error: "未知错误" };
+  },
+
+  revertHunk: async (id, hunkIndex, opts) => {
+    const api = getBridge();
+    if (!api) return { ok: false, error: "桥接不可用" };
+    const r = await api.checkpoints.revertHunk(id, hunkIndex, opts);
+    if (r?.ok) {
+      await get().refreshCheckpoints();
+      get().pushToast({
+        tone: "success",
+        title: `已局部撤销第 ${hunkIndex + 1} 个变更块`,
+        detail: r.path ? `${r.path.split("/").pop()} 剩余 +${r.remainingAdded ?? 0} / -${r.remainingRemoved ?? 0}` : undefined,
+      });
+      return r;
+    }
+    if (r?.conflict) {
+      get().pushToast({
+        tone: "warn",
+        title: "局部块在磁盘上已变动，无法安全撤销",
+        detail: r.error,
+      });
+    } else if (r?.error) {
+      get().pushToast({ tone: "error", title: "局部撤销失败", detail: r.error });
+    }
+    return r ?? { ok: false, error: "未知错误" };
+  },
+
+  undoAllSessionCheckpoints: async (opts) => {
+    const api = getBridge();
+    const active = get().checkpoints.filter((c) => !c.undone);
+    if (!api || !active.length) return { ok: false, count: 0 };
+    const r = await api.checkpoints.undoBatch(active.map((c) => c.id), opts);
+    await get().refreshCheckpoints();
+    const okCount = r?.results?.filter((x) => x.ok).length ?? 0;
+    if (r?.hasConflict && !opts?.force) {
+      get().pushToast({
+        tone: "warn",
+        title: `整轮回滚暂停：部分文件在快照后被外部修改（已安全回滚 ${okCount}/${active.length}）`,
+        action: {
+          label: "强制回滚剩余文件",
+          onClick: () => { void get().undoAllSessionCheckpoints({ force: true }); },
+        },
+      });
+    } else if (r?.ok) {
+      get().pushToast({
+        tone: "success",
+        title: `已按时间倒序整轮回滚 ${okCount} 项改动`,
+      });
+    }
+    return { ok: !!r?.ok, count: okCount, hasConflict: !!r?.hasConflict };
+  },
+
+  handleStreamChunk: (chunk) => {
+    const sid = chunk.sessionId;
+    if (!sid) return;
+    if (chunk.type === "stream_end") {
+      rafPending.delete(sid);
+      if (activeSendSessions.has(sid)) return;
+      if (sid === get().activeSessionId) {
+        void get().refreshActiveMessages(sid, { clearStreaming: true });
+      } else {
+        set((s) => {
+          if (!s.streaming[sid]) return s;
+          const next = { ...s.streaming };
+          delete next[sid];
+          return { streaming: next };
+        });
+      }
+      return;
+    }
+
+    // 纯高频 text / thinking 增量：经 rAF 合并为一帧一次更新（严格保序）
+    const curDraft = get().streaming[sid];
+    const incomingBot = chunk.botId ?? "";
+    const sameSpeaker = !curDraft || !incomingBot || !curDraft.botId || curDraft.botId === incomingBot;
+    if (
+      typeof requestAnimationFrame === "function" &&
+      sameSpeaker &&
+      (chunk.type === "text" || chunk.type === "thinking") &&
+      chunk.text
+    ) {
+      const buf = rafPending.get(sid) ?? { botId: incomingBot, chunks: [] };
+      if (incomingBot) buf.botId = incomingBot;
+      const lastBuf = buf.chunks[buf.chunks.length - 1];
+      const ms = (chunk as any).ms as number | undefined;
+      const kind: "text" | "thinking" = chunk.type;
+      if (lastBuf && lastBuf.type === kind && !lastBuf.ms && !ms) {
+        lastBuf.text += chunk.text;
+      } else {
+        buf.chunks.push({ type: kind, text: chunk.text, ...(ms ? { ms } : {}) });
+      }
+      rafPending.set(sid, buf);
+      if (rafHandle === null) {
+        rafHandle = requestAnimationFrame(() => {
+          rafHandle = null;
+          if (!rafPending.size) return;
+          const entries = Array.from(rafPending.entries());
+          rafPending.clear();
+          set((s) => {
+            const nextStreaming = { ...s.streaming };
+            for (const [entrySid, delta] of entries) {
+              let draft =
+                nextStreaming[entrySid] ?? createEmptyStreamDraft(entrySid, delta.botId || s.activeBotId || "");
+              for (const item of delta.chunks) {
+                draft = applyStreamBlockToDraft(draft, { ...item, botId: delta.botId || draft.botId });
+              }
+              nextStreaming[entrySid] = draft;
+            }
+            return { streaming: nextStreaming };
+          });
+        });
+      }
+      return;
+    }
+
+    // 非纯文本块（tool_call / retract / 富卡片 / 群聊切换发言者）先冲刷该会话缓冲再同步处理
+    const flushed = rafPending.get(sid);
+    if (flushed) rafPending.delete(sid);
+
+    let speakerSwitched = false;
+    set((s) => {
+      const existing = s.streaming[sid];
+      if (existing && incomingBot && existing.botId && existing.botId !== incomingBot) {
+        speakerSwitched = true;
+      }
+      let draft: StreamDraft =
+        !existing || speakerSwitched
+          ? createEmptyStreamDraft(sid, incomingBot || s.activeBotId || "")
+          : existing;
+
+      if (flushed && !speakerSwitched) {
+        for (const item of flushed.chunks) {
+          draft = applyStreamBlockToDraft(draft, { ...item, botId: flushed.botId || draft.botId });
+        }
+      }
+      draft = applyStreamBlockToDraft(draft, chunk);
+
+      // 文件改动产生快照时自动刷新右侧 Diff 舞台
+      const cp = chunk.type === "tool_call" ? (chunk as any).checkpoint : undefined;
+      if (cp && sid === s.activeSessionId) {
+        void get().refreshCheckpoints(sid);
+        return {
+          streaming: { ...s.streaming, [sid]: draft },
+          stageOpen: true,
+          stageTab: "diffs" as const,
+        };
+      }
+      return { streaming: { ...s.streaming, [sid]: draft } };
+    });
+    if (speakerSwitched && sid === get().activeSessionId) {
+      void get().refreshActiveMessages(sid);
+    }
+  },
+}));

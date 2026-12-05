@@ -89,11 +89,12 @@ export class ToolRegistry {
    * - 索引 0 始终为通用兜底函数 call_tool（承接技能/MCP/动态低频工具，兼容旧协议）
    * - 其后追加所有声明了 schema 的高频核心工具（强类型参数约束）
    */
-  nativeTools(fallbackCallTool: WireToolDescription): WireToolDescription[] {
+  nativeTools(fallbackCallTool: WireToolDescription, allowTool?: (name: string) => boolean): WireToolDescription[] {
     const out: WireToolDescription[] = [fallbackCallTool];
     const seen = new Set<string>([fallbackCallTool.name]);
     for (const [name, e] of this.exact) {
       if (!e.meta?.native || !e.meta.schema) continue;
+      if (allowTool && !allowTool(name)) continue;
       const fnName = toNativeFnName(name);
       if (seen.has(fnName)) continue;
       seen.add(fnName);
@@ -123,10 +124,11 @@ export class ToolRegistry {
    * 给模型看的工具清单（精确名 + 前缀族各一行说明；描述函数每次现算）。
    * compactForNative=true 时省略已通过原生 JSON Schema 暴露的工具冗长参数，大幅瘦身系统提示。
    */
-  prompt(opts?: { compactForNative?: boolean }): string {
+  prompt(opts?: { compactForNative?: boolean; allowTool?: (name: string) => boolean }): string {
     const lines: string[] = [];
     const nativeNames: string[] = [];
     for (const [name, e] of this.exact) {
+      if (opts?.allowTool && !opts.allowTool(name)) continue;
       if (opts?.compactForNative && e.meta?.native && e.meta.schema) {
         nativeNames.push(toNativeFnName(name));
         continue;
@@ -137,6 +139,7 @@ export class ToolRegistry {
     for (const { prefix, entry } of this.prefixes) {
       if (seen.has(prefix)) continue;
       seen.add(prefix);
+      if (opts?.allowTool && !opts.allowTool(prefix)) continue;
       lines.push(`- ${prefix}*: ${descText(entry.description)}`);
     }
     if (opts?.compactForNative && nativeNames.length) {

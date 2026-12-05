@@ -135,14 +135,30 @@ export const MAX_SEND = 40;
 /** file.send：把本机文件/目录作为图片或文件卡片附到本轮回复里交给用户 */
 export const SENSITIVE_PATH = [
   /\/\.(ssh|aws|gnupg|kube|azure|docker)(\/|$)/, /\/Library\/Keychains(\/|$)/, /\/\.config\/(gh|gcloud)(\/|$)/,
-  /\/Library\/Application Support\/harness-bot\/(?!workspace(\/|$))/, /(^|\/)\.env(\.[\w-]+)?$/, /(^|\/)\.(netrc|npmrc|pypirc)$/,
+  /\/Library\/Application Support\/harness-bot\/(?!workspace(\/|$))/,
+  /\/\.harness-bot\/(?!workspace(\/|$))/,
+  /(^|\/)\.env(\.[\w-]+)?$/, /(^|\/)\.(netrc|npmrc|pypirc)$/,
   /\.(pem|key|p12|pfx|keystore|jks|mobileprovision)$/i, /(^|\/)id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/,
 ];
 
 export function isSensitivePath(p: string): boolean {
   let real = p;
   try { real = realpathSync(p); } catch {}
-  return SENSITIVE_PATH.some((re) => re.test(p) || re.test(real));
+  if (SENSITIVE_PATH.some((re) => re.test(p) || re.test(real))) return true;
+  const harnessHome = process.env.HARNESS_HOME?.trim();
+  if (harnessHome) {
+    let realHome = harnessHome;
+    try { realHome = realpathSync(harnessHome); } catch {}
+    const inHome = (x: string, h: string) => x === h || x.startsWith(h.endsWith("/") ? h : h + "/");
+    const inWs = (x: string, h: string) => {
+      const ws = join(h, "workspace");
+      return x === ws || x.startsWith(ws + "/");
+    };
+    if ((inHome(p, harnessHome) && !inWs(p, harnessHome)) || (inHome(real, realHome) && !inWs(real, realHome))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function sendFiles(args: Record<string, unknown>, allowSensitive = false): { output: string; blocks?: ContentBlock[]; sensitive?: string[] } {

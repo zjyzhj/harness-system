@@ -1,0 +1,125 @@
+/**
+ * Wave 2：多模型分层路由 + 硬预算熔断器 + 飞行/演练安全总控（Budget Governor）
+ */
+import { join } from "node:path";
+import { readJsonSafe, writeJsonAtomic } from "./atomic-fs";
+
+export interface GovernorConfig {
+  /** 每日全局 Token 硬上限（0 表示不限制） */
+  maxDailyTokens: number;
+  /** 单会话连续调用硬上限（0 表示不限制） */
+  maxSessionTurns: number;
+  /** 隐私飞行模式：强制本地模型 + 禁止外网检索/Webhook + 断网沙箱 */
+  airGapMode: boolean;
+  /** 影子演练模式：高风险写文件与 Shell 命令先预演，不直接改动磁盘 */
+  dryRunMode: boolean;
+  /** 高危操作唤起 macOS Touch ID 生物验证 */
+  requireTouchIdHighRisk: boolean;
+  /** 轻量任务（标题/摘要/自检）自动优先路由至本机 Ollama 或快速模型 */
+  autoRouteFastModel: boolean;
+}
+
+export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
+  maxDailyTokens: 0,
+  maxSessionTurns: 0,
+  airGapMode: false,
+  dryRunMode: false,
+  requireTouchIdHighRisk: false,
+  autoRouteFastModel: true,
+};
+
+export interface BudgetCheckResult {
+  allowed: boolean;
+  code?: "daily_budget" | "session_turns";
+  reason?: string;
+}
+
+export interface RouteCandidate {
+  id: string;
+  name: string;
+  model?: string;
+  baseUrl?: string;
+  isDefault?: boolean;
+}
+
+function isLocalProvider(p: RouteCandidate): boolean {
+  const u = (p.baseUrl || "").toLowerCase();
+  return u.includes("127.0.0.1") || u.includes("localhost") || u.includes("0.0.0.0");
+}
+
+function isFastCheapModel(p: RouteCandidate): boolean {
+  const m = `${p.name} ${p.model ?? ""}`.toLowerCase();
+  return /mini|flash|haiku|small|lite|fast|qwen2\.5:7b|llama3\.2|ollama/.test(m);
+}
+
+export class BudgetGovernor {
+  private file: string;
+
+  constructor(homeDir: string) {
+    this.file = join(homeDir, "governor.json");
+  }
+
+  get(): GovernorConfig {
+    const saved = readJsonSafe<Partial<GovernorConfig>>(this.file, {});
+    return { ...DEFAULT_GOVERNOR_CONFIG, ...saved };
+  }
+
+  update(patch: Partial<GovernorConfig>): GovernorConfig {
+    const next: GovernorConfig = {
+      ...this.get(),
+      ...patch,
+      maxDailyTokens: Math.max(0, Math.floor(Number(patch.maxDailyTokens ?? this.get().maxDailyTokens) || 0)),
+      maxSessionTurns: Math.max(0, Math.floor(Number(patch.maxSessionTurns ?? this.get().maxSessionTurns) || 0)),
+    };
+    writeJsonAtomic(this.file, next);
+    return next;
+  }
+
+  checkBeforeTurn(stats: { todayTokens: number; sessionTurns: number }): BudgetCheckResult {
+    const cfg = this.get();
+    if (cfg.maxDailyTokens > 0 && stats.todayTokens >= cfg.maxDailyTokens) {
+      return {
+        allowed: false,
+        code: "daily_budget",
+        reason: `今日累计 Token（${stats.todayTokens.toLocaleString()}）已触达预算熔断上限（${cfg.maxDailyTokens.toLocaleString()}），请在「设置 → 预算与安全治理」调高上限或解除熔断。`,
+      };
+    }
+    if (cfg.maxSessionTurns > 0 && stats.sessionTurns >= cfg.maxSessionTurns) {
+      return {
+        allowed: false,
+        code: "session_turns",
+        reason: `当前会话调用轮次（${stats.sessionTurns}）已达熔断上限（${cfg.maxSessionTurns}），请新开会话或调整熔断阈值。`,
+      };
+    }
+    return { allowed: true };
+  }
+
+  /** 分层路由：飞行模式仅放行本机供应商；轻量任务优先路由本机/极速模型 */
+  routeProvider<T extends RouteCandidate>(
+    taskKind: "title" | "summary" | "selfcheck" | "coding" | "chat",
+    candidates: T[],
+    preferredId?: string,
+  ): { provider: T | null; reason: string } {
+    const cfg = this.get();
+    const pool = cfg.airGapMode ? candidates.filter(isLocalProvider) : candidates;
+    if (pool.length === 0) {
+      return {
+        provider: null,
+        reason: cfg.airGapMode ? "已开启隐私飞行模式，但尚未配置本机模型供应商（如 Ollama / LM Studio）" : "暂无可用模型供应商",
+      };
+    }
+
+    const isLight = taskKind === "title" || taskKind === "summary" || taskKind === "selfcheck";
+    if (isLight && cfg.autoRouteFastModel) {
+      const fastLocal = pool.find((p) => isLocalProvider(p) && isFastCheapModel(p));
+      if (fastLocal) return { provider: fastLocal, reason: "轻量任务自动路由至本机快速模型" };
+      const fastAny = pool.find(isFastCheapModel);
+      if (fastAny) return { provider: fastAny, reason: "轻量任务自动路由至低成本快速模型" };
+    }
+
+    const preferred = preferredId ? pool.find((p) => p.id === preferredId) : undefined;
+    if (preferred) return { provider: preferred, reason: cfg.airGapMode ? "飞行模式本机模型" : "绑定主力模型" };
+    const def = pool.find((p) => p.isDefault) ?? pool[0]!;
+    return { provider: def, reason: cfg.airGapMode ? "飞行模式默认本机模型" : "默认主力模型" };
+  }
+}

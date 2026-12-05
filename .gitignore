@@ -5,3 +5,14 @@ dist/
 .harness-bot/
 core/data/
 release/
+TemporaryDirectory.*/
+cursor-agent-logs-*/
+node-compile-cache/
+swift-generated-sources/
+typescript-language-server*/
+*.lock
+!bun.lock
+out.txt
+.env
+.env.local
+

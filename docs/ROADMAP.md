@@ -73,3 +73,13 @@ Chat-first Bot Computer：对齐 Grok——聊天即控制台，本机 Mac 作�
 
 本机电脑工具箱深化：`fs.glob` / `fs.search` / `fs.mkdir` / `fs.delete`；写仓同意对齐 Grok 本机「默认先问」（Auto 仍问，Always/目录信任免问）。  
 规格 / 任务：[G16-spec](goals/G16-computer-toolkit-spec.md) · [G16-tasks](goals/G16-computer-toolkit-tasks.md)。 **✅**
+
+## G17（2026-12-05）
+
+Multica 式任务看板与全链路升级：Issue 任务单/看板/指派自动派工/依赖唤醒/`issue.*` 工具 + 运行中实时纠偏（Live Steering）+ Git Worktree 并发隔离 + Diff 批注回喂 + 零配置 Ollama/CLI 探测 + 浏览器多 Tab/报错修 Bug + 群聊与主题预设。  
+规格：[G17-spec](goals/G17-agent-board-spec.md)。 **✅ 已实现并验绿（805/805）**
+
+## G18（2026-12-05）
+
+系统化视觉语言、数据可视化与交互设计规范：4 级表面层级 + CJK/SF Mono 排版系统 + 全局 Toast 与快捷键表（`⌘/`）+ 可拖拽分栏 Live Stage + 任务看板拖放换列与交互式 SVG 依赖拓扑图（DAG）+ 活跃脉冲折线图 / 分布比例条 / 上下文计量条 + 消息悬浮复制/分叉与骨架屏。  
+规格：[G18-spec](goals/G18-design-system-spec.md)。 **✅ 已实现并验绿**

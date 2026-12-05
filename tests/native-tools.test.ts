@@ -16,6 +16,7 @@ const sse = (chunks: object[]) => new Response(chunks.map((c) => `data: ${JSON.s
 const server = Bun.serve({
   port: 0,
   async fetch(req) {
+    if (req.method === "GET") return new Response(JSON.stringify({ data: [] }), { headers: { "Content-Type": "application/json" } });
     const body = await req.json() as any;
     bodies.push(body);
     if (rejectTools && body.tools) return new Response(JSON.stringify({ error: "tools not supported" }), { status: 400 });

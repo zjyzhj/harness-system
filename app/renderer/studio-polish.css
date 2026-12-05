@@ -57,11 +57,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   flex: none;
 }
 
-#app.side-rail #cmd-palette-btn,
-#app.side-rail #theme-toggle {
-  display: none !important;
-}
-
 #app.side-rail .side-top {
   justify-content: center;
   border-bottom: none;
@@ -2609,43 +2604,73 @@ html[data-theme="dark"] #cmd-palette-mask {
 #modal-root .danger-btn,
 .modal .primary-btn,
 .modal .ghost-btn,
-.modal .danger-btn {
+.modal .danger-btn,
+.hub-page .primary-btn,
+.hub-page .ghost-btn,
+.hub-page .danger-btn {
   min-height: 34px !important;
   padding: 6px 14px !important;
   font-size: 13px;
   border-radius: 8px;
   line-height: 1.25;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
 }
 
-#modal-root .modal .mx-form input,
-#modal-root .modal .mx-form textarea,
-#modal-root .modal .mx-form select,
-.modal input[type="text"],
-.modal input[type="password"],
-.modal input[type="url"],
-.modal input[type="number"],
+#modal-root .modal input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+#modal-root .modal textarea,
+#modal-root .modal select,
+.modal input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+.modal textarea,
 .modal select,
+.hub-page input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+.hub-page textarea,
+.hub-page select,
+#details input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+#details textarea,
 .skin-select {
-  min-height: 34px !important;
-  padding: 6px 10px !important;
+  min-height: 36px !important;
+  padding: 7px 11px !important;
   font-size: 13px;
-  border-radius: 8px;
-  background: var(--panel);
+  font-family: inherit;
+  border-radius: 9px;
+  background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text);
-  transition: border-color 120ms ease, box-shadow 120ms ease;
+  box-sizing: border-box;
+  transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
 }
 
+#modal-root .modal .mx-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
 #modal-root .modal .mx-form textarea,
-.modal textarea {
-  min-height: 76px !important;
+#modal-root .modal .mx-form select,
+.hub-page .mx-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]),
+.hub-page .mx-form textarea,
+.hub-page .mx-form select {
+  background: var(--bg);
+}
+
+#modal-root .modal textarea,
+.modal textarea,
+.hub-page textarea,
+#details textarea {
+  min-height: 84px !important;
   line-height: 1.55;
-  padding: 8px 10px !important;
+  padding: 9px 11px !important;
+  resize: vertical;
 }
 
 #modal-root .modal input:focus,
 #modal-root .modal textarea:focus,
 #modal-root .modal select:focus,
+.hub-page input:focus,
+.hub-page textarea:focus,
+.hub-page select:focus,
+#details input:focus,
+#details textarea:focus,
 .skin-select:focus {
   border-color: var(--acc);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 16%, transparent);
@@ -2967,7 +2992,7 @@ html[data-theme="dark"] .msg-actions button[data-tip]::after {
   background: var(--bg) !important;
   display: flex;
   flex-direction: column;
-  min-width: 360px;
+  min-width: 320px;
   max-width: 72vw;
 }
 
@@ -2993,15 +3018,23 @@ html[data-theme="dark"] .msg-actions button[data-tip]::after {
 
 #bot-browser.bb-dock-bottom {
   position: fixed !important;
-  left: 240px;
-  right: 16px;
-  bottom: 14px;
+  left: var(--bb-bottom-left, 324px);
+  width: var(--bb-bottom-width, calc(100vw - 340px));
+  right: auto;
+  bottom: 12px;
   z-index: 35;
   margin: 0 !important;
   border: 1px solid var(--border-strong) !important;
   border-radius: 14px !important;
   box-shadow: var(--elev-3) !important;
   background: var(--bg) !important;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+body.bb-bottom-open #chat {
+  padding-bottom: calc(var(--bb-bottom-h, 360px) + 18px);
 }
 
 #bot-browser.bb-dock-bottom #bb-resize {

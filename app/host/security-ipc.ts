@@ -86,6 +86,15 @@ export function registerSecurityIpc(deps: {
     ...x,
     botName: x.savedBy ? store.getBot(x.savedBy)?.name : undefined,
   })));
+  ipcMain.handle("secrets:set", (_e, input: { name: string; value: string; label?: string; note?: string }) => {
+    const cleanName = String(input?.name ?? "").trim();
+    const cleanVal = String(input?.value ?? "").trim();
+    if (!cleanName || !cleanVal) throw new Error("密钥名称和值不能为空");
+    const isNew = !secrets.has(cleanName);
+    secrets.set(cleanName, cleanVal, input.label?.trim() || undefined, { note: input.note?.trim() || undefined, savedBy: "user", botId: null });
+    audit.append({ botId: "user", cap: "config", action: isNew ? "secret.save" : "secret.update", args: cleanName, granted: true, ok: true, detail: "设置中心手动添加" });
+    return { ok: true, name: cleanName };
+  });
   ipcMain.handle("secrets:remove", (_e, name: string) => {
     secrets.remove(name);
     audit.append({ botId: "user", cap: "config", action: "secret.delete", args: name, granted: true, ok: true });

@@ -3,7 +3,7 @@
     "target": "ESNext",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ESNext"],
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
     "types": ["bun-types"],
     "strict": true,
     "skipLibCheck": true,
@@ -11,5 +11,6 @@
     "resolveJsonModule": true,
     "noEmit": true
   },
-  "include": ["core", "app", "tests"]
+  "include": ["core", "app", "shared", "tests"],
+  "exclude": ["app/renderer-v2"]
 }

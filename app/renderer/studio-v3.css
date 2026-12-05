@@ -148,7 +148,7 @@ body.hub-open .split-resizer {
 }
 
 .hub-nav {
-  width: 224px;
+  width: 236px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -274,7 +274,7 @@ body.hub-open .split-resizer {
   height: 100%;
   overflow-y: auto;
   background: var(--bg);
-  padding: 28px 36px 48px;
+  padding: 30px 40px 56px;
 }
 
 .hub-canvas {
@@ -304,15 +304,15 @@ body.hub-open .split-resizer {
 
 .hub-page-head.mx-head {
   padding: 0 0 18px !important;
-  margin-bottom: 20px;
+  margin-bottom: 22px;
   border-bottom: 1px solid var(--border) !important;
   background: transparent !important;
   align-items: center;
 }
 
 .hub-page-head .mx-icon {
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   border-radius: 10px;
   background: var(--acc-soft);
   color: var(--acc);
@@ -320,6 +320,7 @@ body.hub-open .split-resizer {
   align-items: center;
   justify-content: center;
   font-size: 16px;
+  font-weight: 600;
 }
 
 .hub-page-head .mx-title b {
@@ -328,10 +329,349 @@ body.hub-open .split-resizer {
   letter-spacing: -0.02em;
 }
 
+.hub-page-head .mx-title .hint {
+  margin-bottom: 0;
+  font-size: 12.5px;
+  color: var(--dim);
+}
+
 .hub-page-body.mx-body {
   padding: 0 !important;
   overflow: visible !important;
   max-height: none !important;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 全局禁用态按钮样式，防止 disabled 按钮仍显示高亮可点击 */
+.primary-btn:disabled,
+.ghost-btn:disabled,
+.danger-btn:disabled {
+  opacity: 0.45 !important;
+  cursor: not-allowed !important;
+  filter: none !important;
+  transform: none !important;
+  box-shadow: none !important;
+}
+
+/* Studio Hub 页面通用排版、表单控件、按钮与空态精修 */
+.hub-page .hint {
+  color: var(--dim);
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin-bottom: 10px;
+}
+
+.hub-page .d-sec {
+  margin-bottom: 22px;
+}
+
+.hub-page .d-sec:last-child {
+  margin-bottom: 0;
+}
+
+.hub-page .d-sec h4,
+.hub-page .mx-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin: 0 0 10px;
+}
+
+.hub-page .mx-h {
+  margin-top: 18px;
+}
+
+.hub-page .mx-h span,
+.hub-page .d-sec h4 > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hub-page .mx-h .ghost-btn,
+.hub-page .mx-ops .ghost-btn,
+.hub-page .mx-ops .primary-btn,
+.hub-page .d-card .ghost-btn {
+  min-height: 30px !important;
+  height: 30px;
+  padding: 0 11px !important;
+  font-size: 12.5px !important;
+  border-radius: 7px !important;
+}
+
+.hub-page .actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.hub-page .row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.hub-page .row > * {
+  flex: 1;
+  min-width: 0;
+}
+
+.hub-page .mx-inline {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.hub-page .mx-inline input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
+
+.hub-page .mx-inline select {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 104px;
+}
+
+.hub-page .mx-inline.sa-grant select {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hub-page .mx-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.hub-page .mx-row > * {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+.hub-page .mx-row > button,
+.hub-page .mx-row > .primary-btn,
+.hub-page .mx-row > .ghost-btn,
+#modal-root .modal .mx-row > button,
+#modal-root .modal .mx-row > .primary-btn,
+#modal-root .modal .mx-row > .ghost-btn {
+  flex: 0 0 auto !important;
+}
+
+.hub-page .mx-num {
+  flex: 0 0 72px !important;
+}
+
+.hub-page .mx-form {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 18px !important;
+  gap: 12px;
+}
+
+.hub-page .mx-body .d-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 14px;
+  margin-bottom: 8px;
+}
+
+.hub-page .hs-empty {
+  padding: 28px 20px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-2);
+  text-align: center;
+  margin: 4px 0;
+}
+
+.hub-page .mx-split {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.hub-page .mx-nav {
+  padding-right: 12px;
+  gap: 3px;
+  max-height: calc(100vh - 190px);
+}
+
+.hub-page .mx-nav button {
+  min-height: 34px;
+  padding: 6px 11px;
+  font-size: 13px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  color: var(--text-2);
+  transition: background-color var(--dur-fast) var(--ease-ui), color var(--dur-fast) var(--ease-ui);
+}
+
+.hub-page .mx-nav button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.hub-page .mx-nav button.on {
+  background: var(--surface);
+  color: var(--acc);
+  border-color: var(--border);
+  box-shadow: var(--elev-1);
+  font-weight: 600;
+}
+
+.hub-page .mm-kinds {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.hub-page .mm-kinds button {
+  min-height: 30px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  transition: all var(--dur-fast) var(--ease-ui);
+}
+
+.hub-page .mm-kinds button:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.hub-page .mm-kinds button.on {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+}
+
+.hub-page .mm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 38vh;
+  overflow-y: auto;
+  margin-bottom: 8px;
+}
+
+.hub-page .mm-list .d-card {
+  margin-bottom: 0;
+}
+
+.hub-page .mm-list .icon-btn[data-armed="1"] {
+  width: auto;
+  min-width: 44px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.hub-page #mm-memo {
+  width: 100%;
+  min-height: 136px !important;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  border-radius: 10px;
+}
+
+.hub-page .model-adv {
+  margin: 14px 0 4px;
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+
+.hub-page .model-adv > summary {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-2);
+  list-style: none;
+}
+
+.hub-page .model-adv > summary::-webkit-details-marker {
+  display: none;
+}
+
+.hub-page .model-adv-body.is-collapsed {
+  display: none !important;
+}
+
+.hub-page label.check,
+.hub-page .pj-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.hub-page label.check input[type="checkbox"],
+.hub-page .pj-check input[type="checkbox"] {
+  width: auto;
+  min-height: 0 !important;
+  padding: 0 !important;
+}
+
+.hub-page #sk-name,
+.hub-page #sk-desc,
+.hub-page .sk-body {
+  width: 100%;
+}
+
+.hub-page .sk-body {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  min-height: 240px !important;
+}
+
+.hub-page .gf-m {
+  min-height: 36px;
+  padding: 4px 12px 4px 5px;
+}
+
+@media (max-width: 900px) {
+  .hub-main {
+    padding: 22px 20px 40px;
+  }
+  .hub-page .mx-split {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+  .hub-page .mx-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding-right: 0;
+    padding-bottom: 10px;
+    max-height: none;
+  }
 }
 
 /* ---- 4. 侧栏瘦身与视觉清污 ---- */
@@ -339,6 +679,12 @@ body.hub-open .split-resizer {
   background: var(--sidebar-bg) !important;
   border-right: 1px solid var(--border) !important;
   padding: 42px 10px 10px !important;
+  height: 100%;
+  min-height: 0;
+}
+
+#sidebar .bot-list {
+  min-height: 0;
 }
 
 /* 彻底隐藏冗余的顶部重复 Bot 卡片，让首屏直接呈现干净的 Bot 与群聊列表 */
@@ -504,25 +850,51 @@ body.hub-open .split-resizer {
 /* ---- 5. 主画布顶栏 & 直出式右侧协作舞台分段切换器 ---- */
 #chat {
   background: var(--bg);
+  height: 100%;
+  min-height: 0;
 }
 
 #chat-bar {
   height: var(--topbar-h, 50px) !important;
   min-height: var(--topbar-h, 50px) !important;
-  padding: 0 16px !important;
+  padding: 0 14px !important;
   background: var(--bg) !important;
   border-bottom: 1px solid var(--border) !important;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  overflow: hidden !important;
+}
+
+#chat-bar.hidden {
+  display: none !important;
+}
+
+#chat-bar:has(#chat-title.realm-mode) {
+  height: auto !important;
+  padding: 6px 14px !important;
+  overflow: visible !important;
+}
+
+#chat-title {
+  flex: 1 1 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  overflow: hidden !important;
 }
 
 #chat-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 6px !important;
+  flex: 0 0 auto !important;
+  max-width: none !important;
+  white-space: nowrap;
 }
 
 .stage-seg {
@@ -570,6 +942,18 @@ body.hub-open .split-resizer {
   box-shadow: var(--elev-1);
 }
 
+@container (max-width: 600px) {
+  .stage-seg-btn span {
+    display: none;
+  }
+  .stage-seg-btn {
+    padding: 0 8px;
+  }
+  #chat-title .t-usage {
+    display: none;
+  }
+}
+
 @media (max-width: 1060px) {
   .stage-seg-btn span {
     display: none;
@@ -577,6 +961,16 @@ body.hub-open .split-resizer {
   .stage-seg-btn {
     padding: 0 8px;
   }
+}
+
+#scroll-down {
+  bottom: 118px;
+  z-index: 6;
+}
+
+#demo-banner[hidden],
+#demo-banner:empty {
+  display: none !important;
 }
 
 /* 宽屏舞台模式 */

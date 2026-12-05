@@ -2,6 +2,9 @@ import { createHmac, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { readJsonSafe, writeJsonAtomic } from "./atomic-fs";
+import type { KeyCipher } from "./store";
+
+const isEncryptedField = (v: string | undefined): v is string => !!v && /^(enc|b64):/.test(v);
 
 export type ChannelKind = "telegram" | "feishu" | "wecom" | "slack";
 
@@ -28,6 +31,8 @@ export interface ChannelBridgePublic extends Omit<ChannelBridgeConfig, "botToken
   hasToken: boolean;
   hasSignSecret: boolean;
   running: boolean;
+  /** true = 支持双向入站监听（当前仅 Telegram 长轮询）；false = 仅出站 Webhook 推送 */
+  supportsInbound: boolean;
 }
 
 export interface ChannelInboundEvent {
@@ -195,16 +200,58 @@ export class ChannelBridgeManager {
   private items: ChannelBridgeConfig[] = [];
   private loops = new Map<string, AbortController>();
   private offsets = new Map<string, number>();
+  private cipher: KeyCipher | null = null;
+  /** 解不开的密文原样保留，避免一次写盘就把 token 弄丢 */
+  private lockedFields = new Map<string, string>();
 
-  constructor(homeDir: string, private onMessage?: ChannelReplyHandler) {
+  constructor(homeDir: string, private onMessage?: ChannelReplyHandler, cipher?: KeyCipher | null) {
     mkdirSync(homeDir, { recursive: true });
     this.file = join(homeDir, "channel-bridges.json");
     this.items = existsSync(this.file) ? readJsonSafe<ChannelBridgeConfig[]>(this.file, []) : [];
     if (!Array.isArray(this.items)) this.items = [];
+    if (cipher) this.setCipher(cipher);
+  }
+
+  /** 绑定加密器：解密已加密字段并把历史明文迁移为密文落盘（0600） */
+  setCipher(cipher: KeyCipher): void {
+    this.cipher = cipher;
+    let migrated = false;
+    const decodeField = (id: string, field: "botToken" | "signSecret", raw?: string): string | undefined => {
+      if (!raw) return undefined;
+      if (isEncryptedField(raw)) {
+        try {
+          return cipher.decrypt(raw);
+        } catch {
+          this.lockedFields.set(`${id}:${field}`, raw);
+          return undefined;
+        }
+      }
+      migrated = true;
+      return raw;
+    };
+    for (const c of this.items) {
+      c.botToken = decodeField(c.id, "botToken", c.botToken);
+      c.signSecret = decodeField(c.id, "signSecret", c.signSecret);
+    }
+    if (migrated) this.persist();
   }
 
   private persist(): void {
-    writeJsonAtomic(this.file, this.items);
+    const out = this.items.map((c) => {
+      const copy: ChannelBridgeConfig = { ...c };
+      for (const field of ["botToken", "signSecret"] as const) {
+        const val = copy[field];
+        const lockedKey = `${c.id}:${field}`;
+        if (val) {
+          this.lockedFields.delete(lockedKey);
+          copy[field] = this.cipher ? this.cipher.encrypt(val) : val;
+        } else if (this.lockedFields.has(lockedKey)) {
+          copy[field] = this.lockedFields.get(lockedKey);
+        }
+      }
+      return copy;
+    });
+    writeJsonAtomic(this.file, out, { mode: 0o600 });
   }
 
   private toPublic(c: ChannelBridgeConfig): ChannelBridgePublic {
@@ -214,6 +261,7 @@ export class ChannelBridgeManager {
       hasToken: !!botToken,
       hasSignSecret: !!signSecret,
       running: this.loops.has(c.id),
+      supportsInbound: c.kind === "telegram",
     };
   }
 
