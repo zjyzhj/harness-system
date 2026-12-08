@@ -1,5 +1,6 @@
 import { marked } from "marked";
 import DOMPurify from "dompurify";
+import katex from "katex";
 import { displayLangLabel, highlightEscapedCode } from "./highlight";
 
 marked.setOptions({
@@ -7,39 +8,26 @@ marked.setOptions({
   breaks: true,
 });
 
-const MATH_SYM: Record<string, string> = {
-  alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ε", theta: "θ", lambda: "λ",
-  mu: "μ", pi: "π", sigma: "σ", tau: "τ", phi: "φ", omega: "ω",
-  Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Pi: "Π", Sigma: "Σ", Omega: "Ω",
-  sum: "∑", prod: "∏", int: "∫", infty: "∞", pm: "±", mp: "∓", times: "×", div: "÷",
-  cdot: "·", le: "≤", leq: "≤", ge: "≥", geq: "≥", ne: "≠", neq: "≠", approx: "≈",
-  equiv: "≡", to: "→", rightarrow: "→", leftarrow: "←", Rightarrow: "⇒", Leftarrow: "⇐",
-  iff: "⇔", forall: "∀", exists: "∃", in: "∈", notin: "∉", subset: "⊂", subseteq: "⊆",
-  cup: "∪", cap: "∩", partial: "∂", nabla: "∇", ldots: "…", cdots: "⋯",
-};
-
-function escHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-function formatMathTex(expr: string): string {
-  let s = escHtml(String(expr || "").trim());
-  for (let pass = 0; pass < 3; pass++) {
-    s = s.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '<span class="math-frac"><span class="mf-n">$1</span><span class="mf-d">$2</span></span>');
-    s = s.replace(/\\sqrt\{([^{}]+)\}/g, '<span class="math-sqrt">√<span class="ms-b">$1</span></span>');
+export function formatMathTex(expr: string, displayMode: boolean): string {
+  const cleanExpr = String(expr || "").trim();
+  if (!cleanExpr) return "";
+  try {
+    return katex.renderToString(cleanExpr, {
+      displayMode,
+      throwOnError: false,
+      strict: false,
+      trust: false,
+      output: "htmlAndMathml",
+    });
+  } catch {
+    return cleanExpr.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
-  s = s.replace(/\\(?:text|mathrm|mathbf|operatorname)\{([^{}]+)\}/g, '<span class="math-rm">$1</span>');
-  s = s.replace(/\\([a-zA-Z]+)/g, (m, name: string) => MATH_SYM[name] || (name === "left" || name === "right" ? "" : m));
-  s = s.replace(/\^\{([^{}]+)\}/g, "<sup>$1</sup>").replace(/\^([a-zA-Z0-9])/g, "<sup>$1</sup>");
-  s = s.replace(/_\{([^{}]+)\}/g, "<sub>$1</sub>").replace(/_([a-zA-Z0-9])/g, "<sub>$1</sub>");
-  s = s.replace(/\\[,;! ]/g, " ");
-  return s;
 }
 
 /**
  * 将 Markdown 安全渲染为净化后的 HTML：
  * - 支持 app:<type>/<id> 软件内引用标签
- * - 支持轻量 LaTeX 数学公式（$$...$$ 块级与 $...$ 行内，自动避开代码块和纯金额）
+ * - 支持完整 KaTeX 数学公式（$$...$$ 块级与 $...$ 行内，自动避开代码块和纯金额）
  * - 经 DOMPurify 严格清洗，禁止 script / on* 事件 / javascript: URI
  * - 为表格包一层横向滚动容器，为代码块注入语言头栏、语法高亮、复制按钮与长代码块一键折叠
  */
@@ -67,7 +55,7 @@ export function renderSafeMarkdown(src: string): string {
     },
   );
 
-  // 3) 暂存数学公式（块级 $$...$$ 与行内 $...$），在 DOMPurify 后按安全转义结构注入
+  // 3) 暂存数学公式（块级 $$...$$ 与行内 $...$），使用 KaTeX 安全渲染后注入
   const mathSlots: string[] = [];
   const holdMath = (html: string) => {
     const idx = mathSlots.length;
@@ -75,11 +63,17 @@ export function renderSafeMarkdown(src: string): string {
     return `%%MATH_HOLD_${idx}%%`;
   };
   prepped = prepped.replace(/\$\$([\s\S]+?)\$\$/g, (_m, expr: string) =>
-    holdMath(`<div class="math-block">${formatMathTex(expr)}</div>`),
+    holdMath(`<div class="math-block overflow-x-auto">${formatMathTex(expr, true)}</div>`),
   );
   prepped = prepped.replace(/\$([^\s$][^$\n]*?[^\s$]|[^\s$0-9])\$/g, (m, expr: string) => {
     if (/^\d[\d,.\s]*$/.test(expr)) return m;
-    return holdMath(`<span class="math-inline">${formatMathTex(expr)}</span>`);
+    return holdMath(`<span class="math-inline">${formatMathTex(expr, false)}</span>`);
+  });
+
+  // 3.5) 修复 CommonMark 在中文字符与中英文引号相邻时（如 把**"客观事实"**）无法识别加粗的经典缺陷
+  prepped = prepped.replace(/\*\*(?=[^\s*])([^\n*]+?)(?<=[^\s*])\*\*/g, (m, inner: string) => {
+    if (inner.includes("%%CODE_HOLD_") || inner.includes("%%MATH_HOLD_")) return m;
+    return `<strong>${inner}</strong>`;
   });
 
   // 4) 还原代码段并交给 marked + DOMPurify

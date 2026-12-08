@@ -70,8 +70,27 @@ export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
   });
 
   ipcMain.handle("channels:list", () => channelBridges.list());
-  ipcMain.handle("channels:upsert", (_e, input: { id?: string; kind: ChannelKind; name: string; botId: string; enabled?: boolean; botToken?: string; allowedChatIds?: string[]; webhookUrl?: string; signSecret?: string }) =>
-    channelBridges.upsert(input));
+  ipcMain.handle(
+    "channels:upsert",
+    (
+      _e,
+      input: {
+        id?: string;
+        kind: ChannelKind;
+        name: string;
+        botId: string;
+        enabled?: boolean;
+        botToken?: string;
+        appToken?: string;
+        appId?: string;
+        appSecret?: string;
+        allowedChatIds?: string[];
+        webhookUrl?: string;
+        signSecret?: string;
+        targetEmail?: string;
+      },
+    ) => channelBridges.upsert(input),
+  );
   ipcMain.handle("channels:setEnabled", (_e, id: string, enabled: boolean) => channelBridges.setEnabled(String(id || ""), !!enabled));
   ipcMain.handle("channels:remove", (_e, id: string) => channelBridges.remove(String(id || "")));
   ipcMain.handle("channels:test", (_e, id: string, text?: string) => channelBridges.testSend(String(id || ""), text));
@@ -113,10 +132,15 @@ export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
     return r;
   });
 
-  // ---- 本地文件夹知识库 RAG ----
+  // ---- 本地文件夹知识库 RAG（支持自动监听文件变更并增量重索引） ----
+  knowledgeBase.startWatching(() => sendUi("app:changed", "kb"));
+  app.on("before-quit", () => knowledgeBase.dispose());
   ipcMain.handle("kb:list", (_e, projectId?: string) => knowledgeBase.listFolders(projectId ? String(projectId) : undefined));
-  ipcMain.handle("kb:addFolder", (_e, folderPath: string, opts?: { name?: string; projectId?: string }) =>
-    knowledgeBase.addFolder(String(folderPath || ""), opts));
+  ipcMain.handle("kb:addFolder", (_e, folderPath: string, opts?: { name?: string; projectId?: string }) => {
+    const folder = knowledgeBase.addFolder(String(folderPath || ""), opts);
+    knowledgeBase.watchFolder(folder.id, () => sendUi("app:changed", "kb"));
+    return folder;
+  });
   ipcMain.handle("kb:removeFolder", (_e, id: string) => knowledgeBase.removeFolder(String(id || "")));
   ipcMain.handle("kb:reindex", (_e, id?: string) => (id ? knowledgeBase.reindexFolder(String(id)) : knowledgeBase.reindexAll()));
   ipcMain.handle("kb:search", (_e, query: string, opts?: { limit?: number; folderId?: string; projectId?: string }) =>

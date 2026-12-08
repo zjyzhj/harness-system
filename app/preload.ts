@@ -56,7 +56,9 @@ const api = {
     sendWhenIdle: (botId: string, content: unknown, sessionId?: string, opts?: { think?: boolean; projectId?: string | null }) =>
       ipcRenderer.invoke("chat:sendWhenIdle", botId, content, sessionId, opts),
     sendRich: (botId: string, content: unknown[], sessionId?: string) => ipcRenderer.invoke("chat:sendStream", botId, content, sessionId),
-    cancel: (sessionId: string) => ipcRenderer.invoke("chat:cancel", sessionId),
+    cancel: (sessionId: string, opts?: { cascade?: boolean }) => ipcRenderer.invoke("chat:cancel", sessionId, opts),
+    listDelegations: (sessionId?: string) => ipcRenderer.invoke("chat:listDelegations", sessionId) as Promise<Array<{ runId: string; parentSessionId: string; fromBotId: string; toBotId: string; toBotName: string; preview: string; startedAt: number }>>,
+    cancelDelegation: (runId: string) => ipcRenderer.invoke("chat:cancelDelegation", runId) as Promise<{ ok: boolean }>,
     steer: (sessionId: string, text: string) => ipcRenderer.invoke("chat:steer", sessionId, text) as Promise<{ ok: boolean; queued: number }>,
   },
   bus: {
@@ -178,6 +180,76 @@ const api = {
     remove: (id: string) => ipcRenderer.invoke("providers:delete", id),
     setDefault: (id: string) => ipcRenderer.invoke("providers:setDefault", id),
     capabilities: (force?: boolean) => ipcRenderer.invoke("providers:capabilities", !!force),
+  },
+  codingCli: {
+    list: (force?: boolean) =>
+      ipcRenderer.invoke("codingCli:list", !!force) as Promise<{
+        items: Array<{
+          id: string;
+          bin: string;
+          resolvedPath?: string;
+          label: string;
+          vendor?: string;
+          tagline?: string;
+          category?: "flagship" | "opensource" | "enterprise" | "custom";
+          installCmd?: string;
+          loginCmd?: string;
+          docsUrl?: string;
+          envHints?: string[];
+          supportsResume?: boolean;
+          supportsStream?: boolean;
+          isCustom?: boolean;
+          argsTemplate?: string;
+          binOverride?: string;
+          extraArgs?: string;
+          disabled?: boolean;
+          isDefault?: boolean;
+          installed: boolean;
+          version?: string;
+          account?: string;
+          chat: boolean;
+          agent: boolean;
+          ready: boolean;
+        }>;
+        defaultAgentCli: string | null;
+        linkedCliIds: string[];
+      }>,
+    test: (id: string) =>
+      ipcRenderer.invoke("codingCli:test", id) as Promise<{
+        ok: boolean;
+        id: string;
+        bin: string;
+        resolvedPath?: string;
+        version?: string;
+        account?: string;
+        latencyMs: number;
+        detail: string;
+      }>,
+    saveConfig: (
+      id: string,
+      patch: { binOverride?: string; extraArgs?: string; disabled?: boolean; order?: number; setDefault?: boolean },
+    ) => ipcRenderer.invoke("codingCli:saveConfig", id, patch) as Promise<{ ok: boolean }>,
+    setDefault: (id: string | null) =>
+      ipcRenderer.invoke("codingCli:setDefault", id) as Promise<{ ok: boolean; defaultAgentCli: string | null }>,
+    addCustom: (spec: {
+      id: string;
+      label: string;
+      bin: string;
+      vendor?: string;
+      tagline?: string;
+      argsTemplate: string;
+      chat?: boolean;
+      installCmd?: string;
+      docsUrl?: string;
+    }) => ipcRenderer.invoke("codingCli:addCustom", spec) as Promise<{ ok: boolean; id: string }>,
+    removeCustom: (id: string) => ipcRenderer.invoke("codingCli:removeCustom", id) as Promise<{ ok: boolean }>,
+    linkProvider: (
+      id: string,
+      opts?: { model?: string; baseUrl?: string; apiKey?: string; setDefault?: boolean },
+    ) => ipcRenderer.invoke("codingCli:linkProvider", id, opts) as Promise<{ ok: boolean; provider?: any; existed?: boolean }>,
+    pickBin: () => ipcRenderer.invoke("codingCli:pickBin") as Promise<string | null>,
+    runInTerminal: (command: string) =>
+      ipcRenderer.invoke("codingCli:runInTerminal", command) as Promise<{ ok: boolean; copied?: boolean; error?: string }>,
   },
   window: {
     openSession: (sessionId?: string) => ipcRenderer.invoke("window:openSession", sessionId),
@@ -560,11 +632,127 @@ const api = {
   },
   channels: {
     list: () => ipcRenderer.invoke("channels:list"),
-    upsert: (input: { id?: string; kind: "telegram" | "feishu" | "wecom" | "slack"; name: string; botId: string; enabled?: boolean; botToken?: string; allowedChatIds?: string[]; webhookUrl?: string; signSecret?: string }) =>
-      ipcRenderer.invoke("channels:upsert", input),
+    upsert: (input: {
+      id?: string;
+      kind: "telegram" | "feishu" | "dingtalk" | "wecom" | "slack" | "discord" | "email";
+      name: string;
+      botId: string;
+      enabled?: boolean;
+      botToken?: string;
+      appToken?: string;
+      appId?: string;
+      appSecret?: string;
+      allowedChatIds?: string[];
+      webhookUrl?: string;
+      signSecret?: string;
+      targetEmail?: string;
+    }) => ipcRenderer.invoke("channels:upsert", input),
     setEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke("channels:setEnabled", id, enabled),
     remove: (id: string) => ipcRenderer.invoke("channels:remove", id),
     test: (id: string, text?: string) => ipcRenderer.invoke("channels:test", id, text) as Promise<{ ok: boolean; error?: string }>,
+  },
+  integrations: {
+    list: () =>
+      ipcRenderer.invoke("integrations:list") as Promise<{
+        isMacos: boolean;
+        items: Array<{
+          id: string;
+          name: string;
+          vendor: string;
+          category: "macos_native" | "office_cn" | "engineering" | "browser_research" | "database_files";
+          kind: "macos_native" | "mcp";
+          badgeText: string;
+          badgeColor: string;
+          tagline: string;
+          capabilities: string[];
+          popular?: boolean;
+          docsUrl?: string;
+          macosModule?: string;
+          mcp?: {
+            serverId: string;
+            name: string;
+            command: string;
+            args: string[];
+            pathArgIndex?: number;
+            pathArgLabel?: string;
+            pathArgPlaceholder?: string;
+          };
+          secrets?: Array<{
+            secretKey: string;
+            envName?: string;
+            label: string;
+            placeholder: string;
+            required?: boolean;
+            helpUrl?: string;
+          }>;
+          installed: boolean;
+          enabled: boolean;
+          ready: boolean;
+          status: "ready" | "needs_secret" | "disabled" | "not_installed" | "unsupported";
+          missingSecrets: string[];
+          configuredSecrets: string[];
+          mcpServerId?: string;
+          mcpConnected?: boolean;
+          mcpToolCount?: number;
+          currentPathArg?: string;
+        }>;
+        readyCount: number;
+        installedCount: number;
+      }>,
+    install: (id: string, opts?: { secrets?: Record<string, string>; pathArg?: string }) =>
+      ipcRenderer.invoke("integrations:install", id, opts) as Promise<{ ok: boolean; name?: string; serverId?: string; connected?: boolean; tools?: number; error?: string }>,
+    uninstall: (id: string) => ipcRenderer.invoke("integrations:uninstall", id) as Promise<{ ok: boolean; error?: string }>,
+    toggleMacos: (moduleId: string, enabled: boolean) =>
+      ipcRenderer.invoke("integrations:toggleMacos", moduleId, enabled) as Promise<{ ok: boolean; enabled: boolean }>,
+    saveSecrets: (id: string, kv: Record<string, string>) =>
+      ipcRenderer.invoke("integrations:saveSecrets", id, kv) as Promise<{ ok: boolean; error?: string }>,
+    test: (id: string) =>
+      ipcRenderer.invoke("integrations:test", id) as Promise<{ ok: boolean; detail: string; latencyMs: number }>,
+    runMacos: (moduleId: string, action: string, args?: Record<string, unknown>) =>
+      ipcRenderer.invoke("integrations:runMacos", moduleId, action, args) as Promise<{ ok: boolean; output: string; items?: string[]; latencyMs: number; error?: string }>,
+  },
+  pipelines: {
+    list: () => ipcRenderer.invoke("pipelines:list") as Promise<Array<{
+      id: string;
+      name: string;
+      description?: string;
+      enabled: boolean;
+      trigger: { kind: "folder_watch" | "git_change" | "webhook_inbound" | "manual"; watchPath?: string; extensions?: string; webhookToken?: string; debounceMs?: number };
+      steps: Array<{ id: string; title: string; botId: string; promptTemplate: string }>;
+      notifyChannelId?: string;
+      createdAt: number;
+      updatedAt: number;
+      lastRunAt?: number;
+      lastStatus?: "ok" | "error" | "running";
+      runCount: number;
+    }>>,
+    blueprints: () => ipcRenderer.invoke("pipelines:blueprints") as Promise<Array<{
+      id: string;
+      name: string;
+      description: string;
+      badge: string;
+      trigger: { kind: "folder_watch" | "git_change" | "webhook_inbound" | "manual"; watchPath?: string; extensions?: string; debounceMs?: number };
+      steps: Array<{ title: string; roleHint: string; promptTemplate: string }>;
+    }>>,
+    runs: (pipelineId?: string, limit?: number) =>
+      ipcRenderer.invoke("pipelines:runs", pipelineId, limit) as Promise<Array<{
+        id: string;
+        pipelineId: string;
+        pipelineName: string;
+        triggerKind: string;
+        triggerSummary: string;
+        startedAt: number;
+        finishedAt: number;
+        status: "ok" | "error";
+        steps: Array<{ stepId: string; title: string; botId: string; status: "ok" | "error"; outputPreview: string; durationMs: number; error?: string }>;
+        notifiedChannel?: boolean;
+        error?: string;
+      }>>,
+    upsert: (input: any) => ipcRenderer.invoke("pipelines:upsert", input),
+    setEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke("pipelines:setEnabled", id, enabled),
+    remove: (id: string) => ipcRenderer.invoke("pipelines:remove", id),
+    runNow: (id: string, payload?: string) => ipcRenderer.invoke("pipelines:runNow", id, payload),
+    pickDir: () => ipcRenderer.invoke("pipelines:pickDir") as Promise<string | null>,
   },
   kb: {
     list: (projectId?: string) => ipcRenderer.invoke("kb:list", projectId),
@@ -608,16 +796,21 @@ const api = {
     journalInterrupted: () => ipcRenderer.invoke("extreme:journalInterrupted") as Promise<Array<{ runId: string; kind: string; botId: string; sessionId: string; issueId?: string; prompt: string; updatedAt: number; steps: Array<{ at: number; phase: string; tool?: string }> }>>,
     journalDismiss: (runId: string) => ipcRenderer.invoke("extreme:journalDismiss", runId),
     journalResume: (runId: string) => ipcRenderer.invoke("extreme:journalResume", runId) as Promise<{ ok: boolean; sessionId?: string; error?: string }>,
-    governorGet: () => ipcRenderer.invoke("extreme:governorGet") as Promise<{ maxDailyTokens: number; maxSessionTurns: number; airGapMode: boolean; dryRunMode: boolean; requireTouchIdHighRisk: boolean; autoRouteFastModel: boolean }>,
+    governorGet: () => ipcRenderer.invoke("extreme:governorGet") as Promise<{ maxDailyTokens: number; maxSessionTurns: number; airGapMode: boolean; dryRunMode: boolean; requireTouchIdHighRisk: boolean; autoRouteFastModel: boolean; seatbeltSandbox: boolean; autoSnapshotBeforeShell: boolean }>,
     governorSet: (patch: Record<string, unknown>) => ipcRenderer.invoke("extreme:governorSet", patch),
     snapshotCapture: (workspaceDir: string, label?: string) => ipcRenderer.invoke("extreme:snapshotCapture", workspaceDir, label),
     snapshotList: () => ipcRenderer.invoke("extreme:snapshotList") as Promise<Array<{ id: string; label: string; workspaceDir: string; cow: boolean; fileCount: number; createdAt: number }>>,
     snapshotRestore: (snapshotId: string) => ipcRenderer.invoke("extreme:snapshotRestore", snapshotId) as Promise<{ ok: boolean; restoredDir?: string; error?: string }>,
+    seatbeltStatus: () => ipcRenderer.invoke("extreme:seatbeltStatus") as Promise<{ available: boolean; platform: string }>,
     seatbeltPreview: (workspaceDir: string, allowNetwork?: boolean) => ipcRenderer.invoke("extreme:seatbeltPreview", workspaceDir, allowNetwork) as Promise<string>,
+    dryRunList: (sessionId?: string) => ipcRenderer.invoke("extreme:dryRunList", sessionId) as Promise<Array<{ id: string; sessionId: string; botId: string; tool: string; args: Record<string, unknown>; summary: string; path?: string; previewDiff?: string; added?: number; removed?: number; status: "pending" | "applied" | "rejected"; createdAt: number; result?: string }>>,
+    dryRunApprove: (id: string) => ipcRenderer.invoke("extreme:dryRunApprove", id) as Promise<{ ok: boolean; output?: string; error?: string }>,
+    dryRunReject: (id: string) => ipcRenderer.invoke("extreme:dryRunReject", id) as Promise<{ ok: boolean }>,
+    dryRunClear: (sessionId?: string) => ipcRenderer.invoke("extreme:dryRunClear", sessionId) as Promise<{ ok: boolean }>,
     dlpScrub: (text: string) => ipcRenderer.invoke("extreme:dlpScrub", text) as Promise<{ text: string; redactedCount: number; findings: string[] }>,
     touchIdStatus: () => ipcRenderer.invoke("extreme:touchIdStatus") as Promise<{ available: boolean }>,
     touchIdAuth: (reason?: string) => ipcRenderer.invoke("extreme:touchIdAuth", reason) as Promise<{ ok: boolean; unavailable?: boolean; error?: string }>,
-    tearOffStage: (mode: "diffs" | "timeline" | "artifact" | "board") => ipcRenderer.invoke("extreme:tearOffStage", mode),
+    tearOffStage: (mode: "diffs" | "timeline" | "artifact" | "board", ctx?: { botId?: string; sessionId?: string }) => ipcRenderer.invoke("extreme:tearOffStage", mode, ctx),
     evolveRecord: (input: { botId: string; kind: "diff_rework" | "undo" | "steer"; note: string; path?: string }) => ipcRenderer.invoke("extreme:evolveRecord", input),
     evolvePending: (botId?: string) => ipcRenderer.invoke("extreme:evolvePending", botId) as Promise<Array<{ id: string; botId: string; rule: string; sourceKind: string; createdAt: number }>>,
     evolvePromote: (id: string) => ipcRenderer.invoke("extreme:evolvePromote", id),
@@ -724,6 +917,7 @@ const exposedBridge = {
   onPlanState: on("plan:state"),
   onIssuesChanged: on("issues:changed"),
   onIssuesLive: on("issues:live"),
+  onDryRunChanged: on("dryrun:changed"),
   theme: {
     set: (mode: "auto" | "light" | "dark") => ipcRenderer.send("theme:set", mode),
   },

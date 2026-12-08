@@ -236,7 +236,7 @@ export function DualTelemetryChart({ days }: { days: DailyTelemetryPoint[] }) {
 export function ModelUsageBars({
   rows,
 }: {
-  rows: Array<{ label: string; input: number; output: number; cached: number; calls: number }>;
+  rows: Array<{ label: string; input: number; output: number; cached: number; calls: number; estimated?: boolean }>;
 }) {
   if (!rows.length) {
     return (
@@ -246,22 +246,25 @@ export function ModelUsageBars({
     );
   }
   const sorted = [...rows]
-    .sort((a, b) => b.input + b.output - (a.input + a.output))
+    .sort((a, b) => (b.input + b.output || b.calls) - (a.input + a.output || a.calls))
     .slice(0, 5);
   const maxTot = Math.max(1, sorted[0]!.input + sorted[0]!.output);
+  const maxCalls = Math.max(1, ...sorted.map((r) => r.calls));
 
   return (
     <div className="space-y-2.5">
       {sorted.map((r) => {
         const tot = r.input + r.output;
-        const pct = Math.max(4, Math.round((tot / maxTot) * 100));
+        const pct = tot > 0 ? Math.max(4, Math.round((tot / maxTot) * 100)) : Math.max(4, Math.round((r.calls / maxCalls) * 100));
         const cacheRate = r.input > 0 ? Math.round((r.cached / r.input) * 100) : 0;
         return (
           <div key={r.label} className="space-y-1 text-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="truncate font-medium text-[var(--fg-primary)]">{r.label}</span>
               <span className="shrink-0 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
-                {(tot / 1000).toFixed(1)}k tok · 缓存 {cacheRate}% · {r.calls} 次
+                {tot > 0
+                  ? `${r.estimated ? "~" : ""}${(tot / 1000).toFixed(1)}k tok${r.estimated ? "(估)" : ` · 缓存 ${cacheRate}%`} · ${r.calls} 次`
+                  : `${r.calls} 次调用（未回报 Token）`}
               </span>
             </div>
             <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
@@ -770,6 +773,65 @@ export function DependencyDagView({
               );
             })}
           </svg>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 28 日智能体活跃热力日历（GitHub 贡献格升级版） */
+export function ActivityHeatmap({ days }: { days: DailyTelemetryPoint[] }) {
+  const cells = useMemo(() => {
+    const byDay = new Map(days.map((d) => [d.day, d]));
+    const out: Array<{ key: string; calls: number; tokens: number }> = [];
+    const now = new Date();
+    for (let i = 27; i >= 0; i--) {
+      const dt = new Date(now.getTime() - i * 86_400_000);
+      const key = dt.toISOString().slice(0, 10);
+      const hit = byDay.get(key) || byDay.get(key.slice(5));
+      out.push({
+        key,
+        calls: hit?.calls || 0,
+        tokens: (hit?.input || 0) + (hit?.output || 0),
+      });
+    }
+    return out;
+  }, [days]);
+
+  const maxVal = Math.max(1, ...cells.map((c) => c.calls || Math.ceil(c.tokens / 4000)));
+
+  return (
+    <div className="space-y-2">
+      <div className="grid grid-cols-14 gap-1.5">
+        {cells.map((c) => {
+          const score = c.calls || Math.ceil(c.tokens / 4000);
+          const ratio = score / maxVal;
+          const levelClass =
+            score === 0
+              ? "bg-[var(--bg-elevated)]"
+              : ratio < 0.35
+                ? "bg-emerald-500/30"
+                : ratio < 0.7
+                  ? "bg-emerald-500/60"
+                  : "bg-emerald-500";
+          return (
+            <div
+              key={c.key}
+              title={`${c.key} · ${c.calls} 次调用 · ${(c.tokens / 1000).toFixed(1)}k Token`}
+              className={`aspect-square rounded-[5px] transition-transform duration-150 hover:scale-125 ${levelClass}`}
+            />
+          );
+        })}
+      </div>
+      <div className="flex items-center justify-between text-[10.5px] text-[var(--fg-muted)]">
+        <span>过去 28 天活跃轨迹</span>
+        <div className="flex items-center gap-1">
+          <span>低</span>
+          <span className="h-2.5 w-2.5 rounded-[3px] bg-[var(--bg-elevated)]" />
+          <span className="h-2.5 w-2.5 rounded-[3px] bg-emerald-500/30" />
+          <span className="h-2.5 w-2.5 rounded-[3px] bg-emerald-500/60" />
+          <span className="h-2.5 w-2.5 rounded-[3px] bg-emerald-500" />
+          <span>高</span>
         </div>
       </div>
     </div>

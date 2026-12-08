@@ -18,8 +18,9 @@ export function registerSecurityIpc(deps: {
   env: EnvStore;
   scheduler?: Scheduler;
   gatewayInfo?: () => GatewayAccessInfo;
+  onSecretsChanged?: () => void;
 }) {
-  const { store, consent, audit, secrets, env, scheduler, gatewayInfo } = deps;
+  const { store, consent, audit, secrets, env, scheduler, gatewayInfo, onSecretsChanged } = deps;
   ipcMain.handle("consent:list", (_e, botId?: string) => consent.list(botId));
   ipcMain.handle("consent:grant", (_e, botId: string, cap: string, opts?: { once?: boolean; ttlMs?: number }) => consent.grant(botId, cap as any, opts));
   ipcMain.handle("consent:revoke", (_e, botId: string, cap?: string) => consent.revoke(botId, cap as any));
@@ -92,11 +93,13 @@ export function registerSecurityIpc(deps: {
     if (!cleanName || !cleanVal) throw new Error("密钥名称和值不能为空");
     const isNew = !secrets.has(cleanName);
     secrets.set(cleanName, cleanVal, input.label?.trim() || undefined, { note: input.note?.trim() || undefined, savedBy: "user", botId: null });
+    onSecretsChanged?.();
     audit.append({ botId: "user", cap: "config", action: isNew ? "secret.save" : "secret.update", args: cleanName, granted: true, ok: true, detail: "设置中心手动添加" });
     return { ok: true, name: cleanName };
   });
   ipcMain.handle("secrets:remove", (_e, name: string) => {
     secrets.remove(name);
+    onSecretsChanged?.();
     audit.append({ botId: "user", cap: "config", action: "secret.delete", args: name, granted: true, ok: true });
   });
   ipcMain.handle("secrets:scope", (_e, name: string, _botId: string | null) => {

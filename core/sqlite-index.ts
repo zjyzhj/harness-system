@@ -144,6 +144,49 @@ export class SqliteSearchIndex {
     this.db.run(`DELETE FROM indexed_docs WHERE session_id = ?`, sessionId);
   }
 
+  hasDoc(docKey: string): boolean {
+    if (!this.db) return false;
+    const row = this.db.get<{ one: number }>(`SELECT 1 AS one FROM indexed_docs WHERE doc_key = ? LIMIT 1`, docKey);
+    return !!row;
+  }
+
+  /** 启动时把既有会话历史消息增量回填到 FTS5（已索引过的 docKey 自动跳过） */
+  backfillFromStore(
+    store: {
+      listSessions: () => Array<{ id: string; botId: string }>;
+      listMessages: (sid: string) => Array<{ id?: number; from: string; role: string; createdAt: number; content: unknown; kind?: string }>;
+    },
+    contentToText: (c: unknown) => string,
+    maxSessions = 200,
+  ): number {
+    if (!this.db) return 0;
+    let added = 0;
+    const sessions = store.listSessions().slice(0, maxSessions);
+    for (const s of sessions) {
+      let msgs;
+      try { msgs = store.listMessages(s.id); } catch { continue; }
+      for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        if (!m || m.kind === "event") continue;
+        const msgId = m.id ?? (i + 1);
+        const docKey = `${s.id}:${msgId}`;
+        if (this.hasDoc(docKey)) continue;
+        const text = contentToText(m.content).trim();
+        if (!text) continue;
+        this.indexMessage({
+          sessionId: s.id,
+          botId: s.botId || m.from || "",
+          msgId,
+          role: m.role,
+          createdAt: m.createdAt || Date.now(),
+          content: text,
+        });
+        added++;
+      }
+    }
+    return added;
+  }
+
   search(query: string, opts?: { botId?: string; limit?: number }): FtsSearchHit[] {
     if (!this.db) return [];
     const kw = (query ?? "").trim();

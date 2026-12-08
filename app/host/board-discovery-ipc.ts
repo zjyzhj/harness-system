@@ -30,7 +30,21 @@ export interface BoardDiscoveryIpcDeps {
   getRuntime: () => BotRuntime;
   getRunJournal?: () => DurableRunJournal | null;
   setBotStatus?: (botId: string, state: "running" | "idle" | "error", task?: string, sessionId?: string) => void;
+  onIssueBlocked?: (info: { issueId: string; title: string; botName: string; sessionId: string; error: string }) => void;
   sendUi: (channel: string, payload: unknown) => void;
+}
+
+/** 清洗看板卡片实时流式预览，彻底剔除原始 ```tool / JSON 协议片段与思考标签 */
+function sanitizeLivePreview(rawText: string): string {
+  const cleaned = String(rawText || "")
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, " ")
+    .replace(/```(?:tool|json|tool_call)?[\s\S]*?(?:```|$)/gi, " ")
+    .replace(/\{"(?:path|cmd|command|offset|limit|args|tool|query|content)"[^}]*\}?/gi, " ")
+    .replace(/```+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || /^[\s{}[\]":,.-]+$/.test(cleaned)) return "";
+  return cleaned.slice(-140);
 }
 
 export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
@@ -123,8 +137,8 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
                   if (jRun) journal?.recordStep(jRun.runId, { phase: "tool", tool: (b as any).tool });
                 }
               } else if (b.type === "text" && (b as any).text) {
-                const raw = `${liveEntry.preview ?? ""}${String((b as any).text)}`.replace(/\s+/g, " ");
-                liveEntry.preview = raw.slice(-140);
+                const candidate = sanitizeLivePreview(`${liveEntry.preview ?? ""} ${String((b as any).text)}`);
+                if (candidate) liveEntry.preview = candidate;
               }
               sendUi("chat:stream", { ...b, sessionId: sid, botId: bot.id });
               if (tNow - lastLiveEmit >= 450 || b.type === "tool_call") {
@@ -164,6 +178,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
             body: `执行异常：${errMsg}`,
           });
           board.update(issueId, { status: "blocked" });
+          deps.onIssueBlocked?.({ issueId, title: it.title, botName: bot.name, sessionId: sid, error: errMsg });
         }
       } finally {
         liveRuns.delete(issueId);

@@ -17,6 +17,10 @@ export interface GovernorConfig {
   requireTouchIdHighRisk: boolean;
   /** 轻量任务（标题/摘要/自检）自动优先路由至本机 Ollama 或快速模型 */
   autoRouteFastModel: boolean;
+  /** macOS Seatbelt (sandbox-exec) 物理沙箱执行 bash.run（飞行模式下自动强制开启） */
+  seatbeltSandbox: boolean;
+  /** 执行 bash.run / cli.agent 前自动拍摄 APFS CoW 工作区快照 */
+  autoSnapshotBeforeShell: boolean;
 }
 
 export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
@@ -26,6 +30,8 @@ export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
   dryRunMode: false,
   requireTouchIdHighRisk: false,
   autoRouteFastModel: true,
+  seatbeltSandbox: false,
+  autoSnapshotBeforeShell: false,
 };
 
 export interface BudgetCheckResult {

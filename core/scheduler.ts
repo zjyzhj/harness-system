@@ -43,6 +43,8 @@ export class Scheduler {
   onRun: ((task: ScheduledTask) => Promise<void | { quiet?: boolean }>) | null = null;
   /** G3：一次性闹钟到期回调（notifyPet 时才由上层接宠物推送） */
   onAlarm: ((task: ScheduledTask) => void) | null = null;
+  /** 纯提醒闹钟（runPrompt=false）到期投递回调（不受 notifyPet 影响，保证关掉桌宠也能送达系统和对话） */
+  onReminder: ((task: ScheduledTask) => Promise<void> | void) | null = null;
   /** 任务列表有增删改时通知 UI 刷新（如一次性任务执行后自动删除） */
   onChange: (() => void) | null = null;
   /** 最近一次用户开口的时间；空则不判断「离开太久」 */
@@ -304,6 +306,7 @@ export class Scheduler {
                 this.update(t.id, { lastResult: "error", lastError: err, lastRunLog: `⏰ ${new Date(now).toISOString()} 失败: ${err.slice(0, 120)}` });
               }
             } else {
+              if (this.onReminder) await this.onReminder(t);
               this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name, status: "ok" });
             }
             if (t.deleteAfterRun) this.delete(t.id);
@@ -362,7 +365,8 @@ export class Scheduler {
     const wait = opts?.wait !== false;
     const t = this.tasks.find((x) => x.id === id);
     if (!t) return null;
-    if (!this.onRun) return t;
+    const isPureReminder = t.kind === "once" && t.runPrompt === false && !!this.onReminder;
+    if (!this.onRun && !isPureReminder) return t;
     if (this.inFlight.has(t.id)) {
       return this.update(t.id, { lastResult: "running", lastError: "已在执行中" });
     }
@@ -379,7 +383,8 @@ export class Scheduler {
 
     const finish = async () => {
       try {
-        const outcome = await this.onRun!(t);
+        if (t.kind === "once" && t.notifyPet && this.onAlarm) this.onAlarm(t);
+        const outcome = isPureReminder ? (await this.onReminder!(t), undefined) : await this.onRun!(t);
         const quiet = !!outcome?.quiet;
         this.pushHistory(t, { taskId: t.id, ranAt: now, ok: true, prompt: t.prompt ?? t.name, status: quiet ? "quiet" : "ok" });
         this.update(t.id, {

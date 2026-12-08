@@ -177,16 +177,21 @@ export function collectSessionArtifacts(
   };
 
   const scanBlocks = (blocks: any[], msgIdx: number, createdAt: number, isAssistant: boolean) => {
-    // 聚合整条助手消息正文，检测是否是一篇结构化 Markdown 长文档（含标题/表格/较长篇幅）
+    // 仅将结构化长文档（含明确多级标题或表格，排除普通口语化过程播报）聚合到画布；普通回复可随时点消息下方「画布」按钮手动打开
     if (isAssistant) {
       const fullAssistantText = blocks
         .filter((b) => b && b.type === "text" && typeof b.text === "string")
         .map((b) => b.text as string)
         .join("\n\n")
         .trim();
-      const hasMdHeading = /^#{1,4}\s+\S/m.test(fullAssistantText);
+      const headingMatches = fullAssistantText.match(/^#{1,4}\s+\S/gm) ?? [];
       const hasMdTable = /\|.+\|\n\|[\s:-]+\|/.test(fullAssistantText);
-      if (fullAssistantText.length >= 240 && (hasMdHeading || hasMdTable || fullAssistantText.length >= 600)) {
+      const startsWithNarration = /^(?:先查一下|我先|好的[，,。]|收到[，,。]|下面我|正在为你|让我先)/.test(fullAssistantText);
+      const isStructuredDoc =
+        fullAssistantText.length >= 240 &&
+        ((headingMatches.length >= 2 || (headingMatches.length >= 1 && hasMdTable)) ||
+          (!startsWithNarration && headingMatches.length >= 1 && fullAssistantText.length >= 900));
+      if (isStructuredDoc) {
         const headingMatch = fullAssistantText.match(/^#{1,4}\s+(.{1,48})/m);
         const firstLine = fullAssistantText.split(/\r?\n/).find((l) => l.trim())?.replace(/^[#>*\-\s]+/, "").trim() ?? "";
         const docTitle =

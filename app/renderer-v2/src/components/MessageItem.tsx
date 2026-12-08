@@ -10,6 +10,7 @@ import {
   Brain,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Loader2,
   GitBranch,
   FileDiff,
@@ -307,7 +308,7 @@ function ToolCard({ block, compact }: { block: any; compact?: boolean }) {
       className={`${
         compact
           ? "border-t border-[var(--border-subtle)] first:border-t-0"
-          : "my-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+          : "my-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]"
       } text-xs`}
     >
       <div className="flex w-full items-center justify-between gap-2 px-3 py-2">
@@ -433,7 +434,7 @@ function ToolGroup({ blocks }: { blocks: any[] }) {
   const runningLabel = runningBlock ? `${runningBlock.tool}${runningSummary ? ` · ${runningSummary}` : ""}` : "";
 
   return (
-    <div className="my-2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs">
+    <div className="my-2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
@@ -1101,23 +1102,31 @@ export function MessageBlocksView({
           return <MarkdownBlock key={seg.key} text={fenced} highlightQuery={highlightQuery} />;
         }
         if (b.type === "file") {
+          const fname = String(b.name || b.path || "文件");
+          const ext = fname.includes(".") ? fname.split(".").pop()!.toUpperCase().slice(0, 5) : "FILE";
           return (
             <span
               key={seg.key}
-              className={`my-1.5 mr-1.5 inline-flex items-center overflow-hidden rounded-xl border text-xs ${
+              className={`my-1.5 mr-1.5 inline-flex items-center overflow-hidden rounded-xl border text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.14)] ${
                 isUser
-                  ? "border-white/20 bg-white/10 text-[var(--bg-canvas)]"
-                  : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--accent)]"
+                  ? "border-white/30 bg-white/15 text-white"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 text-[var(--fg-primary)] hover:border-[var(--accent)]"
               }`}
             >
               <button
                 type="button"
                 onClick={() => b.path && getBridge()?.system.openPath(b.path)}
                 title={b.path || b.name}
-                className="inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1.5 hover:opacity-85"
+                className="inline-flex cursor-pointer items-center gap-2 px-2.5 py-1.5 hover:opacity-90"
               >
-                <FileText className={`h-3.5 w-3.5 ${isUser ? "opacity-80" : "text-[var(--accent)]"}`} />
-                <span className="max-w-56 truncate font-mono">{b.name || b.path}</span>
+                <span
+                  className={`rounded-md px-1.5 py-0.5 font-mono text-[9.5px] font-bold ${
+                    isUser ? "bg-black/25 text-sky-100" : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                  }`}
+                >
+                  {ext}
+                </span>
+                <span className="max-w-56 truncate font-mono">{fname}</span>
               </button>
               {b.path && (
                 <button
@@ -1126,7 +1135,7 @@ export function MessageBlocksView({
                   title="在 Finder 中定位"
                   className={`cursor-pointer border-l px-2 py-1.5 ${
                     isUser
-                      ? "border-white/15 opacity-75 hover:opacity-100"
+                      ? "border-white/20 text-white/80 hover:bg-white/10 hover:text-white"
                       : "border-[var(--border-subtle)] text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
                   }`}
                 >
@@ -1186,7 +1195,7 @@ export function MessageBlocksView({
                   <button
                     type="button"
                     onClick={onToggleUserExpanded}
-                    className="mt-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[11px] font-medium text-[var(--bg-canvas)] hover:bg-white/25"
+                    className="mt-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md bg-white/20 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-white/30"
                   >
                     {userExpanded ? "收起长内容" : `展开全文（${raw.length} 字）`}
                   </button>
@@ -1431,7 +1440,13 @@ export const MessageItem = React.memo(function MessageItem({
           {msg.meta?.partial && (
             <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
               <Loader2 className="h-2.5 w-2.5 animate-spin" />
-              后台生成中 / 未完成草稿
+              生成中
+            </span>
+          )}
+          {!msg.meta?.partial && msg.meta?.interrupted && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+              <AlertTriangle className="h-2.5 w-2.5" />
+              上次运行中断（可点重答继续）
             </span>
           )}
           {timeLabel && <span className="font-mono text-[10.5px] text-[var(--fg-muted)] tabular-nums">{timeLabel}</span>}
@@ -1443,11 +1458,11 @@ export const MessageItem = React.memo(function MessageItem({
         onClick={handleClick}
         className={`relative rounded-2xl text-sm transition-shadow ${searchRingClass} ${
           isUser
-            ? "max-w-[82%] bg-[var(--fg-primary)] px-4 py-2.5 text-[var(--bg-canvas)] shadow-xs"
+            ? "max-w-[82%] bg-gradient-to-br from-sky-500 via-blue-600 to-indigo-600 px-4 py-2.5 text-white shadow-[0_1px_0_rgba(255,255,255,0.4)_inset,0_10px_28px_-6px_rgba(37,99,235,0.55)] ring-1 ring-sky-300/35"
             : isInbound
-            ? "w-full max-w-[90%] border border-amber-500/30 bg-[var(--amber-soft)]/35 px-4 py-3 text-[var(--fg-primary)]"
+            ? "w-full max-w-[90%] border border-amber-400/40 bg-[var(--amber-soft)]/35 px-4 py-3 text-[var(--fg-primary)]"
             : isErrorMsg
-            ? "w-full max-w-[94%] rounded-2xl border border-rose-500/35 bg-[var(--rose-soft)]/30 px-4 py-3 text-[var(--fg-primary)] sm:max-w-[90%]"
+            ? "w-full max-w-[94%] rounded-2xl border border-rose-400/45 bg-[var(--rose-soft)]/30 px-4 py-3 text-[var(--fg-primary)] sm:max-w-[90%]"
             : "craft-card ds-reading w-full max-w-[94%] px-4 py-3 text-[var(--fg-primary)] sm:max-w-[90%]"
         }`}
       >
@@ -1463,17 +1478,18 @@ export const MessageItem = React.memo(function MessageItem({
           highlightQuery={highlightQuery}
         />
 
-        {/* 行动收据（Action Receipt）+ Artifact 预览入口 */}
-        {!isUser && (toolBlocks.length > 0 || artifact) && (
+        {/* 行动收据（Action Receipt）：仅在存在文件改动或可预览产物时显示，避免与上方工具折叠条重复显示「N 步执行」 */}
+        {!isUser && (cpBlocks.length > 0 || artifact) && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-[11px] text-[var(--fg-muted)]">
             <div className="flex items-center gap-2 font-mono">
               <Receipt className="h-3.5 w-3.5" />
-              {toolBlocks.length > 0 && <span>{toolBlocks.length} 步执行</span>}
-              {cpBlocks.length > 0 && (
+              {cpBlocks.length > 0 ? (
                 <span>
-                  · {cpBlocks.length} 文件 <span className="text-emerald-500">+{addedSum}</span>{" "}
+                  {cpBlocks.length} 文件 <span className="text-emerald-500">+{addedSum}</span>{" "}
                   <span className="text-rose-500">-{removedSum}</span>
                 </span>
+              ) : (
+                <span>产物已就绪</span>
               )}
             </div>
             <div className="flex items-center gap-1.5">
@@ -1640,7 +1656,7 @@ export const MessageItem = React.memo(function MessageItem({
               key={i}
               type="button"
               onClick={() => onSelectSuggestion(sug)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-xs text-[var(--fg-secondary)] shadow-2xs transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]/50 hover:text-[var(--accent)]"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)]/80 px-3 py-1 text-xs text-[var(--fg-primary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)] transition-all hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
             >
               <Sparkles className="h-3 w-3 shrink-0 text-[var(--accent)]" />
               <span className="max-w-72 truncate">{sug}</span>

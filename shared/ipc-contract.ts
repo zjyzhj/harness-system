@@ -29,8 +29,8 @@ export interface IpcEventMap {
   };
   "consent:resolved": { id: string; decision: string };
   "group:progress": Record<string, unknown>;
-  "notify:state": { state: "ok" | "blocked"; reason?: string };
-  "notify:chip": { text: string; tone?: string };
+  "notify:state": { state: "unknown" | "ok" | "blocked"; reason?: string; muted?: boolean; appLabel?: string };
+  "notify:chip": { title: string; body?: string; sessionId?: string | null };
   "reaction:deliver": { sessionId: string; botId: string; text: string; msgId: number; emoji: string };
   "inbox:changed": { count?: number };
   "inbox:openNeeds": { sessionId?: string };

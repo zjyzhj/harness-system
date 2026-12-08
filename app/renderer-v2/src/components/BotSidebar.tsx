@@ -1,9 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Plus,
   MessageSquarePlus,
   Sparkles,
-  Crown,
   ShieldAlert,
   Users,
   Settings2,
@@ -12,9 +11,17 @@ import {
   Trash2,
   Check,
   X,
+  Inbox,
+  ChevronDown,
+  ChevronRight,
+  Monitor,
 } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { getBridge } from "../lib/bridge";
+import { BotEmblem } from "./BotEmblem";
+import { ConnectedAppsDock } from "./ConnectedAppsDock";
+import { buildDepartmentClusters, resolveLivingPulse } from "../lib/orgTopology";
+import { playSound } from "../lib/soundscape";
 
 interface SearchHit {
   sessionId: string;
@@ -25,18 +32,34 @@ interface SearchHit {
   role: string;
 }
 
+function loadCollapsedDepts(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem("harness_collapsed_depts");
+    return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
 export function BotSidebar() {
   const bots = useAppStore((s) => s.bots);
   const groups = useAppStore((s) => s.groups);
+  const issues = useAppStore((s) => s.issues);
+  const consents = useAppStore((s) => s.consents);
+  const inbox = useAppStore((s) => s.inbox);
+  const b2bRelays = useAppStore((s) => s.b2bRelays);
+  const groupProgress = useAppStore((s) => s.groupProgress);
   const activeBotId = useAppStore((s) => s.activeBotId);
   const activeGroupId = useAppStore((s) => s.activeGroupId);
   const threads = useAppStore((s) => s.threads);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const botStatuses = useAppStore((s) => s.botStatuses);
   const streaming = useAppStore((s) => s.streaming);
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
   const selectBot = useAppStore((s) => s.selectBot);
   const selectGroup = useAppStore((s) => s.selectGroup);
   const selectSession = useAppStore((s) => s.selectSession);
+  const setSpace = useAppStore((s) => s.setSpace);
   const newThread = useAppStore((s) => s.newThread);
   const renameThread = useAppStore((s) => s.renameThread);
   const deleteThread = useAppStore((s) => s.deleteThread);
@@ -58,6 +81,31 @@ export function BotSidebar() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameVal, setRenameVal] = useState("");
   const [confirmDelThreadId, setConfirmDelThreadId] = useState<string | null>(null);
+  const [collapsedDepts, setCollapsedDepts] = useState<Record<string, boolean>>(loadCollapsedDepts);
+
+  const masterBot = useMemo(() => bots.find((b) => b.isMaster), [bots]);
+  const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
+  const nonMasterBots = useMemo(
+    () => (masterBot ? bots.filter((b) => b.id !== masterBot.id) : bots),
+    [bots, masterBot],
+  );
+  const deptClusters = useMemo(
+    () => buildDepartmentClusters(nonMasterBots, botStatuses, consents),
+    [nonMasterBots, botStatuses, consents],
+  );
+
+  const inboxCount =
+    consents.length + inbox.needs.length + issues.filter((i) => i.status === "in_review").length;
+
+  const toggleDept = (deptId: string) => {
+    setCollapsedDepts((prev) => {
+      const next = { ...prev, [deptId]: !prev[deptId] };
+      try {
+        localStorage.setItem("harness_collapsed_depts", JSON.stringify(next));
+      } catch { /* ignore */ }
+      return next;
+    });
+  };
 
   useEffect(() => {
     const q = searchQ.trim();
@@ -65,13 +113,29 @@ export function BotSidebar() {
       setSearchHits([]);
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
-      void getBridge()?.messages
-        .search({ q, botId: activeBotId, limit: 12 })
-        .then((res) => setSearchHits((res as SearchHit[]) ?? []))
-        .catch(() => {});
-    }, 200);
-    return () => clearTimeout(timer);
+      const api = getBridge();
+      if (!api) return;
+      void (async () => {
+        try {
+          const fts = await api.extreme?.searchFts?.(q, { botId: activeBotId, limit: 14 }).catch(() => []);
+          if (cancelled) return;
+          if (Array.isArray(fts) && fts.length > 0) {
+            setSearchHits(fts as SearchHit[]);
+            return;
+          }
+          const res = await api.messages.search({ q, botId: activeBotId, limit: 12 }).catch(() => []);
+          if (!cancelled) setSearchHits((res as SearchHit[]) ?? []);
+        } catch {
+          if (!cancelled) setSearchHits([]);
+        }
+      })();
+    }, 160);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [searchQ, activeBotId]);
 
   const handleCreateBot = async (e: React.FormEvent) => {
@@ -98,14 +162,33 @@ export function BotSidebar() {
   };
 
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-      {/* 顶部标题区 */}
-      <div className="flex h-12 items-center justify-between border-b border-[var(--border-subtle)] px-3.5 titlebar-drag">
-        <span className="text-xs font-semibold tracking-wide text-[var(--fg-muted)]">智能体团队</span>
+    <aside className="flex h-full w-[268px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      {/* ① 顶部：统一收件箱入口 + 快速新建 */}
+      <div className="flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-2.5 titlebar-drag">
+        <button
+          type="button"
+          onClick={() => {
+            playSound("tick", soundEnabled);
+            setSpace("inbox");
+          }}
+          className="titlebar-no-drag flex flex-1 cursor-pointer items-center justify-between rounded-xl px-2.5 py-1.5 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:bg-[var(--bg-elevated)]"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Inbox className="h-3.5 w-3.5 text-[var(--accent)]" />
+            收件箱
+          </span>
+          {inboxCount > 0 && (
+            <span className="rounded-full bg-amber-500 px-1.5 py-0.2 font-mono text-[10px] font-bold text-black">
+              {inboxCount > 99 ? "99+" : inboxCount}
+            </span>
+          )}
+        </button>
         <button
           type="button"
           onClick={() => setCreating((v) => !v)}
-          className="titlebar-no-drag inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+          title="一句话新建智能体"
+          aria-label="新建智能体"
+          className="titlebar-no-drag inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
         >
           <Plus className="h-3.5 w-3.5" />
           新建
@@ -126,14 +209,14 @@ export function BotSidebar() {
             <button
               type="button"
               onClick={() => setCreating(false)}
-              className="rounded-md px-2 py-1 text-xs text-[var(--fg-muted)] hover:bg-[var(--bg-surface)]"
+              className="cursor-pointer rounded-md px-2 py-1 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--bg-surface)]"
             >
               取消
             </button>
             <button
               type="submit"
               disabled={busyCreate || !botPrompt.trim()}
-              className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-45"
             >
               <Sparkles className="h-3 w-3" />
               {busyCreate ? "创建中…" : "创建"}
@@ -142,67 +225,262 @@ export function BotSidebar() {
         </form>
       )}
 
-      {/* Bot 列表 */}
-      <div className="max-h-[46%] overflow-y-auto p-2">
-        {bots.length === 0 ? (
-          <div className="px-2 py-6 text-center text-xs text-[var(--fg-muted)]">暂无智能体，点击上方「新建」创建</div>
-        ) : (
+      {/* 主体可滚动区：② 主控展位 + ③ 聚簇群聊 + ④ 可折叠部门树 */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
+        {/* ② 主控 Bot 置顶展位 */}
+        {masterBot && (
+          <div className="mb-3">
+            <div
+              onClick={() => void selectBot(masterBot.id)}
+              className={`specular-card group flex cursor-pointer flex-col items-center rounded-2xl p-3 text-center transition-all ${
+                masterBot.id === activeBotId && !activeGroupId
+                  ? "ring-2 ring-[var(--accent)]/60"
+                  : ""
+              }`}
+            >
+              <div className="relative flex w-full justify-center">
+                <BotEmblem
+                  bot={masterBot}
+                  size="lg"
+                  pulse={resolveLivingPulse(masterBot.id, botStatuses, consents, b2bRelays)}
+                />
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setEditingBotId(masterBot.id);
+                  }}
+                  title={`配置 ${masterBot.name}`}
+                  aria-label={`配置 ${masterBot.name}`}
+                  className="absolute right-0 top-0 cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-elevated)] hover:text-[var(--accent)] group-hover:opacity-100"
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="mt-2 text-xs font-semibold text-[var(--fg-primary)]">{masterBot.name}</div>
+              <div className="mt-0.5 line-clamp-1 text-[10.5px] text-[var(--fg-muted)]">
+                {botStatuses[masterBot.id]?.currentTask || masterBot.role || "全局统筹主控"}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ③ 聚簇头像群组聊天区 */}
+        <div className="mb-3">
+          <div className="mb-1 flex items-center justify-between px-1.5">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--fg-muted)]">
+              <Users className="h-3 w-3" />
+              群组聊天
+              {groups.length > 0 && <span className="font-mono text-[10px]">{groups.length}</span>}
+            </span>
+            <button
+              type="button"
+              disabled={bots.length < 2}
+              onClick={() => setCreatingGroup((v) => !v)}
+              className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-40"
+            >
+              + 建群
+            </button>
+          </div>
+
+          {creatingGroup && (
+            <form onSubmit={handleCreateGroup} className="mb-2 space-y-1.5 rounded-xl bg-[var(--bg-elevated)] p-2 text-xs">
+              <input
+                value={groupName}
+                onChange={(e) => setGroupName(e.target.value)}
+                placeholder="群名称（如：产品评审室）"
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs outline-none"
+              />
+              <div className="flex flex-wrap gap-1">
+                {bots.map((b) => {
+                  const on = groupMembers.includes(b.id);
+                  return (
+                    <button
+                      key={b.id}
+                      type="button"
+                      onClick={() => setGroupMembers(on ? groupMembers.filter((x) => x !== b.id) : [...groupMembers, b.id])}
+                      className={`cursor-pointer rounded-md px-1.5 py-0.5 text-[10px] ${on ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-[var(--fg-secondary)]"}`}
+                    >
+                      {b.name}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex justify-end gap-1">
+                <button type="button" onClick={() => setCreatingGroup(false)} className="cursor-pointer px-2 py-0.5 text-[11px] text-[var(--fg-muted)]">取消</button>
+                <button type="submit" disabled={!groupName.trim() || groupMembers.length < 2} className="cursor-pointer rounded-md bg-[var(--accent)] px-2 py-0.5 text-[11px] text-white disabled:opacity-40">
+                  创建
+                </button>
+              </div>
+            </form>
+          )}
+
           <div className="space-y-0.5">
-            {bots.map((b) => {
-              const selected = b.id === activeBotId;
-              const isStreamingLocal = Object.values(streaming).some((d) => d.botId === b.id);
-              const st = isStreamingLocal ? "running" : (botStatuses[b.id]?.state ?? "idle");
-              const dotClass =
-                st === "running"
-                  ? "bg-emerald-500 animate-pulse"
-                  : st === "waiting"
-                  ? "bg-amber-500"
-                  : st === "error"
-                  ? "bg-rose-500"
-                  : "bg-slate-400/50";
+            {groups.map((g) => {
+              const active = g.id === activeGroupId;
+              const confirming = confirmDelGroupId === g.id;
+              const prog = Object.values(groupProgress).find((p) => p.groupId === g.id);
+              const memberObjs = g.members.map((id) => botById.get(id)).filter((x): x is NonNullable<typeof x> => !!x);
+              const liveSub = prog
+                ? `${prog.speaker ? `${botById.get(prog.speaker)?.name || "成员"} 正在发言` : "群聊协作中"}${prog.next?.length ? ` · ${prog.next.length} 个排队中` : ""}`
+                : `${g.members.length} 位成员协作`;
+
               return (
                 <div
-                  key={b.id}
-                  className={`group flex w-full items-center gap-1 rounded-xl pr-1.5 transition-colors ${
-                    selected && !activeGroupId
+                  key={g.id}
+                  onMouseLeave={() => { if (confirming) setConfirmDelGroupId(null); }}
+                  className={`group flex w-full items-center gap-1.5 rounded-xl pr-1 transition-colors ${
+                    active
                       ? "bg-[var(--accent-soft)] text-[var(--fg-primary)]"
-                      : "text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)]"
+                      : "text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)]/70"
                   }`}
                 >
                   <button
                     type="button"
-                    onClick={() => void selectBot(b.id)}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-2.5 py-2 text-left"
+                    onClick={() => void selectGroup(g.id)}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-2 py-1.5 text-left"
                   >
-                    <div
-                      className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white"
-                      style={{ backgroundColor: b.avatar?.color || "#4f46e5" }}
-                    >
-                      {b.name.slice(0, 1)}
-                      <span className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-[var(--bg-surface)] ${dotClass}`} />
+                    {/* 聚簇重叠微徽章 */}
+                    <div className="flex shrink-0 items-center -space-x-2">
+                      {memberObjs.slice(0, 2).map((m) => (
+                        <BotEmblem key={m.id} bot={m} size="xs" showCrown={false} className="ring-2 ring-[var(--bg-surface)]" />
+                      ))}
+                      {g.members.length > 2 && (
+                        <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--bg-elevated)] font-mono text-[9.5px] font-semibold text-[var(--fg-muted)] ring-2 ring-[var(--bg-surface)]">
+                          +{g.members.length - 2}
+                        </span>
+                      )}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1">
-                        <span className="truncate text-xs font-semibold">{b.name}</span>
-                        {b.isMaster && <Crown className="h-3 w-3 shrink-0 text-amber-500" />}
-                        {b.untrustedTemplate && (
-                          <span title="外部模板导入：首次用密钥需确认">
-                            <ShieldAlert className="h-3 w-3 shrink-0 text-amber-500" />
-                          </span>
-                        )}
+                      <div className="truncate text-xs font-semibold text-[var(--fg-primary)]">{g.name}</div>
+                      <div className={`truncate text-[10.5px] ${prog ? "text-emerald-600 dark:text-emerald-400" : "text-[var(--fg-muted)]"}`}>
+                        {liveSub}
                       </div>
-                      <div className="truncate text-[11px] text-[var(--fg-muted)]">{b.role || "通用助手"}</div>
                     </div>
                   </button>
                   <button
                     type="button"
-                    onClick={(e) => { e.stopPropagation(); setEditingBotId(b.id); }}
-                    title={`配置 ${b.name}`}
-                    aria-label={`配置 ${b.name}`}
-                    className="shrink-0 cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--accent)] group-hover:opacity-100 focus-visible:opacity-100"
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      if (!confirming) {
+                        setConfirmDelGroupId(g.id);
+                        return;
+                      }
+                      setConfirmDelGroupId(null);
+                      await getBridge()?.groups?.remove(g.id);
+                      await refreshGroups();
+                      pushToast({ tone: "info", title: `已解散群聊「${g.name}」` });
+                    }}
+                    title={confirming ? "再次点击确认解散群聊" : "解散群聊"}
+                    aria-label={confirming ? "确认解散群聊" : "解散群聊"}
+                    className={`shrink-0 cursor-pointer rounded px-1 py-0.5 text-[10px] transition-opacity ${
+                      confirming
+                        ? "bg-rose-600 text-white opacity-100"
+                        : "p-1 text-[var(--fg-muted)] opacity-0 hover:bg-rose-500/10 hover:text-rose-500 group-hover:opacity-100"
+                    }`}
                   >
-                    <Settings2 className="h-3.5 w-3.5" />
+                    {confirming ? "解散?" : <Trash2 className="h-3 w-3" />}
                   </button>
+                </div>
+              );
+            })}
+            {groups.length === 0 && (
+              <div className="px-2 py-1 text-[11px] text-[var(--fg-muted)]">还没有群聊，点「+ 建群」拉起多 Bot 协作</div>
+            )}
+          </div>
+        </div>
+
+        {/* ④ 可折叠部门树 */}
+        {bots.length === 0 ? (
+          <div className="px-3 py-5 text-center text-xs text-[var(--fg-muted)]">还没有智能体，点右上角新建</div>
+        ) : (
+          <div className="space-y-2">
+            {deptClusters.map((dept) => {
+              const collapsed = !!collapsedDepts[dept.id];
+              return (
+                <div key={dept.id}>
+                  <button
+                    type="button"
+                    onClick={() => toggleDept(dept.id)}
+                    className="flex w-full cursor-pointer items-center justify-between rounded-lg px-1.5 py-1 text-[11px] font-semibold text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--fg-primary)]"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-1">
+                      {collapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
+                      <span className="truncate">{dept.name}</span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px]">
+                      {dept.activeCount > 0 && (
+                        <span className="inline-flex items-center gap-1 text-emerald-500">
+                          {dept.activeCount}
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                        </span>
+                      )}
+                      <span>{dept.bots.length}</span>
+                    </span>
+                  </button>
+
+                  {!collapsed && (
+                    <div className="mt-0.5 space-y-0.5">
+                      {dept.bots.map((b) => {
+                        const selected = b.id === activeBotId && !activeGroupId;
+                        const isStreamingLocal = Object.values(streaming).some((d) => d.botId === b.id);
+                        const pulse = isStreamingLocal
+                          ? "working"
+                          : resolveLivingPulse(b.id, botStatuses, consents, b2bRelays);
+                        return (
+                          <div
+                            key={b.id}
+                            className={`group relative flex w-full items-center gap-1 rounded-xl border pr-1.5 transition-all ${
+                              selected
+                                ? "border-sky-400/45 bg-gradient-to-r from-sky-500/22 via-blue-500/12 to-transparent text-[var(--fg-primary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.16)]"
+                                : "border-transparent text-[var(--fg-secondary)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]/85"
+                            }`}
+                          >
+                            {selected && (
+                              <span className="pointer-events-none absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[var(--holo-cyan)] shadow-[0_0_10px_var(--holo-cyan)]" />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void selectBot(b.id)}
+                              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 px-2 py-1.5 text-left"
+                            >
+                              <BotEmblem bot={b} size="sm" pulse={pulse} />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1">
+                                  <span className="truncate text-xs font-semibold text-[var(--fg-primary)]">{b.name}</span>
+                                  {b.computer && b.computer !== "off" && (
+                                    <span title={`已挂载环境：${b.computer}`} className="shrink-0 text-[var(--fg-muted)]">
+                                      <Monitor className="h-3 w-3" />
+                                    </span>
+                                  )}
+                                  {b.untrustedTemplate && (
+                                    <span title="外部模板导入：首次用密钥需确认">
+                                      <ShieldAlert className="h-3 w-3 shrink-0 text-amber-500" />
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="truncate text-[10.5px] text-[var(--fg-muted)]">
+                                  {botStatuses[b.id]?.currentTask || b.role || "通用助手"}
+                                </div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingBotId(b.id);
+                              }}
+                              title={`配置 ${b.name}`}
+                              aria-label={`配置 ${b.name}`}
+                              className="shrink-0 cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--accent)] group-hover:opacity-100 focus-visible:opacity-100"
+                            >
+                              <Settings2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -210,120 +488,24 @@ export function BotSidebar() {
         )}
       </div>
 
-      {/* 协作群聊区 */}
-      <div className="border-t border-[var(--border-subtle)] px-2 py-2">
-        <div className="mb-1 flex items-center justify-between px-1.5">
-          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--fg-muted)]">
-            <Users className="h-3 w-3" /> 协作群聊
-          </span>
+      {/* 会话线程列表（含 FTS5 全文检索） */}
+      <div className="flex max-h-[34%] min-h-[132px] flex-col border-t border-[var(--border-subtle)]">
+        <div className="flex items-center justify-between px-3 py-1.5">
+          <span className="text-[11px] font-semibold text-[var(--fg-muted)]">{activeGroupId ? "群聊议题" : "会话线程"}</span>
           <button
             type="button"
-            disabled={bots.length < 2}
-            onClick={() => setCreatingGroup((v) => !v)}
-            className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-40"
-          >
-            + 建群
-          </button>
-        </div>
-        {creatingGroup && (
-          <form onSubmit={handleCreateGroup} className="mb-2 space-y-1.5 rounded-xl bg-[var(--bg-elevated)] p-2 text-xs">
-            <input
-              value={groupName}
-              onChange={(e) => setGroupName(e.target.value)}
-              placeholder="群名称（如：产品评审室）"
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs outline-none"
-            />
-            <div className="flex flex-wrap gap-1">
-              {bots.map((b) => {
-                const on = groupMembers.includes(b.id);
-                return (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => setGroupMembers(on ? groupMembers.filter((x) => x !== b.id) : [...groupMembers, b.id])}
-                    className={`cursor-pointer rounded-md px-1.5 py-0.5 text-[10px] ${on ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-surface)] text-[var(--fg-secondary)]"}`}
-                  >
-                    {b.name}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="flex justify-end gap-1">
-              <button type="button" onClick={() => setCreatingGroup(false)} className="cursor-pointer px-2 py-0.5 text-[11px] text-[var(--fg-muted)]">取消</button>
-              <button type="submit" disabled={!groupName.trim() || groupMembers.length < 2} className="cursor-pointer rounded-md bg-[var(--accent)] px-2 py-0.5 text-[11px] text-white disabled:opacity-40">
-                创建
-              </button>
-            </div>
-          </form>
-        )}
-        <div className="max-h-28 space-y-0.5 overflow-y-auto">
-          {groups.map((g) => {
-            const active = g.id === activeGroupId;
-            const confirming = confirmDelGroupId === g.id;
-            return (
-              <div
-                key={g.id}
-                onMouseLeave={() => { if (confirming) setConfirmDelGroupId(null); }}
-                className={`group flex w-full items-center gap-1 rounded-lg pr-1 transition-colors ${
-                  active ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]" : "text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)]"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => void selectGroup(g.id)}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center justify-between px-2.5 py-1.5 text-left text-xs"
-                >
-                  <span className="truncate"># {g.name}</span>
-                  <span className="font-mono text-[10px] text-[var(--fg-muted)]">{g.members.length}人</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={async (e) => {
-                    e.stopPropagation();
-                    if (!confirming) {
-                      setConfirmDelGroupId(g.id);
-                      return;
-                    }
-                    await getBridge()?.groups.remove(g.id);
-                    setConfirmDelGroupId(null);
-                    await refreshGroups();
-                    if (active && bots[0]) await selectBot(bots[0].id);
-                    pushToast({ tone: "info", title: `已解散群聊「${g.name}」` });
-                  }}
-                  title={confirming ? "再次点击确认解散群聊" : "解散群聊"}
-                  className={`shrink-0 cursor-pointer rounded px-1 py-0.5 text-[10px] transition-opacity ${
-                    confirming
-                      ? "bg-rose-600 text-white opacity-100"
-                      : "text-[var(--fg-muted)] opacity-0 hover:bg-rose-500/10 hover:text-rose-500 group-hover:opacity-100"
-                  }`}
-                >
-                  {confirming ? "确认?" : <Trash2 className="h-3 w-3" />}
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* 当前 Bot 会话线程 */}
-      <div className="flex min-h-0 flex-1 flex-col border-t border-[var(--border-subtle)]">
-        <div className="flex items-center justify-between px-3.5 py-2">
-          <span className="text-[11px] font-semibold text-[var(--fg-muted)]">会话线程</span>
-          <button
-            type="button"
+            disabled={!activeBotId && !activeGroupId}
             onClick={() => void newThread()}
-            disabled={!activeBotId}
-            title="新建对话"
             className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-40"
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
-            新对话
+            {activeGroupId ? "新议题" : "新对话"}
           </button>
         </div>
-        {/* 历史会话全文检索 */}
+
         {activeBotId && !activeGroupId && (
           <div className="px-2 pb-1.5">
-            <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1">
+            <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent)]/20">
               <Search className="h-3 w-3 shrink-0 text-[var(--fg-muted)]" />
               <input
                 value={searchQ}
@@ -339,6 +521,7 @@ export function BotSidebar() {
             </div>
           </div>
         )}
+
         <div className="flex-1 overflow-y-auto px-2 pb-2">
           {searchQ.trim() ? (
             <div className="space-y-1">
@@ -401,9 +584,9 @@ export function BotSidebar() {
                   <div
                     key={t.id}
                     onMouseLeave={() => { if (confirmingDel) setConfirmDelThreadId(null); }}
-                    className={`group flex w-full items-center gap-1 rounded-lg pr-1 transition-colors ${
+                    className={`group flex w-full items-center gap-1 rounded-lg pr-1 transition-all ${
                       active
-                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--fg-primary)]"
+                        ? "bg-[var(--bg-elevated)] font-medium text-[var(--fg-primary)] ring-1 ring-[var(--border-strong)]/60 shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]"
                         : "text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)]/60"
                     }`}
                   >
@@ -465,6 +648,9 @@ export function BotSidebar() {
           )}
         </div>
       </div>
+
+      {/* ⑤ 底部：连接应用快捷坞 */}
+      <ConnectedAppsDock />
     </aside>
   );
 }

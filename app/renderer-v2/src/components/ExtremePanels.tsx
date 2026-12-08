@@ -24,6 +24,8 @@ interface GovernorState {
   dryRunMode: boolean;
   requireTouchIdHighRisk: boolean;
   autoRouteFastModel: boolean;
+  seatbeltSandbox: boolean;
+  autoSnapshotBeforeShell: boolean;
 }
 
 interface WsSnap {
@@ -39,6 +41,7 @@ export function ExtremeGovernancePanel() {
   const pushToast = useAppStore((s) => s.pushToast);
   const [gov, setGov] = useState<GovernorState | null>(null);
   const [touchIdAvail, setTouchIdAvail] = useState(false);
+  const [seatbeltAvail, setSeatbeltAvail] = useState(false);
   const [ftsStats, setFtsStats] = useState<{ backend: string; indexedDocs: number; dbBytes: number } | null>(null);
   const [snaps, setSnaps] = useState<WsSnap[]>([]);
   const [dailyInput, setDailyInput] = useState("0");
@@ -51,19 +54,21 @@ export function ExtremeGovernancePanel() {
   const load = async () => {
     const api = getBridge();
     if (!api) return;
-    const [g, tid, fts, sl, usg] = await Promise.all([
+    const [g, tid, sb, fts, sl, usg] = await Promise.all([
       api.extreme.governorGet().catch(() => null),
       api.extreme.touchIdStatus().catch(() => ({ available: false })),
+      api.extreme.seatbeltStatus?.().catch(() => ({ available: false })) ?? Promise.resolve({ available: false }),
       api.extreme.searchStats().catch(() => null),
       api.extreme.snapshotList().catch(() => []),
       api.usage?.summary?.().catch(() => null),
     ]);
     if (g) {
-      setGov(g);
+      setGov(g as GovernorState);
       setDailyInput(String(g.maxDailyTokens || 0));
       setTurnsInput(String(g.maxSessionTurns || 0));
     }
     setTouchIdAvail(!!tid?.available);
+    setSeatbeltAvail(!!sb?.available);
     setFtsStats(fts);
     setSnaps(sl ?? []);
     if (usg && typeof usg === "object" && (usg as any).today) {
@@ -115,7 +120,7 @@ export function ExtremeGovernancePanel() {
               <Plane className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
               <div>
                 <div className="font-semibold text-[var(--fg-primary)]">隐私飞行模式 (Air-Gap)</div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">强制走本机模型，禁用外网检索与出站</div>
+                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">仅本机模型 + 拦截外网/云端工具 + 强制断网 Seatbelt 沙箱</div>
               </div>
             </div>
             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${gov.airGapMode ? "bg-emerald-600 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
@@ -193,6 +198,49 @@ export function ExtremeGovernancePanel() {
             </div>
             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${gov.requireTouchIdHighRisk ? "bg-violet-600 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
               {gov.requireTouchIdHighRisk ? "已开启" : "关闭"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!seatbeltAvail && !gov.seatbeltSandbox}
+            onClick={() => void updateGov({ seatbeltSandbox: !gov.seatbeltSandbox }, !gov.seatbeltSandbox ? "已开启 Seatbelt 物理沙箱（bash.run 将通过 sandbox-exec 执行）" : "已关闭 Seatbelt 物理沙箱")}
+            className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
+              gov.seatbeltSandbox || gov.airGapMode ? "border-emerald-500/45 bg-[var(--emerald-soft)]" : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              <Shield className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+              <div>
+                <div className="font-semibold text-[var(--fg-primary)]">Seatbelt 物理沙箱 (sandbox-exec)</div>
+                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
+                  {seatbeltAvail
+                    ? gov.airGapMode ? "飞行模式已强制启用（含断网隔离）" : "限制 Shell 仅可写工作区，禁读 ~/.ssh / ~/.aws 等凭证"
+                    : "当前系统不支持 /usr/bin/sandbox-exec"}
+                </div>
+              </div>
+            </div>
+            <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${gov.seatbeltSandbox || gov.airGapMode ? "bg-emerald-600 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
+              {gov.airGapMode ? "强制开启" : gov.seatbeltSandbox ? "已开启" : "关闭"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void updateGov({ autoSnapshotBeforeShell: !gov.autoSnapshotBeforeShell }, !gov.autoSnapshotBeforeShell ? "已开启 Shell/CLI 前自动 APFS 快照" : "已关闭自动 APFS 快照")}
+            className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors ${
+              gov.autoSnapshotBeforeShell ? "border-sky-500/45 bg-sky-500/10" : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              <Camera className="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
+              <div>
+                <div className="font-semibold text-[var(--fg-primary)]">Shell 前自动 APFS 快照</div>
+                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">每轮执行 bash.run / cli.agent 前自动拍工作区 CoW 快照</div>
+              </div>
+            </div>
+            <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${gov.autoSnapshotBeforeShell ? "bg-sky-600 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
+              {gov.autoSnapshotBeforeShell ? "已开启" : "关闭"}
             </span>
           </button>
         </div>

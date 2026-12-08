@@ -21,9 +21,11 @@ import { SqliteSearchIndex, createDataSafetyBackup } from "../../core/sqlite-ind
 import { DurableRunJournal } from "../../core/run-journal";
 import { BudgetGovernor, type GovernorConfig } from "../../core/budget-governor";
 import { DlpGuard } from "../../core/dlp-guard";
+import { DryRunStage } from "../../core/dry-run-stage";
 import {
   buildSeatbeltProfile,
   captureWorkspaceSnapshot,
+  isSeatbeltAvailable,
   listWorkspaceSnapshots,
   restoreWorkspaceSnapshot,
 } from "../../core/os-sandbox";
@@ -39,6 +41,8 @@ export interface ExtremeIpcDeps {
   secrets: SecretStore;
   checkpoints: FileCheckpointStore;
   governor?: BudgetGovernor;
+  dlp?: DlpGuard;
+  dryRunStage?: DryRunStage;
   getRuntime: () => BotRuntime;
   dispatchIssue: (id: string, extra?: string) => Promise<{ ok: boolean; sessionId?: string; error?: string }>;
   getInspectorEvents: (sessionId: string) => unknown[];
@@ -52,7 +56,8 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
   const sqliteIndex = new SqliteSearchIndex(home);
   const runJournal = new DurableRunJournal(home);
   const governor = deps.governor ?? new BudgetGovernor(home);
-  const dlp = new DlpGuard();
+  const dlp = deps.dlp ?? new DlpGuard();
+  const dryRunStage = deps.dryRunStage ?? new DryRunStage();
   const selfEvolve = new SelfEvolveLoop(home);
   const wsSnapRoot = join(home, "ws-snapshots");
   const detachedWins = new Map<string, BrowserWindow>();
@@ -68,6 +73,20 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
     } catch { /* ignore */ }
   };
   syncDlpSecrets();
+
+  // 启动后异步增量回填既有会话到 FTS5，避免历史消息搜不到
+  if (sqliteIndex.available) {
+    setTimeout(() => {
+      try {
+        sqliteIndex.backfillFromStore(store, (c) => contentText(c as any));
+      } catch { /* ignore */ }
+    }, 300);
+  }
+
+  // 会话删除时同步清理 FTS5 索引
+  store.onSessionDeleted((sid) => {
+    try { sqliteIndex.deleteSession(sid); } catch { /* ignore */ }
+  });
 
   // 新消息落盘时实时写入 SQLite FTS5 索引
   store.onMessageAdded((m) => {
@@ -191,8 +210,40 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
   ipcMain.handle("extreme:snapshotList", () => listWorkspaceSnapshots(wsSnapRoot));
   ipcMain.handle("extreme:snapshotRestore", (_e, snapshotId: string) =>
     restoreWorkspaceSnapshot(wsSnapRoot, String(snapshotId || "")));
+  ipcMain.handle("extreme:seatbeltStatus", () => ({
+    available: isSeatbeltAvailable(),
+    platform: process.platform,
+  }));
   ipcMain.handle("extreme:seatbeltPreview", (_e, workspaceDir: string, allowNetwork = true) =>
     buildSeatbeltProfile({ workspaceDir: String(workspaceDir || home), allowNetwork: !!allowNetwork }));
+  ipcMain.handle("extreme:dryRunList", (_e, sessionId?: string) =>
+    dryRunStage.list(sessionId ? String(sessionId) : undefined));
+  ipcMain.handle("extreme:dryRunReject", (_e, id: string) => {
+    const item = dryRunStage.reject(String(id || ""));
+    if (item) sendUi("dryrun:changed", { sessionId: item.sessionId });
+    return { ok: !!item, item };
+  });
+  ipcMain.handle("extreme:dryRunClear", (_e, sessionId?: string) => {
+    dryRunStage.clear(sessionId ? String(sessionId) : undefined);
+    sendUi("dryrun:changed", { sessionId: sessionId || null });
+    return { ok: true };
+  });
+  ipcMain.handle("extreme:dryRunApprove", async (_e, id: string) => {
+    const item = dryRunStage.get(String(id || ""));
+    if (!item) return { ok: false, error: "找不到该影子演练提案" };
+    if (item.status !== "pending") return { ok: false, error: `该提案当前状态为 ${item.status}，无法重复执行` };
+    const bot = store.getBot(item.botId);
+    if (!bot) return { ok: false, error: "找不到对应智能体" };
+    try {
+      const outcome = await getRuntime().executeApprovedDryRun(bot, item);
+      dryRunStage.markApplied(item.id, outcome.output);
+      sendUi("dryrun:changed", { sessionId: item.sessionId });
+      sendUi("app:changed", "checkpoints");
+      return { ok: !outcome.output.startsWith("❌"), output: outcome.output, item };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
   ipcMain.handle("extreme:dlpScrub", (_e, text: string) => {
     syncDlpSecrets();
     return dlp.scrub(String(text ?? ""));
@@ -213,10 +264,17 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
     }
   });
 
-  ipcMain.handle("extreme:tearOffStage", (_e, mode: "diffs" | "timeline" | "artifact" | "board") => {
+  ipcMain.handle("extreme:tearOffStage", (_e, mode: "diffs" | "timeline" | "artifact" | "board", ctx?: { botId?: string; sessionId?: string }) => {
     const safeMode = ["diffs", "timeline", "artifact", "board"].includes(mode) ? mode : "diffs";
+    const query: Record<string, string> = { detached: safeMode };
+    if (ctx?.botId) query.botId = String(ctx.botId);
+    if (ctx?.sessionId) query.sessionId = String(ctx.sessionId);
     const existing = detachedWins.get(safeMode);
     if (existing && !existing.isDestroyed()) {
+      if (ctx?.sessionId || ctx?.botId) {
+        const entry = join(distDir, "renderer-v2", "index.html");
+        void existing.loadFile(entry, { query });
+      }
       existing.focus();
       return { ok: true, reused: true };
     }
@@ -229,14 +287,14 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
       title: `Harness Bot · ${safeMode === "board" ? "任务看板" : safeMode === "diffs" ? "Diff 审阅舞台" : safeMode === "timeline" ? "行动时间轴" : "Artifact 画布"}`,
       backgroundColor: isDark ? "#0a0b0e" : "#f6f5f1",
       webPreferences: {
-        preload: join(distDir, "preload.js"),
+        preload: join(distDir, "preload.cjs"),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
       },
     });
     const entry = join(distDir, "renderer-v2", "index.html");
-    void win.loadFile(entry, { query: { detached: safeMode } });
+    void win.loadFile(entry, { query });
     detachedWins.set(safeMode, win);
     win.on("closed", () => detachedWins.delete(safeMode));
     return { ok: true, reused: false };
@@ -282,5 +340,5 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
   ipcMain.handle("extreme:localMcpSetEnabled", (_e, enabled: boolean, port?: number) => localMcp.setEnabled(!!enabled, port));
   ipcMain.handle("extreme:localMcpRotateToken", () => localMcp.rotateToken());
 
-  return { sqliteIndex, runJournal, governor, dlp, selfEvolve, localMcp };
+  return { sqliteIndex, runJournal, governor, dlp, dryRunStage, selfEvolve, localMcp, syncDlpSecrets };
 }

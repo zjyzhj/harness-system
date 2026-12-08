@@ -10,7 +10,11 @@ import { FileCheckpointStore } from "../core/file-checkpoint";
 import { LocalKnowledgeBase } from "../core/local-rag";
 import { IssueBoard } from "../core/issue-board";
 import { BudgetGovernor } from "../core/budget-governor";
+import { DlpGuard } from "../core/dlp-guard";
+import { DryRunStage } from "../core/dry-run-stage";
+import { captureWorkspaceSnapshot } from "../core/os-sandbox";
 import { registerPowerToolsIpc } from "./host/channels-kb-ipc";
+import { registerIntegrationsAndPipelinesIpc } from "./host/integrations-ipc";
 import { registerQuickBarHost } from "./host/quickbar-host";
 import { registerBrowserCodingIpc } from "./host/browser-coding-ipc";
 import { registerConnectIpc } from "./host/connect-ipc";
@@ -53,6 +57,7 @@ import { Scheduler } from "../core/scheduler";
 import { GroupRegistry } from "../core/group-registry";
 import { FileLogger } from "../core/logger";
 import { SCHEMA_VERSION, ensureSchema } from "../core/schema";
+import { DelegationIsolationHub } from "../core/delegation-isolation";
 import { ProactiveEngine, collectSignals } from "../core/proactive";
 import { GatewayServer } from "../core/gateway-server";
 import {
@@ -97,6 +102,17 @@ import { codingCliIdentity, resolveAppIdentity, type AppIdentity } from "../core
 import { formatObserveText, observeDiskAsync, observeFrontmostAsync, observeProcessesAsync, observeSystem, type ProcessHit } from "../core/system-observe";
 import { listInstalledApps, readBotWatch, watchKeywords, writeBotWatch, type BotSystemWatch } from "../core/system-watch";
 import { CliAgentPathError, resolveAgentCwd } from "../core/cli-agent";
+import {
+  applyCodingCliPrefs,
+  getCodingAgent,
+  getCodingCliPrefs,
+  invalidateCodingAgentsCache,
+  probeCodingAgents,
+  testSingleCodingAgent,
+  type CodingCliOverride,
+  type CodingCliPrefs,
+  type CustomCodingCliSpec,
+} from "../core/coding-agents";
 import { AuditLog } from "../core/audit-log";
 import { SystemAccess } from "../core/system-access";
 import { BotRuntime } from "../core/bot-runtime";
@@ -185,8 +201,10 @@ if (!EVAL_MODE && !app.requestSingleInstanceLock()) {
   app.quit();
   process.exit(0);
 }
-/** 最近一条带会话的系统通知：osascript 兜底点不了 onClick，靠 activate 打开主面板 */
+/** 最近一条 osascript 降级系统通知（带短有效期）：osascript 点不了 onClick，靠短期内 activate 打开对应会话；超时失效以免误劫持普通 Dock 点击 */
 let pendingNotifySession: string | null = null;
+let pendingNotifyExpiresAt = 0;
+const PENDING_NOTIFY_TTL_MS = 90_000;
 /** 入站投递（whenReady 里挂上；网关 / 云轮询共用） */
 let deliverInboundWebhook: ((task: ScheduledTask, parsed: ReturnType<typeof parseInboundWebhookBody>) => Promise<void>) | null = null;
 type InboundJob = {
@@ -199,8 +217,11 @@ type InboundJob = {
 let enqueueInboundJob: ((job: InboundJob) => void) | null = null;
 
 function focusMainPanel(sessionId?: string | null) {
-  const sid = sessionId ?? pendingNotifySession;
-  if (sid) pendingNotifySession = null;
+  const validPending =
+    pendingNotifySession && Date.now() < pendingNotifyExpiresAt ? pendingNotifySession : null;
+  const sid = sessionId ?? validPending;
+  pendingNotifySession = null;
+  pendingNotifyExpiresAt = 0;
   if (!mainWin || mainWin.isDestroyed()) {
     createMainWindow();
     if (sid) mainWin?.webContents.once("did-finish-load", () => mainWin?.webContents.send("window:open-session", sid));
@@ -250,7 +271,7 @@ const persona = new PersonaGenerator(store, assetsDir);
 
 const system = new SystemKit({
   allowedRoot: join(home, "workspace"),
-  notify: (p) => deliverNotification({ title: p.title, body: p.body }),
+  notify: (p) => deliverNotification({ title: p.title, body: p.body, sessionId: p.sessionId }),
   clipboardWrite: (t) => clipboard.writeText(t),
   clipboardRead: () => clipboard.readText(),
 });
@@ -279,6 +300,8 @@ bus.setGroups(groups);
 /** 本机 HTTP 网关（例行入站）；Connect 设置页可热启停 */
 type GatewayCfg = { port?: number; token?: string; host?: string; allowRemote?: boolean; requireHmac?: boolean };
 let gatewayServer: GatewayServer | null = null;
+let channelBridgesRef: import("../core/channel-bridge").ChannelBridgeManager | null = null;
+let eventPipelinesRef: import("../core/event-pipelines").EventPipelineManager | null = null;
 const readGatewayCfg = (): GatewayCfg | undefined =>
   (store.readConfig() as { gateway?: GatewayCfg }).gateway;
 function maskToken(tok: string): string {
@@ -386,10 +409,18 @@ async function startGatewayFromConfig(): Promise<{ ok: boolean; error?: string; 
       priority: parsed.priority,
     };
   };
+  server.onPipelineWebhook = async (token, body) => {
+    if (!eventPipelinesRef) return { ok: false, error: "pipelines not ready" };
+    return eventPipelinesRef.triggerByWebhook(token, body);
+  };
+  server.onChannelInbound = async (channelId, body) => {
+    if (!channelBridgesRef) return { ok: false, error: "channels not ready" };
+    return channelBridgesRef.handleGatewayInbound(channelId, body);
+  };
   try {
     const port = await server.start();
     gatewayServer = server;
-    console.log(`[harness] 网关已启动 ${host}:${port} 🕸（例行 POST /routines/:token）`);
+    console.log(`[harness] 网关已启动 ${host}:${port} 🕸（例行 POST /routines/:token · 流水线 /pipelines/:token · 渠道 /channels/:id/inbound）`);
     return { ok: true, info: gatewaySnapshot() };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -469,6 +500,11 @@ const executor = new ToolExecutor({
 }, system, memory);
 const mcp = new McpClient(loadMcpServers());
 const statuses = new Map<string, AgentStatus>();
+// 启动时加载用户持久化的 Coding CLI 偏好（默认引擎、路径覆盖、附加参数、自定义 CLI）
+try {
+  const savedCliPrefs = store.readConfig().codingCliPrefs as CodingCliPrefs | undefined;
+  if (savedCliPrefs) applyCodingCliPrefs(savedCliPrefs);
+} catch { /* ignore */ }
 {
   // 状态变化实时推给面板（侧栏「正在处理」提示）
   const rawSet = statuses.set.bind(statuses);
@@ -989,12 +1025,26 @@ const localDesktop = new LocalLinuxDesktopBackend({ home, resources: resourceLoc
 const desktopRouter = new DesktopRouter(hostDesktop, localDesktop);
 const issueBoard = new IssueBoard(home);
 const budgetGovernor = new BudgetGovernor(home);
+const dlpGuard = new DlpGuard();
+const dryRunStage = new DryRunStage();
+const wsSnapRootMain = join(home, "ws-snapshots");
+// 启动时清理历史崩溃/强制退出残留的 partial=true 僵尸草稿标记，防止 UI 永久转圈
+try { store.clearStalePartialMessages(); } catch { /* ignore */ }
 let dispatchIssueFn: ((id: string) => void) | null = null;
 const runtime: BotRuntime = new BotRuntime({
   store, providers, memory, skills, system, systemAccess, executor, offline: new OfflinePersona(), mcp, mcpManage, askBot, tasks: scheduler, notifyCheck,
   groups, secrets, env, workspaceRoot: workspace, harnessHome: home, demo: demoSkills, vault, connectors, logins, codingThreads, codingPresence, browserPresence, hostLock, knowledgeBase,
   issues: issueBoard,
   governor: budgetGovernor,
+  dlp: dlpGuard,
+  dryRunStage,
+  onDryRunStaged: (item) => {
+    sendUi("dryrun:changed", { sessionId: item.sessionId, item });
+  },
+  onAutoSnapshot: async (workspaceDir, label) => {
+    const res = await captureWorkspaceSnapshot(workspaceDir, wsSnapRootMain, label);
+    if (res.ok) sendUi("app:changed", "snapshots");
+  },
   getTodayTokens: () => {
     const t = usage.summary().today;
     return Object.values(t ?? {}).reduce((sum, row) => sum + (row.input || 0) + (row.output || 0), 0);
@@ -1107,6 +1157,7 @@ consent.threadMode = (botId) => {
   return store.getSession(sid)?.permissionMode ?? null;
 };
 const pendingConsent = new Map<string, (d: ConsentDecision) => void>();
+const pendingConsentRisk = new Map<string, { strong: boolean; capLabel: string }>();
 /** G12：未决同意的展示元数据（收件箱） */
 const pendingConsentMeta = new Map<string, InboxConsentSource>();
 /** G12-O：口头批准的同意卡 id */
@@ -1149,9 +1200,27 @@ const flushConsentNotes = (sid: string) => {
   }
 };
 const sendUi = (channel: string, payload: unknown) => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(channel, payload); };
-ipcMain.handle("consent:respond", (_e, id: string, decision: ConsentDecision, meta?: { viaVoice?: boolean }) => {
+ipcMain.handle("consent:respond", async (_e, id: string, decision: ConsentDecision, meta?: { viaVoice?: boolean }) => {
+  const risk = pendingConsentRisk.get(id);
+  // 主进程强制生物审批卡口：任何高风险授权（不限于某一个前端按钮，含总控/快问条/外部调用）在开启 Touch ID 策略时必须先通过本机指纹校验
+  if (
+    decision !== "deny" &&
+    risk?.strong &&
+    budgetGovernor.get().requireTouchIdHighRisk &&
+    process.platform === "darwin" &&
+    typeof systemPreferences.canPromptTouchID === "function" &&
+    systemPreferences.canPromptTouchID()
+  ) {
+    try {
+      await systemPreferences.promptTouchID(`批准高风险操作：${risk.capLabel || "敏感权限"}`);
+    } catch (err) {
+      audit.append({ botId: "user", cap: "touchid", action: "consent:respond", args: id, granted: false, ok: false, detail: err instanceof Error ? err.message : "Touch ID 验证取消" });
+      return { ok: false, error: "Touch ID 验证未通过，已取消授权" };
+    }
+  }
   if (meta?.viaVoice) voiceConsentIds.add(id);
   pendingConsent.get(id)?.(decision);
+  return { ok: true };
 });
 ipcMain.handle("consent:parseSpoken", (_e, text: string) => parseSpokenConsent(String(text ?? "")));
 const hydrateInspectorFromStore = (sid: string) => {
@@ -1306,6 +1375,7 @@ ipcMain.handle("call:summary", (_e, input: {
 const isB2bSession = (sid: string) => sid.startsWith("b2b-");
 /** 同一 b2b 会话串行：并行 handleStream 会抢同一 live 草稿，正文拼成两遍、偶发整轮失败 */
 const b2bChain = new Map<string, Promise<unknown>>();
+const delegationHub = new DelegationIsolationHub();
 
 async function askBot(from: Bot, target: string, message: string, depth: number, parentSessionId?: string, signal?: AbortSignal, callChain?: string[]): Promise<string> {
   const all = store.listBots().filter((b) => b.id !== from.id);
@@ -1366,41 +1436,73 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
     if (parentActive) activeSession.set(to.id, parentActive);
     trail(sentNote, "sent");
     const t0 = Date.now();
+    // M4 非破坏性委派隔离：子 Bot 持有独立 AbortController，父会话纠偏/软停绝不误杀进行中的子任务
+    const childIso = delegationHub.register({
+      runId: trailRunId,
+      parentSessionId: parentActive,
+      fromBotId: from.id,
+      toBotId: to.id,
+      toBotName: to.name,
+      preview: message,
+      timeoutMs: 120_000,
+    });
     try {
-      const parentSig = signal ?? (parentSessionId ? inflight.get(parentSessionId)?.signal : undefined);
-      const timeoutSig = AbortSignal.timeout(120_000);
-      const askSignal = parentSig ? AbortSignal.any([parentSig, timeoutSig]) : timeoutSig;
       const r = await runtime.handleStream(
         { bot: to, from: from.id, text: message, sessionId: sid, history: store.listMessages(sid).slice(-80) },
         {
           depth,
           callChain: callChain ? [...callChain, to.id] : [from.id, to.id],
           extraSystem: instructionsFor(parentActive),
-          signal: askSignal,
+          signal: childIso.signal,
           onBlock: (block) => {
             if (parentSessionId && mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("chat:b2b", { parentSessionId, botId: to.id, block });
           },
         },
       );
-      if (parentSig?.aborted) {
+      if (childIso.controller.signal.aborted) {
         trail(`${to.name} 已取消`, "cancelled");
+        if (trailSid && !inflight.has(trailSid)) {
+          sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId });
+        }
         return `${to.name} 回复：（已取消）`;
       }
-      if (timeoutSig.aborted) {
+      if (childIso.signal.aborted) {
         trail(`${to.name} 超时未返回`, "failed");
+        if (trailSid && !inflight.has(trailSid)) {
+          sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId });
+        }
         return `❌ 询问 ${to.name} 超时（>120s），请拆小任务或稍后重试`;
       }
       const ms = Date.now() - t0;
       const durText = ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
       trail(`${to.name} 回复了（${durText}）`, "replied");
+      // 若父会话已被用户「仅停主控」提前结束，存活子 Bot 完成后主动将结果回传写入父会话并通知前端刷新
+      if (trailSid && !inflight.has(trailSid) && r.text.trim()) {
+        const delivered = store.addMessage({
+          sessionId: trailSid,
+          from: to.id,
+          to: "user",
+          role: "assistant",
+          content: [{ type: "text", text: `**${to.name}（独立委派已完成回传 · ${durText}）**\n\n${r.text.trim()}` }],
+          kind: "chat",
+          createdAt: Date.now(),
+          meta: { isolatedDelegation: { fromBotId: to.id, viaBotId: from.id, runId: trailRunId } },
+        });
+        sendUi("messages:new", { sessionId: trailSid, from: to.id, to: "user", id: delivered.id });
+        sendUi("threads:changed", { botId: from.id });
+      }
       pushPetEvent(to.id, { type: "reply", text: r.text.slice(0, 120) });
       return `${to.name} 回复：${r.text}`;
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
       if (/abort|取消|停止/i.test(err)) trail(`${to.name} 已取消`, "cancelled");
       else trail(`${to.name} 失败：${err.slice(0, 120)}`, "failed");
+      if (trailSid && !inflight.has(trailSid)) {
+        sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId });
+      }
       throw e;
     } finally {
+      childIso.cleanup();
       if (parentActive && activeSession.get(to.id) === parentActive) activeSession.delete(to.id);
       statuses.set(to.id, { botId: to.id, state: "idle", lastRunAt: Date.now() });
     }
@@ -1990,11 +2092,21 @@ store.onMessageAdded((m) => {
  * 也常报 UNErrorDomain 1 —— 再降级 osascript `display notification`（本机已验证可用）。
  * blocked 持久化；notifyMuted = 用户点「不再提醒」。
  */
-let notifyState: "unknown" | "ok" | "blocked" = store.readConfig().notifyBlocked ? "blocked" : "unknown";
-let notifyMuted = !!store.readConfig().notifyMuted;
+const initNotifyCfg = store.readConfig();
+let notifyState: "unknown" | "ok" | "blocked" = initNotifyCfg.notifyBlocked
+  ? "blocked"
+  : initNotifyCfg.notifyOk
+  ? "ok"
+  : "unknown";
+let notifyMuted = !!initNotifyCfg.notifyMuted;
 let notifyProbePending = notifyState === "blocked" && !notifyMuted;
 let notifyProbeInflight: Promise<"ok" | "blocked" | "unknown"> | null = null;
 let notifyProbedThisSession = false;
+/** Electron UNNotification 在本进程已成功展示过一次（用于区分专注/勿扰静默入通知中心与未授权卡死，避免勿扰时再发 osascript 造成双份通知） */
+let electronNotifyProven = false;
+/** 保活尚未关闭/点击的 Notification 实例，防止 V8 GC 回收后横幅点击 onClick 失效 */
+const activeNotifications = new Set<Electron.Notification>();
+const ACTIVE_NOTIFICATION_CAP = 32;
 const notifyAppLabel = () => (app.isPackaged ? "harness-bot" : "Electron");
 function pushNotifyUi(reason?: string) {
   sendUi("notify:state", { state: notifyState, reason, muted: notifyMuted, appLabel: notifyAppLabel() });
@@ -2009,7 +2121,11 @@ function setNotifyState(next: "ok" | "blocked", reason?: string) {
     return;
   }
   notifyState = next;
-  store.writeConfig({ ...store.readConfig(), notifyBlocked: next === "blocked" });
+  store.writeConfig({
+    ...store.readConfig(),
+    notifyBlocked: next === "blocked",
+    notifyOk: next === "ok",
+  });
   pushNotifyUi(reason);
 }
 
@@ -2044,17 +2160,37 @@ function showElectronNotification(opts: { title: string; body: string; silent?: 
   return new Promise((resolve) => {
     if (!Notification.isSupported()) return resolve(false);
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const done = (ok: boolean, reason?: string) => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
       console.log(`[notify] electron ${ok ? "ok" : "failed"}${reason ? `：${reason}` : ""}`);
       resolve(ok);
     };
     try {
       const n = new Notification({ title: opts.title, body: opts.body, silent: !!opts.silent });
-      if (opts.onClick) n.on("click", opts.onClick);
-      n.once("show", () => done(true));
+      if (activeNotifications.size >= ACTIVE_NOTIFICATION_CAP) {
+        const oldest = activeNotifications.values().next().value;
+        if (oldest) activeNotifications.delete(oldest);
+      }
+      activeNotifications.add(n);
+      const release = () => { activeNotifications.delete(n); };
+      n.once("close", release);
+      if (opts.onClick) {
+        n.on("click", () => {
+          release();
+          opts.onClick?.();
+        });
+      } else {
+        n.once("click", release);
+      }
+      n.once("show", () => {
+        electronNotifyProven = true;
+        done(true);
+      });
       n.once("failed", (_e, err) => {
+        release();
         const msg = String(err ?? "");
         if (/UNErrorDomain/i.test(msg) && !app.isPackaged) {
           console.log("[notify] 开发态 Electron 未正确签名（linker-signed）。跑 bun run sign:electron 后重启；点通知才能进会话。");
@@ -2062,8 +2198,11 @@ function showElectronNotification(opts: { title: string; body: string; silent?: 
         done(false, msg);
       });
       n.show();
-      // 开发态常既不 show 也不 failed；超时后走 osascript 兜底，不要误报成功
-      setTimeout(() => done(false, "超时未回调"), 2000);
+      // 若本进程已证明 UNNotification 可用，2 秒无 show 也无 failed 通常是专注/勿扰模式静默入通知中心，不再补发 osascript 以免双份通知
+      timer = setTimeout(() => {
+        if (electronNotifyProven) done(true, "已投递通知中心（横幅可能受专注模式抑制）");
+        else done(false, "超时未回调");
+      }, 2000);
     } catch (e) {
       done(false, e instanceof Error ? e.message : String(e));
     }
@@ -2087,7 +2226,6 @@ async function deliverNotification(opts: {
   sessionId?: string | null;
   updateState?: boolean;
 }): Promise<boolean> {
-  if (opts.sessionId) pendingNotifySession = opts.sessionId;
   const update = opts.updateState !== false;
   const click = opts.onClick ?? (opts.sessionId ? () => focusMainPanel(opts.sessionId) : undefined);
   const title = notifyTitle(opts.title);
@@ -2097,13 +2235,19 @@ async function deliverNotification(opts: {
     ok = await notifyOsascript(title, opts.body);
     viaOsascript = ok;
   }
-  // G14 S40：osascript 点不了横幅 → 主窗内可点条，落点与 Notification onClick 相同
-  if (viaOsascript && click) {
-    sendUi("notify:chip", {
-      title,
-      body: opts.body,
-      sessionId: opts.sessionId ?? pendingNotifySession,
-    });
+  // G14 S40：仅 osascript 兜底点不了原生横幅时记录短期 pendingNotifySession + 推主窗内可点条
+  if (viaOsascript) {
+    if (opts.sessionId) {
+      pendingNotifySession = opts.sessionId;
+      pendingNotifyExpiresAt = Date.now() + PENDING_NOTIFY_TTL_MS;
+    }
+    if (click) {
+      sendUi("notify:chip", {
+        title,
+        body: opts.body,
+        sessionId: opts.sessionId ?? null,
+      });
+    }
   }
   if (update) setNotifyState(ok ? "ok" : "blocked", ok ? undefined : "Electron 与系统通知均失败");
   return ok;
@@ -2147,9 +2291,9 @@ const lastNotified = new Map<string, number>();
 function notifyReply(m: import("../core/types").ChatMessage) {
   if (m.meta?.partial) return;
   if (m.role !== "assistant" || m.kind === "bot-to-bot" || m.kind === "event" || isB2bSession(m.sessionId) || m.sessionId.startsWith("group-")) return;
-  // 定时提醒到点：窗口在前台也要弹
+  // 定时提醒到点：窗口在前台也要弹，且不受普通回复 4s 节流拦截（同一分钟多条闹钟都能送达）
   if (!m.meta?.scheduled && mainWin && !mainWin.isDestroyed() && mainWin.isFocused()) return;
-  if (Date.now() - (lastNotified.get(m.sessionId) ?? 0) < 4000) return;
+  if (!m.meta?.scheduled && Date.now() - (lastNotified.get(m.sessionId) ?? 0) < 4000) return;
   lastNotified.set(m.sessionId, Date.now());
   const bot = store.getBot(m.from);
   const body = contentText(m.content).replace(/```tool[\s\S]*?```/g, "").replace(/\s+/g, " ").trim().slice(0, 90) || "发来了新内容";
@@ -2991,6 +3135,7 @@ app.whenReady().then(() => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         pendingConsent.delete(id);
+        pendingConsentRisk.delete(id);
         pendingConsentMeta.delete(id);
         resolve(d);
       };
@@ -2998,6 +3143,7 @@ app.whenReady().then(() => {
       const onAbort = () => done("deny");
       signal?.addEventListener("abort", onAbort);
       pendingConsent.set(id, done);
+      pendingConsentRisk.set(id, { strong: Boolean(req.requiresStrongConsent || req.onceOnly), capLabel });
       pendingConsentMeta.set(id, {
         id, botId: req.botId, botName: name, sessionId, description: req.description, capLabel, at: Date.now(),
       });
@@ -3008,6 +3154,16 @@ app.whenReady().then(() => {
         sessionId,
       });
       refreshInboxBadge();
+      if (!mainWin || mainWin.isDestroyed() || !mainWin.isFocused()) {
+        attention();
+        const preview = String(req.description || req.command || "").replace(/\s+/g, " ").trim().slice(0, 100);
+        void deliverNotification({
+          title: `${name} · 等你审批`,
+          body: preview ? `${capLabel}：${preview}` : `请求授权：${capLabel}`,
+          sessionId,
+          onClick: () => (sessionId ? focusMainPanel(sessionId) : openWaitingFromShell()),
+        });
+      }
     });
     if (sessionId && inflight.has(sessionId)) threadGate.tryBegin(req.botId, sessionId, "running");
     else if (sessionId) threadGate.end(sessionId);
@@ -3472,6 +3628,13 @@ app.whenReady().then(() => {
         });
         attention();
         refreshInboxBadge();
+        if (!mainWin || mainWin.isDestroyed() || !mainWin.isFocused()) {
+          void deliverNotification({
+            title: `${bot.name} · 例行失败`,
+            body: `「${task.name}」${err.replace(/\s+/g, " ").trim().slice(0, 100)}`,
+            sessionId: replySid,
+          });
+        }
         pushPetEvent(task.botId, { type: "task-error", title: task.name, text: err.slice(0, 120), sessionId: replySid });
       });
       throw e;
@@ -3480,13 +3643,34 @@ app.whenReady().then(() => {
   scheduler.onAlarm = (task) => {
     const bot = store.getBot(task.botId);
     if (!bot) return;
-    // 要执行 prompt 的任务由 onRun 发结果，这里不重复弹
-    if (!task.runPrompt) void system.notify(`⏰ ${bot.name} 提醒`, task.name);
     pushPetEvent(task.botId, {
       type: "alarm",
       title: task.name,
       text: task.prompt ?? "时间到啦！⏰",
       sessionId: task.sessionId,
+    });
+  };
+  scheduler.onReminder = (task) => {
+    const bot = store.getBot(task.botId);
+    if (!bot) return;
+    const replySid = resolveRoutineTranscript(task);
+    const detail = task.prompt && task.prompt.trim() && task.prompt.trim() !== task.name.trim()
+      ? `⏰ 提醒：${task.name}\n${task.prompt.trim()}`
+      : `⏰ 提醒：${task.name}`;
+    whenSessionIdle(replySid, () => {
+      // 写入可见单聊后由 store.onMessageAdded → notifyReply 自动投递系统通知（附带 sessionId 落点）；通知被拦截时聊天内也可见
+      store.addMessage({
+        sessionId: replySid,
+        from: bot.id,
+        to: "user",
+        role: "assistant",
+        content: [{ type: "text", text: detail }],
+        kind: "chat",
+        createdAt: Date.now(),
+        meta: { scheduled: task.name },
+      });
+      attention();
+      refreshInboxBadge();
     });
   };
   // 创建 / 删除 / 到期自动删 后刷新右栏定时任务列表
@@ -4060,11 +4244,13 @@ async function handleSendStream(_e: Electron.IpcMainInvokeEvent, botId: string, 
   const projectId = opts?.projectId !== undefined ? opts.projectId : store.getSession(sid)?.projectId ?? null;
   const text = typeof content === "string" ? content : (content.filter((b) => b.type === "text").map((b) => (b as any).text ?? "").join(""));
   statuses.set(botId, { botId, state: "running", lastRunAt: Date.now(), currentTask: text.slice(0, 60), sessionId: sid });
+  const jRun = extremeRunJournal?.startRun({ kind: "chat", botId, sessionId: sid, prompt: text }) ?? null;
   const push = (b: import("../core/types").ContentBlock) => {
     if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("chat:stream", { ...b, sessionId: sid, botId });
     const qb = quickBarHost.getWindow();
     if (qb && !qb.isDestroyed()) qb.webContents.send("chat:stream", { ...b, sessionId: sid, botId });
     if (b.type === "tool_call") {
+      if (jRun) extremeRunJournal?.recordStep(jRun.runId, { phase: "tool", tool: b.tool });
       const ev = runInspector.fromToolBlock(sid, botId, b);
       if (ev) sendUi("inspector:event", ev);
     }
@@ -4094,7 +4280,11 @@ async function handleSendStream(_e: Electron.IpcMainInvokeEvent, botId: string, 
     );
     if (opts?.projectId !== undefined) store.setSessionProject(sid, projectId);
     settleBotStatus(botId, r.content, sid);
-    if (!ctrl.signal.aborted) void suggestFollowUps(sid, botId, text, r.text);
+    if (jRun) extremeRunJournal?.finishRun(jRun.runId, ctrl.signal.aborted ? "cancelled" : "completed");
+    if (!ctrl.signal.aborted) {
+      void suggestFollowUps(sid, botId, text, r.text);
+      void autoTitleSession(sid, botId, text, r.text);
+    }
     if (bot.petEnabled) {
       const xp = grantPetXp(botId, 10);
       pushPetEvent(botId, { type: "reply", text: r.text.slice(0, 120), rich: r.content, sessionId: sid, model: bot.model || providers.get(bot.providerId)?.model || providers.getDefault()?.model, xp });
@@ -4103,6 +4293,7 @@ async function handleSendStream(_e: Electron.IpcMainInvokeEvent, botId: string, 
     }
     return { ok: true, sessionId: sid, result: r };
   } catch (e) {
+    if (jRun) extremeRunJournal?.finishRun(jRun.runId, ctrl.signal.aborted ? "cancelled" : "failed", e instanceof Error ? e.message : String(e));
     statuses.set(botId, { botId, state: "error", lastRunAt: Date.now(), lastError: e instanceof Error ? e.message : String(e) });
     const err = e instanceof Error ? e.message : String(e);
     const liveTerm = codingPresence.snapshot(botId);
@@ -4139,9 +4330,11 @@ ipcMain.handle("chat:sendWhenIdle", async (e, botId: string, content: string | i
   });
   return result ?? { ok: true, sessionId: sid };
 });
-ipcMain.handle("chat:cancel", (_e, sessionId: string) => {
+ipcMain.handle("chat:cancel", (_e, sessionId: string, opts?: { cascade?: boolean }) => {
   const hadInflight = inflight.has(sessionId);
   inflight.get(sessionId)?.abort("user_cancel");
+  // M4：默认仅停止主会话，保留已委派出的子 Bot 继续完成；仅 cascade: true 时级联停止全部子委派
+  const cancelledChildren = opts?.cascade ? delegationHub.cancelByParent(sessionId, "user_cancel_cascade") : 0;
   const botId = store.getSession(sessionId)?.botId;
   threadGate.setState(sessionId, "stopped");
   resourceLock.releaseSession(sessionId);
@@ -4150,7 +4343,47 @@ ipcMain.handle("chat:cancel", (_e, sessionId: string) => {
   }
   if (botId) sendUi("threads:changed", { botId });
   flushDeferredSessionPosts(sessionId);
+  return { ok: true, cancelledChildren };
 });
+ipcMain.handle("chat:listDelegations", (_e, sessionId?: string) => delegationHub.list(sessionId));
+ipcMain.handle("chat:cancelDelegation", (_e, runId: string) => ({ ok: delegationHub.cancelOne(runId) }));
+
+/** 自动生成会话标题（避免聊了几十轮仍停在「新对话」；优先走分层路由快速模型，离线/CLI 也有确定性兜底） */
+async function autoTitleSession(sid: string, botId: string, question: string, answer: string) {
+  if (sid.startsWith("group-") || sid.startsWith("b2b-") || sid.startsWith("sched-")) return;
+  const sess = store.getSession(sid);
+  if (!sess) return;
+  const curTitle = (sess.title || "").trim();
+  const isDefaultTitle = !curTitle || curTitle === "新对话" || curTitle === "新会话" || /^新对话\s*\d*$/.test(curTitle);
+  if (!isDefaultTitle) return;
+  const cleanQ = question.replace(/```[\s\S]*?```/g, " ").replace(/[#>*`\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleanQ) return;
+  // 先立即落一个干净的确定性首句标题，保证离线/CLI 场景也不会残留「新对话」
+  const fallback = cleanQ.length > 20 ? `${cleanQ.slice(0, 19)}…` : cleanQ;
+  store.renameSession(sid, fallback);
+  sendUi("threads:changed", { botId });
+  // 若存在可用模型（且启用分层路由时优先走 title 快速模型），再精炼为简短标题
+  const allProviders = providers.list().filter((x) => x.kind === "openai-compat");
+  if (!allProviders.length) return;
+  const routed = budgetGovernor.get().autoRouteFastModel
+    ? budgetGovernor.routeProvider("title", allProviders, store.getBot(botId)?.providerId).provider
+    : (providers.get(store.getBot(botId)?.providerId ?? "") ?? allProviders.find((x) => x.isDefault) ?? allProviders[0]);
+  if (!routed || routed.kind !== "openai-compat") return;
+  try {
+    const r = await providers.complete(routed, {
+      system: "根据首轮对话生成一个极简中文或同语种会话标题（6～16字），不要引号、不要句号、不要前缀解释，只输出标题文本。",
+      user: `用户：${cleanQ.slice(0, 400)}\n助手：${answer.replace(/```[\s\S]*?```/g, "").trim().slice(0, 400)}`,
+      model: routed.model,
+      temperature: 0.2,
+      signal: AbortSignal.timeout(12_000),
+    });
+    const refined = r.text.trim().replace(/^["'「『《【]+|["'」』》】。.!！?？]+$/g, "").replace(/\s+/g, " ").slice(0, 28);
+    if (refined.length >= 2 && refined !== curTitle) {
+      store.renameSession(sid, refined);
+      sendUi("threads:changed", { botId });
+    }
+  } catch { /* 保留确定性标题即可 */ }
+}
 
 /** 回复结束后挂软选项 / 追问建议。优先用正文里已写清的方案列表，避免和硬卡重复 */
 async function suggestFollowUps(sid: string, botId: string, question: string, answer: string) {
@@ -4381,10 +4614,12 @@ ipcMain.handle("groups:broadcast", async (_e, groupId: string, fromId: string, t
   if (!from) throw new Error("发起 bot 不存在");
   return bus.broadcast(groupId, from, text);
 });
+let syncDlpSecretsFn: (() => void) | null = null;
 // G5：授权 + 审计 + TCC
 registerSecurityIpc({
   store, consent, audit, secrets, env, scheduler,
   gatewayInfo: () => gatewaySnapshot(),
+  onSecretsChanged: () => { syncDlpSecretsFn?.(); },
 });
 ipcMain.handle("system:tcc", () => tccStatus());
 
@@ -4537,9 +4772,9 @@ const PREF_PANES: Record<string, string> = {
   notifications: "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
 };
 ipcMain.handle("system:notifyState", async () => {
-  if (!notifyMuted && (notifyProbePending || notifyState === "unknown")) {
+  if (!notifyMuted && notifyProbePending) {
     notifyProbePending = false;
-    await probeNotify();
+    await probeNotify(true);
   }
   return { state: notifyState, muted: notifyMuted, appLabel: notifyAppLabel() };
 });
@@ -4622,7 +4857,7 @@ ipcMain.handle("system:appInfo", () => {
     channel,
     schema: SCHEMA_VERSION,
     home,
-    update: { available: false, message: "尚未配置发布源（electron-updater / latest-mac.yml）" },
+    update: { available: false, message: "点击「检查更新」实时查询 GitHub Releases 最新版本" },
   };
 });
 ipcMain.handle("system:checkUpdate", async () => checkGithubReleaseUpdate(app.getVersion()));
@@ -4638,6 +4873,154 @@ ipcMain.handle("providers:setDefault", (_e, id: string) => {
   store.saveProvider({ ...p, isDefault: true });
 });
 ipcMain.handle("providers:capabilities", (_e, force?: boolean) => providers.capabilities(!!force));
+
+/* ================= Coding CLI 生态中心（15 大主流 + 自定义 CLI 配置与一键接入） ================= */
+function saveCodingCliPrefs(next: CodingCliPrefs) {
+  const all = store.readConfig();
+  store.writeConfig({ ...all, codingCliPrefs: next });
+  applyCodingCliPrefs(next);
+  invalidateCodingAgentsCache();
+  sendUi("app:changed", "coding-cli");
+}
+
+ipcMain.handle("codingCli:list", async (_e, force?: boolean) => {
+  const items = await probeCodingAgents(force ? { force: true } : undefined);
+  const linkedCliIds = providers
+    .list()
+    .filter((p) => p.kind === "cli" && p.cliName)
+    .map((p) => String(p.cliName));
+  return {
+    items,
+    defaultAgentCli: getCodingCliPrefs().defaultAgentCli ?? null,
+    linkedCliIds,
+  };
+});
+
+ipcMain.handle("codingCli:test", async (_e, id: string) => {
+  return testSingleCodingAgent(String(id ?? "").trim().toLowerCase());
+});
+
+ipcMain.handle("codingCli:saveConfig", (_e, id: string, patch: CodingCliOverride & { setDefault?: boolean }) => {
+  const cleanId = String(id ?? "").trim().toLowerCase();
+  if (!cleanId) throw new Error("CLI ID 不能为空");
+  const cur = getCodingCliPrefs();
+  const overrides = { ...(cur.overrides ?? {}) };
+  const prev = overrides[cleanId] ?? {};
+  const nextOv: CodingCliOverride = {
+    ...prev,
+    ...(patch.binOverride !== undefined ? { binOverride: patch.binOverride.trim() || undefined } : {}),
+    ...(patch.extraArgs !== undefined ? { extraArgs: patch.extraArgs.trim() || undefined } : {}),
+    ...(patch.disabled !== undefined ? { disabled: Boolean(patch.disabled) } : {}),
+    ...(patch.order !== undefined ? { order: Number(patch.order) } : {}),
+  };
+  if (!nextOv.binOverride && !nextOv.extraArgs && !nextOv.disabled && nextOv.order === undefined) {
+    delete overrides[cleanId];
+  } else {
+    overrides[cleanId] = nextOv;
+  }
+  saveCodingCliPrefs({
+    ...cur,
+    overrides,
+    ...(patch.setDefault !== undefined ? { defaultAgentCli: patch.setDefault ? cleanId : cur.defaultAgentCli === cleanId ? undefined : cur.defaultAgentCli } : {}),
+  });
+  return { ok: true };
+});
+
+ipcMain.handle("codingCli:setDefault", (_e, id: string | null) => {
+  const cur = getCodingCliPrefs();
+  const clean = id ? String(id).trim().toLowerCase() : undefined;
+  saveCodingCliPrefs({ ...cur, defaultAgentCli: clean || undefined });
+  return { ok: true, defaultAgentCli: clean || null };
+});
+
+ipcMain.handle("codingCli:addCustom", (_e, spec: CustomCodingCliSpec) => {
+  const id = String(spec?.id ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  const bin = String(spec?.bin ?? "").trim();
+  const label = String(spec?.label ?? "").trim() || id;
+  if (!id || id.length < 2) throw new Error("CLI ID 需至少 2 位字母/数字/短横线");
+  if (!bin) throw new Error("可执行命令或路径不能为空");
+  const cur = getCodingCliPrefs();
+  const list = [...(cur.customClis ?? [])].filter((x) => x.id !== id);
+  list.push({
+    id,
+    label,
+    bin,
+    vendor: spec?.vendor?.trim() || "自定义 CLI",
+    tagline: spec?.tagline?.trim() || "用户自定义的本地 Coding CLI",
+    argsTemplate: spec?.argsTemplate?.trim() || "{prompt}",
+    chat: spec?.chat !== false,
+    installCmd: spec?.installCmd?.trim() || undefined,
+    docsUrl: spec?.docsUrl?.trim() || undefined,
+  });
+  saveCodingCliPrefs({ ...cur, customClis: list });
+  return { ok: true, id };
+});
+
+ipcMain.handle("codingCli:removeCustom", (_e, id: string) => {
+  const cleanId = String(id ?? "").trim().toLowerCase();
+  const cur = getCodingCliPrefs();
+  const list = (cur.customClis ?? []).filter((x) => x.id !== cleanId);
+  const overrides = { ...(cur.overrides ?? {}) };
+  delete overrides[cleanId];
+  saveCodingCliPrefs({
+    ...cur,
+    customClis: list,
+    overrides,
+    defaultAgentCli: cur.defaultAgentCli === cleanId ? undefined : cur.defaultAgentCli,
+  });
+  return { ok: true };
+});
+
+ipcMain.handle("codingCli:linkProvider", (_e, id: string, opts?: { model?: string; baseUrl?: string; apiKey?: string; setDefault?: boolean }) => {
+  const cleanId = String(id ?? "").trim().toLowerCase();
+  const backend = getCodingAgent(cleanId);
+  if (!backend) throw new Error(`未找到 Coding CLI：${cleanId}`);
+  const existing = providers.list().find((p) => p.kind === "cli" && p.cliName === cleanId);
+  if (existing) {
+    const updated = providers.update(existing.id, {
+      model: opts?.model?.trim() || existing.model,
+      baseUrl: opts?.baseUrl?.trim() || existing.baseUrl,
+      ...(opts?.apiKey?.trim() ? { apiKey: opts.apiKey.trim() } : {}),
+      ...(opts?.setDefault ? { isDefault: true } : {}),
+    });
+    return { ok: true, provider: updated, existed: true };
+  }
+  const created = providers.addProvider({
+    kind: "cli",
+    cliName: cleanId,
+    name: `${backend.label} (CLI)`,
+    model: opts?.model?.trim() || undefined,
+    baseUrl: opts?.baseUrl?.trim() || undefined,
+    apiKey: opts?.apiKey?.trim() || undefined,
+    isDefault: Boolean(opts?.setDefault),
+  });
+  return { ok: true, provider: created, existed: false };
+});
+
+ipcMain.handle("codingCli:pickBin", async () => {
+  const r = await dialog.showOpenDialog(mainWin!, {
+    title: "选择本机 Coding CLI 可执行文件",
+    properties: ["openFile", "showHiddenFiles"],
+  });
+  return r.canceled ? null : (r.filePaths[0] ?? null);
+});
+
+ipcMain.handle("codingCli:runInTerminal", async (_e, command: string) => {
+  const clean = String(command ?? "").replace(/[\r\n]/g, " ").trim();
+  if (!clean || clean.length > 260) return { ok: false, error: "命令无效" };
+  if (process.platform !== "darwin") {
+    system.copy(clean);
+    return { ok: true, copied: true };
+  }
+  const escaped = clean.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const script = `tell application "Terminal"\nactivate\ndo script "${escaped}"\nend tell`;
+  const { spawn } = await import("node:child_process");
+  return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    const p = spawn("osascript", ["-e", script], { stdio: "ignore" });
+    p.on("error", (err) => resolve({ ok: false, error: err.message }));
+    p.on("close", (code) => resolve(code === 0 ? { ok: true } : { ok: false, error: `Terminal 唤起失败 (${code})` }));
+  });
+});
 ipcMain.handle("system:notify", (_e, title: string, body: string) => system.notify(title, body));
 ipcMain.handle("system:copy", (_e, text: string) => system.copy(text));
 ipcMain.handle("system:openPath", (_e, path: string) => shell.openPath(path));
@@ -5195,6 +5578,16 @@ const { dispatchIssue } = registerBoardDiscoveryIpc({
     sendUi("status:changed", { botId, state, currentTask: task });
     refreshTray();
   },
+  onIssueBlocked: ({ issueId, title, botName, sessionId, error }) => {
+    if (!mainWin || mainWin.isDestroyed() || !mainWin.isFocused()) {
+      attention();
+      void deliverNotification({
+        title: `${botName} · 看板任务阻塞`,
+        body: `[${issueId}] ${title}：${error.replace(/\s+/g, " ").trim().slice(0, 90)}`,
+        sessionId,
+      });
+    }
+  },
   sendUi,
 });
 dispatchIssueFn = (id: string) => { void dispatchIssue(id); };
@@ -5208,6 +5601,8 @@ const extremeCtx = registerExtremeIpc({
   secrets,
   checkpoints,
   governor: budgetGovernor,
+  dlp: dlpGuard,
+  dryRunStage,
   getRuntime: () => runtime,
   dispatchIssue,
   getInspectorEvents: (sid) => runInspector.list(sid),
@@ -5215,6 +5610,7 @@ const extremeCtx = registerExtremeIpc({
   sendUi,
 });
 extremeRunJournal = extremeCtx.runJournal;
+syncDlpSecretsFn = extremeCtx.syncDlpSecrets;
 
 const { channelBridges } = registerPowerToolsIpc({
   home,
@@ -5227,6 +5623,21 @@ const { channelBridges } = registerPowerToolsIpc({
   getMainWin: () => mainWin,
   sendUi,
 });
+channelBridgesRef = channelBridges;
+// 出站消息渠道桥全部走主链路 DLP 脱敏
+channelBridges.setOutboundScrubber((text) => dlpGuard.scrub(text).text);
+
+const { pipelines: eventPipelines } = registerIntegrationsAndPipelinesIpc({
+  home,
+  store,
+  secrets,
+  mcp,
+  allMcpServers,
+  runtime,
+  channelBridges,
+  sendUi,
+});
+eventPipelinesRef = eventPipelines;
 
 const quickBarHost = registerQuickBarHost({
   distDir: DIST_DIR,

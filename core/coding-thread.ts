@@ -128,12 +128,17 @@ export function parseAgentOutput(raw: string, exitCode: number): ParsedAgentOutp
       const nested = j.result && typeof j.result === "object" && !Array.isArray(j.result)
         ? (j.result as Record<string, unknown>)
         : undefined;
-      const id = firstString(j, ["conversation_id", "conversationId", "session_id", "sessionId", "chatId", "chat_id", "thread_id", "threadId"])
-        ?? (nested ? firstString(nested, ["conversation_id", "conversationId", "session_id", "sessionId"]) : undefined);
+      const id = firstString(j, ["conversation_id", "conversationId", "session_id", "sessionId", "sessionID", "chatId", "chat_id", "thread_id", "threadId"])
+        ?? (nested ? firstString(nested, ["conversation_id", "conversationId", "session_id", "sessionId", "sessionID"]) : undefined);
       if (id) ids.push(id);
       if (typeof j.result === "string") texts.push(j.result);
       if (typeof j.response === "string") texts.push(j.response);
       if (typeof nested?.response === "string") texts.push(nested.response);
+      // OpenCode JSON lines: { type: "text", part: { text: "..." }, sessionID: "..." }
+      const part = j.part as { text?: string } | undefined;
+      if (j.type === "text" && typeof part?.text === "string" && part.text) texts.push(part.text);
+      // Cline / generic JSON: { text: "..." } when type === "say" | "completion_result"
+      if ((j.type === "say" || j.type === "completion_result") && typeof j.text === "string" && j.text) texts.push(j.text);
       const item = j.item as { type?: string; text?: string } | undefined;
       if (j.type === "item.completed" && item?.type === "agent_message" && typeof item.text === "string") texts.push(item.text);
     } catch {

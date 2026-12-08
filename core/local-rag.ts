@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { basename, extname, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { writeJsonAtomic } from "./atomic-fs";
@@ -46,11 +47,14 @@ interface KnowledgeIndexFile {
   files: Record<string, StoredFileMeta>;
 }
 
+const RICH_DOC_EXT = new Set([".docx", ".doc", ".rtf", ".odt", ".pdf"]);
+
 const INDEXABLE_EXT = new Set([
   ".md", ".markdown", ".txt", ".rst", ".org",
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
   ".py", ".go", ".rs", ".java", ".swift", ".kt", ".c", ".cpp", ".h",
   ".json", ".yaml", ".yml", ".toml", ".ini", ".csv", ".sql", ".html", ".css",
+  ...RICH_DOC_EXT,
 ]);
 
 const SKIP_DIRS = new Set([
@@ -59,9 +63,58 @@ const SKIP_DIRS = new Set([
 ]);
 
 const MAX_FILE_BYTES = 512_000;
+const MAX_RICH_DOC_BYTES = 10_000_000;
 const MAX_FILES_PER_FOLDER = 5_000;
 const CHUNK_LINES = 32;
 const CHUNK_OVERLAP = 6;
+
+/** 从 .docx / .rtf / .doc / .odt / .pdf 提取可读纯文本（零第三方依赖，macOS 原生 textutil + 轻量 PDF 文本提取） */
+export function extractRichDocumentText(absPath: string): string | null {
+  const ext = extname(absPath).toLowerCase();
+  if (ext === ".docx" || ext === ".doc" || ext === ".rtf" || ext === ".odt") {
+    if (process.platform === "darwin" && existsSync("/usr/bin/textutil")) {
+      try {
+        const out = execFileSync("/usr/bin/textutil", ["-convert", "txt", "-stdout", absPath], {
+          timeout: 6_000,
+          maxBuffer: 4 * 1024 * 1024,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        return out.trim() || null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  if (ext === ".pdf") {
+    // 1) 优先尝试本机 pdftotext（如 poppler）
+    try {
+      const out = execFileSync("pdftotext", ["-q", absPath, "-"], {
+        timeout: 8_000,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (out.trim()) return out.trim();
+    } catch { /* fallback */ }
+    // 2) 回退轻量 PDF 字面量文本提取（兼容未压缩文本流 PDF）
+    try {
+      const buf = readFileSync(absPath);
+      const latin = buf.toString("latin1");
+      const matches = latin.match(/\((?:\\.|[^\\()]){2,200}\)\s*Tj/g) ?? [];
+      if (matches.length) {
+        const text = matches
+          .map((m) => m.replace(/\)\s*Tj$/, "").slice(1).replace(/\\([()\\])/g, "$1"))
+          .join("\n")
+          .trim();
+        if (text.length >= 8) return text;
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+  return null;
+}
 
 /** 中英文混合分词：英文/代码按词切分，连续中文按双字 bigram + 单字切分 */
 export function tokenizeHybrid(text: string): string[] {
@@ -131,7 +184,8 @@ function collectFiles(root: string, maxFiles = MAX_FILES_PER_FOLDER): string[] {
         if (!INDEXABLE_EXT.has(ext)) continue;
         try {
           const st = statSync(full);
-          if (st.size > 0 && st.size <= MAX_FILE_BYTES) out.push(full);
+          const cap = RICH_DOC_EXT.has(ext) ? MAX_RICH_DOC_BYTES : MAX_FILE_BYTES;
+          if (st.size > 0 && st.size <= cap) out.push(full);
         } catch { /* ignore */ }
         if (out.length >= maxFiles) break;
       }
@@ -155,12 +209,63 @@ export class LocalKnowledgeBase {
   private chunkTF = new Map<string, Map<string, number>>();
   private chunkLen = new Map<string, number>();
   private totalTokens = 0;
+  private watchers = new Map<string, FSWatcher>();
+  private watchTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(homeDir: string) {
     mkdirSync(homeDir, { recursive: true });
     this.indexPath = join(homeDir, "knowledge-index.json");
     this.data = this.load();
     this.rebuildInvertedIndex();
+  }
+
+  /** 启动目录文件变更监听（防抖 1.5s 自动增量重索引，文档修改后不再过期） */
+  startWatching(onReindexed?: (folder: KnowledgeFolder) => void): void {
+    for (const f of this.data.folders) {
+      this.watchFolder(f.id, onReindexed);
+    }
+  }
+
+  watchFolder(folderId: string, onReindexed?: (folder: KnowledgeFolder) => void): void {
+    const folder = this.data.folders.find((f) => f.id === folderId);
+    if (!folder || !existsSync(folder.path)) return;
+    if (this.watchers.has(folderId)) return;
+    try {
+      const w = watch(folder.path, { recursive: process.platform === "darwin" }, (_ev, filename) => {
+        if (typeof filename === "string") {
+          const top = filename.split(/[\\/]/)[0] ?? "";
+          if (SKIP_DIRS.has(top) || top.startsWith(".")) return;
+        }
+        const prev = this.watchTimers.get(folderId);
+        if (prev) clearTimeout(prev);
+        this.watchTimers.set(
+          folderId,
+          setTimeout(() => {
+            this.watchTimers.delete(folderId);
+            try {
+              const updated = this.reindexFolder(folderId);
+              onReindexed?.(updated);
+            } catch { /* ignore */ }
+          }, 1500),
+        );
+      });
+      w.on("error", () => this.unwatchFolder(folderId));
+      this.watchers.set(folderId, w);
+    } catch { /* platform/permission fallback */ }
+  }
+
+  unwatchFolder(folderId: string): void {
+    const t = this.watchTimers.get(folderId);
+    if (t) { clearTimeout(t); this.watchTimers.delete(folderId); }
+    const w = this.watchers.get(folderId);
+    if (w) {
+      try { w.close(); } catch { /* ignore */ }
+      this.watchers.delete(folderId);
+    }
+  }
+
+  dispose(): void {
+    for (const id of [...this.watchers.keys()]) this.unwatchFolder(id);
   }
 
   private indexChunk(ch: KnowledgeChunk): void {
@@ -250,6 +355,7 @@ export class LocalKnowledgeBase {
   }
 
   removeFolder(id: string): boolean {
+    this.unwatchFolder(id);
     const idx = this.data.folders.findIndex((f) => f.id === id);
     if (idx < 0) return false;
     const [removed] = this.data.folders.splice(idx, 1);
@@ -281,8 +387,9 @@ export class LocalKnowledgeBase {
         continue;
       }
       try {
-        const text = readFileSync(abs, "utf8");
-        if (text.includes("\0")) continue; // 跳过二进制文件
+        const ext = extname(abs).toLowerCase();
+        const text = RICH_DOC_EXT.has(ext) ? extractRichDocumentText(abs) : readFileSync(abs, "utf8");
+        if (!text || text.includes("\0")) continue; // 跳过空/二进制文件
         const rel = relative(folder.path, abs) || basename(abs);
         const chunks = chunkTextByLines(folder.id, abs, rel, text);
         if (prev) for (const c of prev.chunks) this.removeChunkFromIndex(c.id);

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-111827?style=flat-square&logo=apple" alt="macOS" />
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20(arm64)-111827?style=flat-square&logo=apple" alt="macOS Apple Silicon" />
   <img src="https://img.shields.io/badge/Runtime-Bun-FBF0DF?style=flat-square&logo=bun&logoColor=111827" alt="Bun" />
   <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20Tailwind%20v4-2563EB?style=flat-square&logo=react&logoColor=white" alt="React 19" />
   <img src="https://img.shields.io/badge/Local--First-SQLite%20FTS5%20%2B%20Keychain-10B981?style=flat-square" alt="Local-First" />
@@ -74,9 +74,9 @@
 - **多图 Lightbox & ⌘F 会话检索**：支持整会话多图左右切换与缩略图条、轮次目录跳转、导出 Markdown / 精美 HTML / 高清长图 PNG / DLP 脱敏时间胶囊。
 
 ### 3. 本地优先与企业级安全治理
-- **真·运行时熔断护栏（BudgetGovernor）**：每日 Token 硬上限、单会话最大轮次拦截、**Air-Gap 隐私飞行模式**（禁止云端出站，强制本机模型）、**Dry-Run 影子演练**（拦截写入与 Shell）、多模型分层自动路由；
-- **macOS 原生安全能力**：系统钥匙串（Keychain）加密密钥库（`{{secret:KEY}}` 占位注入，明文绝不落盘）、TCC 辅助功能/录屏权限体检、Seatbelt 沙箱配置、DLP 敏感凭证自动脱敏、APFS 写时复制瞬间工作区快照、Touch ID 高危审批；
-- **数据完全归你**：SQLite FTS5 毫秒级全文检索、Crash Journal 崩溃断点续跑、整包配置/记忆热备与迁移导出。
+- **真·运行时熔断护栏（BudgetGovernor）**：每日 Token 硬上限（CLI/本地模型支持自动估算兜底）、单会话最大轮次拦截、**Air-Gap 隐私飞行模式**（强制本机模型 + 拦截外网/云端工具 + 强制断网 Seatbelt 沙箱）、**Dry-Run 影子演练**（暂存变更生成 Diff/命令预览，支持一键批准真实执行或丢弃）、多模型分层自动路由（标题/摘要/自检）；
+- **macOS 原生安全能力**：系统钥匙串（Keychain）加密密钥库（`{{secret:KEY}}` 占位注入，明文绝不落盘）、TCC 辅助功能/录屏权限体检、**真实 `sandbox-exec` Seatbelt 物理沙箱**、主链路与出站渠道 **DLP 敏感凭证自动脱敏**、**APFS 写时复制自动/手动快照（同盘原子暂存安全回滚）**、主进程强制 **Touch ID 高危审批**；
+- **数据完全归你**：SQLite FTS5 毫秒级全文检索（启动自动增量回填并接入侧栏与 `⌘K` 全局搜索）、Crash Journal 崩溃断点续跑（覆盖对话与看板派工）、本地知识库（支持 `.docx`/`.rtf`/`.pdf` 文本提取与实时文件监听自动重索引）、整包配置/记忆热备与迁移导出。
 
 ### 4. 开放模型与工具生态
 - **多模型 & 本地模型自动发现**：原生支持 OpenAI / Anthropic / Gemini 兼容接口，一键探测本机 **Ollama / LM Studio**，也可外包调用 **Claude Code / Codex / Cursor** 等 Coding CLI；

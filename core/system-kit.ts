@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 export interface NotifyPayload {
   title: string;
   body: string;
+  sessionId?: string;
 }
 
 export interface FilePermission {
@@ -24,8 +25,14 @@ export class SystemKit {
     allowedRoot?: string;
   } = {}) {}
 
-  async notify(title: string, body: string): Promise<boolean> {
-    if (this.host.notify) return this.host.notify({ title, body });
+  async notify(title: string, body: string, opts?: { sessionId?: string }): Promise<boolean> {
+    if (this.host.notify) {
+      return this.host.notify({
+        title,
+        body,
+        ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+      });
+    }
     // 无宿主时最简降级：输出日志（测试用）
     console.log(`[notify] ${title}: ${body}`);
     return true;

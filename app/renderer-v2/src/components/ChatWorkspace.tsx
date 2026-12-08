@@ -29,10 +29,22 @@ import {
   Upload,
   ListTree,
   MoreHorizontal,
+  FlaskConical,
+  Scissors,
+  GitFork,
+  ListOrdered,
+  Monitor,
+  Mic,
+  Camera,
 } from "lucide-react";
 import { useAppStore, type BotItem, type ChatMsg, type StreamDraft } from "../store/appStore";
 import { handleRichContentClick, MessageBlocksView, MessageItem, resolveImageBlock, summarizeToolArgs } from "./MessageItem";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
+import { ContextXRayModal } from "./ContextXRayModal";
+import { ExplainableTrustCard } from "./ExplainableTrustCard";
+import { GroupRoundTableBar } from "./GroupRoundTableBar";
+import { ComposerAttachmentTray, type ComposerAttachment } from "./ComposerAttachmentTray";
+import { playSound } from "../lib/soundscape";
 import { ContextMeterBar, LiveTeamTopology } from "./Visualizations";
 import { getBridge, formatError } from "../lib/bridge";
 import { collectSessionArtifacts } from "../lib/canvasArtifacts";
@@ -216,6 +228,8 @@ export function ChatWorkspace() {
   const stageTab = useAppStore((s) => s.stageTab);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
+  const zenMode = useAppStore((s) => s.zenMode);
+  const setZenMode = useAppStore((s) => s.setZenMode);
 
   const sendMessage = useAppStore((s) => s.sendMessage);
   const steerActiveSession = useAppStore((s) => s.steerActiveSession);
@@ -230,15 +244,19 @@ export function ChatWorkspace() {
   const refreshDemoStatus = useAppStore((s) => s.refreshDemoStatus);
   const setSpace = useAppStore((s) => s.setSpace);
   const selectBot = useAppStore((s) => s.selectBot);
+  const selectGroup = useAppStore((s) => s.selectGroup);
   const selectSession = useAppStore((s) => s.selectSession);
   const setEditingBotId = useAppStore((s) => s.setEditingBotId);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [input, setInput] = useState("");
   const [thinkMode, setThinkMode] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [demoRecording, setDemoRecording] = useState(false);
   const [demoSaveName, setDemoSaveName] = useState("");
   const [savingDemo, setSavingDemo] = useState(false);
-  const [attachments, setAttachments] = useState<Array<{ type: "image" | "file"; name: string; dataUrl?: string; path?: string }>>([]);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [capturingShot, setCapturingShot] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [stickToBottom, setStickToBottom] = useState(true);
   const [showBackToTop, setShowBackToTop] = useState(false);
@@ -250,9 +268,35 @@ export function ChatWorkspace() {
   const [exporting, setExporting] = useState(false);
   const [visibleMsgLimit, setVisibleMsgLimit] = useState(80);
   const [planCollapsed, setPlanCollapsed] = useState(false);
+  const [dryRunItems, setDryRunItems] = useState<Array<{ id: string; sessionId: string; botId: string; tool: string; summary: string; path?: string; previewDiff?: string; added?: number; removed?: number; status: "pending" | "applied" | "rejected" }>>([]);
+  const [dryRunBusyId, setDryRunBusyId] = useState<string | null>(null);
+
+  // 订阅并加载当前会话的影子演练（Dry-Run）暂存提案
+  useEffect(() => {
+    const api = getBridge();
+    if (!api?.extreme?.dryRunList) return;
+    let alive = true;
+    const refresh = () => {
+      void api.extreme.dryRunList(activeSessionId || undefined).then((rows) => {
+        if (alive) setDryRunItems((rows ?? []).filter((r) => r.status === "pending"));
+      }).catch(() => {});
+    };
+    refresh();
+    const unsub = api.onDryRunChanged?.(() => refresh());
+    return () => { alive = false; unsub?.(); };
+  }, [activeSessionId]);
 
   // 会话内快捷搜索（⌘F）
   const [findOpen, setFindOpen] = useState(false);
+  const [xrayOpen, setXrayOpen] = useState(false);
+  const [stopMenuOpen, setStopMenuOpen] = useState(false);
+  const [activeDelegations, setActiveDelegations] = useState<Array<{ runId: string; toBotId: string; toBotName: string; preview: string; startedAt: number }>>([]);
+  const queuedBySession = useAppStore((s) => s.queuedBySession);
+  const enqueuePrompt = useAppStore((s) => s.enqueuePrompt);
+  const removeQueuedPrompt = useAppStore((s) => s.removeQueuedPrompt);
+  const shiftQueuedPrompt = useAppStore((s) => s.shiftQueuedPrompt);
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
+  const sessionQueue = activeSessionId ? queuedBySession[activeSessionId] || [] : [];
   const [findQuery, setFindQuery] = useState("");
   const [findCursor, setFindCursor] = useState(0);
 
@@ -266,6 +310,7 @@ export function ChatWorkspace() {
   const exportWrapRef = useRef<HTMLDivElement | null>(null);
   const outlineWrapRef = useRef<HTMLDivElement | null>(null);
   const moreWrapRef = useRef<HTMLDivElement | null>(null);
+  const stopWrapRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
 
@@ -322,20 +367,21 @@ export function ChatWorkspace() {
     el.style.height = `${Math.min(180, Math.max(42, el.scrollHeight))}px`;
   }, [input]);
 
-  // 点击外部关闭导出菜单、提问目录与更多菜单
+  // 点击外部关闭导出菜单、提问目录、更多菜单与停止范围浮层
   useEffect(() => {
-    if (!exportMenuOpen && !outlineOpen && !moreMenuOpen) return;
+    if (!exportMenuOpen && !outlineOpen && !moreMenuOpen && !stopMenuOpen) return;
     const onDoc = (e: MouseEvent) => {
       const target = e.target as Node;
       if (exportMenuOpen && exportWrapRef.current && !exportWrapRef.current.contains(target)) setExportMenuOpen(false);
       if (outlineOpen && outlineWrapRef.current && !outlineWrapRef.current.contains(target)) setOutlineOpen(false);
       if (moreMenuOpen && moreWrapRef.current && !moreWrapRef.current.contains(target)) setMoreMenuOpen(false);
+      if (stopMenuOpen && stopWrapRef.current && !stopWrapRef.current.contains(target)) setStopMenuOpen(false);
     };
     document.addEventListener("mousedown", onDoc);
     return () => document.removeEventListener("mousedown", onDoc);
-  }, [exportMenuOpen, outlineOpen, moreMenuOpen]);
+  }, [exportMenuOpen, outlineOpen, moreMenuOpen, stopMenuOpen]);
 
-  // ⌘F 打开当前会话内查找，Esc 关闭 Lightbox / 查找栏
+  // ⌘F 打开当前会话内查找，Esc 关闭 Lightbox / 查找栏 / 停止菜单
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
@@ -343,7 +389,9 @@ export function ChatWorkspace() {
         setFindOpen(true);
         requestAnimationFrame(() => findInputRef.current?.focus());
       } else if (e.key === "Escape") {
-        if (lightboxState) {
+        if (stopMenuOpen) {
+          setStopMenuOpen(false);
+        } else if (lightboxState) {
           setLightboxState(null);
         } else if (findOpen) {
           setFindOpen(false);
@@ -353,7 +401,7 @@ export function ChatWorkspace() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [findOpen, lightboxState]);
+  }, [findOpen, lightboxState, stopMenuOpen]);
 
   const activeGroup = activeGroupId ? groups.find((g) => g.id === activeGroupId) : null;
   const bot = bots.find((b) => b.id === activeBotId);
@@ -506,13 +554,88 @@ export function ChatWorkspace() {
 
   const handleSendRef = useRef<(override?: string) => Promise<void>>(async () => {});
 
+  // M4：当前会话变为空闲时，自动按序消费可视化待办队列（零打断顺序执行）
+  const prevBusyRef = useRef(isBusy);
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current;
+    prevBusyRef.current = isBusy;
+    if (wasBusy && !isBusy && activeSessionId && sessionQueue.length > 0) {
+      const next = shiftQueuedPrompt(activeSessionId);
+      if (next?.text) {
+        void sendMessage(next.text, { think: thinkMode });
+      }
+    }
+  }, [isBusy, activeSessionId, sessionQueue.length, shiftQueuedPrompt, sendMessage, thinkMode]);
+
+  // M4：实时同步当前会话正在运行的独立子委派列表（支持单个子 Bot 单独取消）
+  useEffect(() => {
+    if (!activeSessionId || !isBusy) {
+      setActiveDelegations([]);
+      setStopMenuOpen(false);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      const list = await getBridge()?.chat?.listDelegations?.(activeSessionId).catch(() => []);
+      if (!cancelled && Array.isArray(list)) setActiveDelegations(list);
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 1800);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeSessionId, isBusy]);
+
+  const handleSteerNow = async (overrideText?: string) => {
+    const text = (overrideText ?? input).trim();
+    if (!text) return;
+    const ok = await steerActiveSession(text);
+    if (!overrideText) setInput("");
+    if (ok) {
+      playSound("dispatch", soundEnabled);
+      flashNotice("已向主控注入软纠偏（已委派的子 Bot 绝不被打断）");
+    }
+    textareaRef.current?.focus();
+  };
+
+  const handleForkParallel = async () => {
+    const text = input.trim();
+    if (!text) return;
+    setInput("");
+    const lastMsg = messages[messages.length - 1];
+    if (activeSessionId && lastMsg?.id != null && !activeGroup) {
+      const forked = await getBridge()?.threads?.forkFrom?.(activeSessionId, lastMsg.id).catch(() => null);
+      if (forked?.id) {
+        await selectSession(forked.id);
+        await sendMessage(text, { think: thinkMode });
+        playSound("dispatch", soundEnabled);
+        flashNotice("已分叉新分支并行执行，原任务继续不受干扰");
+        return;
+      }
+    }
+    await newThread();
+    await sendMessage(text, { think: thinkMode });
+  };
+
   const handleSend = async (override?: string) => {
     const text = (override ?? input).trim();
     if (isBusy && !override) {
-      if (!text) return;
-      const ok = await steerActiveSession(text);
+      if (!text || !activeSessionId) return;
+      if (activeGroup) {
+        // 群聊进行中直接走真实 groups.interject 动态插话，精准插入圆桌队列！
+        setInput("");
+        playSound("tick", soundEnabled);
+        flashNotice("已向正在进行的圆桌接力注入实时插话");
+        await sendMessage(text, { think: thinkMode });
+        textareaRef.current?.focus();
+        return;
+      }
+      // M4 四态默认：运行中 Enter 安全入队，零打断（⌘Enter 或点按钮走仅纠偏主控）
+      enqueuePrompt(activeSessionId, text);
       setInput("");
-      if (ok) flashNotice("已向运行中的智能体注入实时纠偏指令（无需中断）");
+      playSound("tick", soundEnabled);
+      flashNotice("已加入待办队列（本轮结束后自动执行，不打断当前与子 Bot 任务）");
       textareaRef.current?.focus();
       return;
     }
@@ -673,10 +796,20 @@ export function ChatWorkspace() {
     [messages.length, visibleMsgLimit, setStick],
   );
 
+  const probeImageDimensions = (id: string, dataUrl: string) => {
+    const img = new Image();
+    img.onload = () => {
+      setAttachments((prev) =>
+        prev.map((x) => (x.id === id ? { ...x, width: img.naturalWidth, height: img.naturalHeight } : x)),
+      );
+    };
+    img.src = dataUrl;
+  };
+
   const ingestFiles = (files: FileList | null) => {
     if (!files?.length) return;
     Array.from(files)
-      .slice(0, 6)
+      .slice(0, 12)
       .forEach((f) => {
         let nativePath = f.name;
         try {
@@ -684,48 +817,87 @@ export function ChatWorkspace() {
         } catch {
           nativePath = f.name;
         }
-        const isImg = f.type.startsWith("image/");
+        const id = `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const isImg = f.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f.name);
         if (isImg) {
           const reader = new FileReader();
           reader.onload = () => {
+            const dataUrl = String(reader.result || "");
             setAttachments((prev) => [
               ...prev,
-              { type: "image", name: f.name, path: nativePath, dataUrl: String(reader.result || "") },
+              { id, type: "image", name: f.name, path: nativePath, dataUrl, size: f.size, mime: f.type },
             ]);
+            if (dataUrl) probeImageDimensions(id, dataUrl);
           };
           reader.readAsDataURL(f);
         } else {
-          setAttachments((prev) => [...prev, { type: "file", name: f.name, path: nativePath }]);
+          setAttachments((prev) => [
+            ...prev,
+            { id, type: "file", name: f.name, path: nativePath, size: f.size, mime: f.type },
+          ]);
         }
       });
+  };
+
+  const handleCaptureRegion = async () => {
+    const api = getBridge();
+    if (!api?.quickbar?.captureRegion || capturingShot) return;
+    setCapturingShot(true);
+    try {
+      const res = await api.quickbar.captureRegion();
+      if (res && !res.cancelled && res.dataUrl) {
+        const id = `shot-${Date.now().toString(36)}`;
+        const name = res.path?.split("/").pop() || `框选截屏-${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).replace(/:/g, "")}.png`;
+        const approxBytes = Math.round((res.dataUrl.length * 3) / 4);
+        setAttachments((prev) => [
+          ...prev,
+          { id, type: "image", name, path: res.path, dataUrl: res.dataUrl, size: approxBytes, mime: "image/png" },
+        ]);
+        probeImageDimensions(id, res.dataUrl);
+        pushToast({ tone: "success", title: "框选截屏已加入附件托盘" });
+      }
+    } catch (e) {
+      pushToast({ tone: "error", title: "截屏失败", detail: formatError(e) });
+    } finally {
+      setCapturingShot(false);
+    }
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
     if (!items?.length) return;
-    const imgFiles: File[] = [];
+    const pastedFiles: File[] = [];
     for (let i = 0; i < items.length; i++) {
       const it = items[i]!;
-      if (it.kind === "file" && it.type.startsWith("image/")) {
+      if (it.kind === "file") {
         const f = it.getAsFile();
-        if (f) imgFiles.push(f);
+        if (f) pastedFiles.push(f);
       }
     }
-    if (!imgFiles.length) return;
+    if (!pastedFiles.length) return;
     e.preventDefault();
-    imgFiles.slice(0, 4).forEach((f, idx) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const ext = (f.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
-        const name =
-          f.name && f.name !== "image.png"
-            ? f.name
-            : `粘贴截图-${Date.now().toString(36).slice(-4)}${idx ? `-${idx}` : ""}.${ext}`;
-        setAttachments((prev) => [...prev, { type: "image", name, dataUrl: String(reader.result || "") }]);
-      };
-      reader.readAsDataURL(f);
+    pastedFiles.slice(0, 8).forEach((f, idx) => {
+      const id = `paste-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`;
+      if (f.type.startsWith("image/")) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result || "");
+          const ext = (f.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+          const name =
+            f.name && f.name !== "image.png"
+              ? f.name
+              : `剪贴板截图-${Date.now().toString(36).slice(-4)}${idx ? `-${idx}` : ""}.${ext}`;
+          setAttachments((prev) => [...prev, { id, type: "image", name, dataUrl, size: f.size, mime: f.type }]);
+          if (dataUrl) probeImageDimensions(id, dataUrl);
+        };
+        reader.readAsDataURL(f);
+      } else {
+        let nativePath = f.name;
+        try { nativePath = getBridge()?.files.pathOf(f) || f.name; } catch { /* ignore */ }
+        setAttachments((prev) => [...prev, { id, type: "file", name: f.name, path: nativePath, size: f.size, mime: f.type }]);
+      }
     });
-    pushToast({ tone: "info", title: `已从剪贴板粘贴 ${imgFiles.length} 张图片` });
+    pushToast({ tone: "info", title: `已从剪贴板附带 ${pastedFiles.length} 个文件` });
   };
 
   const handleExport = async (fmt: "md" | "html" | "png" | "trace") => {
@@ -790,6 +962,11 @@ export function ChatWorkspace() {
         return;
       }
     }
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && isBusy && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void handleSteerNow();
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void handleSend();
@@ -798,20 +975,69 @@ export function ChatWorkspace() {
 
   const handleAppRef = useCallback(
     (type: string, id: string) => {
-      if (type === "file" && id) void getBridge()?.system.openPath(id);
-      else if (type === "bot" && id) void selectBot(id);
-      else if (type === "session" && id) void selectSession(id);
-      else if (type === "settings") setSpace("settings", id || "models");
-      else if (type === "models" || type === "model") setSpace("settings", "models");
-      else if (type === "vault" || type === "security" || type === "access") setSpace("settings", "security");
-      else if (type === "env") setSpace("settings", "env");
-      else if (type === "notifications" || type === "general") setSpace("settings", "general");
-      else if (type === "task" || type === "tasks") setSpace("automation", "tasks");
-      else if (type === "skill" || type === "skills") setSpace("capabilities", "skills");
-      else if (type === "mcp") setSpace("capabilities", "mcp");
-      else if (type === "memory") setSpace("assets", "memory");
+      const decodeSafe = (v: string) => {
+        try { return decodeURIComponent(v); } catch { return v; }
+      };
+      const routeHubTarget = (raw: string) => {
+        const key = raw.trim().toLowerCase();
+        if (key === "notifications" || key === "notification" || key === "general" || key === "appearance") {
+          setSpace("settings", "general");
+        } else if (key === "vault" || key === "security" || key === "access" || key === "consent") {
+          setSpace("settings", "security");
+        } else if (key === "voice" || key === "image" || key === "projects" || key === "project" || key === "instructions") {
+          setSpace("settings", "voice");
+        } else if (key === "mobile" || key === "share") {
+          setSpace("settings", "mobile");
+        } else if (key === "env") {
+          setSpace("settings", "env");
+        } else if (key === "about") {
+          setSpace("settings", "about");
+        } else if (key === "task" || key === "tasks") {
+          setSpace("automation", "tasks");
+        } else if (key === "webhooks" || key === "webhook" || key === "gateway" || key === "channels") {
+          setSpace("automation", "channels");
+        } else if (key === "pipelines" || key === "pipeline") {
+          setSpace("automation", "pipelines");
+        } else if (key === "skill" || key === "skills") {
+          setSpace("capabilities", "skills");
+        } else if (key === "mcp") {
+          setSpace("capabilities", "mcp");
+        } else if (key === "integrations") {
+          setSpace("capabilities", "integrations");
+        } else if (key === "cli") {
+          setSpace("capabilities", "cli");
+        } else if (key === "playbooks") {
+          setSpace("capabilities", "playbooks");
+        } else if (key === "compute") {
+          setSpace("capabilities", "compute");
+        } else if (key === "memory") {
+          setSpace("assets", "memory");
+        } else if (key === "kb") {
+          setSpace("assets", "kb");
+        } else {
+          setSpace("settings", "models");
+        }
+      };
+
+      if (type === "file" && id) {
+        void getBridge()?.system.openPath(decodeSafe(id));
+      } else if (type === "bot" && id) {
+        const decoded = decodeSafe(id);
+        const target = bots.find((b) => b.id === id || b.id === decoded || b.name === decoded);
+        void selectBot(target ? target.id : decoded);
+      } else if (type === "group" && id) {
+        const decoded = decodeSafe(id);
+        const target = groups.find((g) => g.id === id || g.id === decoded || g.name === decoded);
+        if (target) void selectGroup(target.id);
+      } else if (type === "session" && id) {
+        void selectSession(decodeSafe(id));
+      } else if (type === "settings") {
+        routeHubTarget(id || "models");
+      } else {
+        routeHubTarget(type);
+      }
     },
-    [setSpace, selectBot, selectSession],
+    [bots, groups, setSpace, selectBot, selectGroup, selectSession],
   );
 
   const toggleStageTab = (tab: "diffs" | "browser" | "artifact" | "timeline") => {
@@ -964,13 +1190,32 @@ export function ChatWorkspace() {
         <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           <button
             type="button"
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-            title={sidebarOpen ? "收起左侧智能体列表" : "展开左侧智能体列表"}
-            aria-label={sidebarOpen ? "收起左侧智能体列表" : "展开左侧智能体列表"}
+            onClick={() => {
+              if (zenMode) {
+                setZenMode(false);
+                setSidebarOpen(true);
+              } else {
+                setSidebarOpen(!sidebarOpen);
+              }
+            }}
+            title={zenMode ? "退出纯净模式并展开左侧智能体列表" : sidebarOpen ? "收起左侧智能体列表" : "展开左侧智能体列表"}
+            aria-label={zenMode ? "退出纯净模式并展开左侧智能体列表" : sidebarOpen ? "收起左侧智能体列表" : "展开左侧智能体列表"}
             className="titlebar-no-drag shrink-0 cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
           >
             <PanelLeft className="h-4 w-4" />
           </button>
+          {zenMode && (
+            <button
+              type="button"
+              onClick={() => {
+                setZenMode(false);
+                setSidebarOpen(true);
+              }}
+              className="titlebar-no-drag shrink-0 cursor-pointer rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)] hover:opacity-85"
+            >
+              纯净模式 · 退出
+            </button>
+          )}
           {activeGroup ? (
             <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
               <Users className="h-4 w-4 shrink-0 text-[var(--accent)]" />
@@ -1312,15 +1557,27 @@ export function ChatWorkspace() {
           )}
 
           {contextStats && typeof contextStats.ratio === "number" && (
-            <ContextMeterBar
-              sessionId={activeSessionId}
-              ratio={contextStats.ratio}
-              liveTokens={contextStats.liveTokens}
-              summaryTokens={contextStats.summaryTokens}
-              budgetTokens={contextStats.budgetTokens}
-              compact={stageOpen}
-              onCompact={async () => flashNotice(await compactActiveSession())}
-            />
+            <div className="flex items-center gap-1">
+              <ContextMeterBar
+                sessionId={activeSessionId}
+                ratio={contextStats.ratio}
+                liveTokens={contextStats.liveTokens}
+                summaryTokens={contextStats.summaryTokens}
+                budgetTokens={contextStats.budgetTokens}
+                compact={stageOpen}
+                onCompact={async () => flashNotice(await compactActiveSession())}
+              />
+              <button
+                type="button"
+                onClick={() => setXrayOpen(true)}
+                title="打开上下文 X 光手术刀（精准透视与剪裁高占用消息）"
+                aria-label="上下文 X 光手术刀"
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-[10.5px] font-medium text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <Scissors className="h-3 w-3" />
+                <span className="hidden @[860px]/chat:inline">X光</span>
+              </button>
+            </div>
           )}
         </div>
       </header>
@@ -1432,48 +1689,106 @@ export function ChatWorkspace() {
         </div>
       )}
 
-      {/* 权限授权内联横幅 */}
+      {/* 爆炸半径可解释信任审批卡 */}
       {pendingConsents.length > 0 && (
-        <div className="shrink-0 border-b border-amber-500/30 bg-[var(--amber-soft)] px-5 py-3">
-          {pendingConsents.map((c) => (
-            <div key={c.id} className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400">
-                  <ShieldAlert className="h-4 w-4 shrink-0" />
-                  <span>请求权限：{c.cap}</span>
-                </div>
-                <p className="mt-1 whitespace-pre-wrap text-xs text-[var(--fg-primary)]">{c.description}</p>
-                {c.reasons?.length ? <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">{c.reasons.join("；")}</p> : null}
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button type="button" onClick={() => void respondConsent(c.id, "deny")} className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium">
-                  拒绝
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (c.requiresStrongConsent || c.onceOnly) {
-                      const gov = await getBridge()?.extreme.governorGet().catch(() => null);
-                      if (gov?.requireTouchIdHighRisk) {
-                        const auth = await getBridge()?.extreme.touchIdAuth(`批准高风险操作：${c.cap}`);
-                        if (auth && !auth.ok && !auth.unavailable) {
-                          pushToast({ tone: "warn", title: "Touch ID 验证未通过，已取消授权" });
-                          return;
-                        }
+        <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 px-5 py-3">
+          <div className="mx-auto max-w-4xl space-y-2">
+            {pendingConsents.map((c) => (
+              <ExplainableTrustCard
+                key={c.id}
+                consent={c}
+                onDeny={() => {
+                  playSound("tick", soundEnabled);
+                  void respondConsent(c.id, "deny");
+                }}
+                onAllowOnce={() => {
+                  playSound("approve", soundEnabled);
+                  void respondConsent(c.id, "allow-once");
+                }}
+                onAllowAlways={
+                  !c.onceOnly && !c.requiresStrongConsent
+                    ? () => {
+                        playSound("approve", soundEnabled);
+                        void respondConsent(c.id, "allow-always");
                       }
-                    }
-                    void respondConsent(c.id, "allow-once");
-                  }}
-                  className="cursor-pointer rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white"
-                >
-                  允许本次
-                </button>
-                {!c.onceOnly && !c.requiresStrongConsent && (
-                  <button type="button" onClick={() => void respondConsent(c.id, "allow-always")} className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white">
-                    总是允许
+                    : undefined
+                }
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 影子演练（Dry-Run）暂存变更预览与一键批准执行卡 */}
+      {dryRunItems.length > 0 && (
+        <div className="shrink-0 space-y-2 border-b border-amber-500/35 bg-amber-500/10 px-5 py-2.5">
+          <div className="mx-auto flex max-w-4xl items-center justify-between text-xs font-semibold text-amber-700 dark:text-amber-300">
+            <span className="inline-flex items-center gap-1.5">
+              <FlaskConical className="h-3.5 w-3.5" />
+              影子演练暂存提案（{dryRunItems.length} 项待审阅）
+            </span>
+            <button
+              type="button"
+              onClick={() => void getBridge()?.extreme.dryRunClear(activeSessionId || undefined)}
+              className="cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-normal text-[var(--fg-muted)] hover:bg-[var(--bg-surface)]"
+            >
+              全部丢弃
+            </button>
+          </div>
+          {dryRunItems.slice(0, 4).map((item) => (
+            <div key={item.id} className="mx-auto max-w-4xl rounded-xl border border-amber-500/35 bg-[var(--bg-surface)] p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-700 dark:text-amber-300">
+                    {item.tool}
+                  </span>
+                  <span className="ml-2 truncate font-medium text-[var(--fg-primary)]">{item.summary}</span>
+                  {(item.added || item.removed) ? (
+                    <span className="ml-2 font-mono text-[10.5px]">
+                      <span className="text-emerald-600">+{item.added ?? 0}</span>{" "}
+                      <span className="text-rose-500">-{item.removed ?? 0}</span>
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={dryRunBusyId === item.id}
+                    onClick={async () => {
+                      await getBridge()?.extreme.dryRunReject(item.id);
+                      pushToast({ tone: "info", title: `已丢弃提案：${item.tool}` });
+                    }}
+                    className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                  >
+                    丢弃
                   </button>
-                )}
+                  <button
+                    type="button"
+                    disabled={dryRunBusyId === item.id}
+                    onClick={async () => {
+                      setDryRunBusyId(item.id);
+                      try {
+                        const r = await getBridge()?.extreme.dryRunApprove(item.id);
+                        if (r?.ok) {
+                          pushToast({ tone: "success", title: `已真实执行：${item.tool}`, detail: r.output?.slice(0, 120) });
+                        } else {
+                          pushToast({ tone: "error", title: r?.error || "执行失败" });
+                        }
+                      } finally {
+                        setDryRunBusyId(null);
+                      }
+                    }}
+                    className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {dryRunBusyId === item.id ? "执行中…" : "批准并真实执行"}
+                  </button>
+                </div>
               </div>
+              {item.previewDiff && (
+                <pre className="mt-2 max-h-36 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[10.5px] leading-relaxed text-[var(--fg-secondary)]">
+                  {item.previewDiff.slice(0, 2000)}
+                </pre>
+              )}
             </div>
           ))}
         </div>
@@ -1528,26 +1843,17 @@ export function ChatWorkspace() {
         </div>
       )}
 
-      {/* 群聊接力实时进度条 */}
-      {activeGroup && gp && (
-        <div className="shrink-0 border-b border-blue-500/20 bg-[var(--accent-soft)]/50 px-5 py-1.5 text-[11px]">
-          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-medium text-[var(--accent)]">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              <span>
-                群聊接力中{gp.speaker ? ` · 当前发言：@${botMap.get(gp.speaker)?.name || gp.speaker}` : ""}
-              </span>
-            </div>
-            <div className="flex items-center gap-2 font-mono text-[10px] text-[var(--fg-muted)]">
-              {typeof gp.turn === "number" && typeof gp.max === "number" && (
-                <span>第 {gp.turn}/{gp.max} 轮</span>
-              )}
-              {gp.next && gp.next.length > 0 && (
-                <span>排队：{gp.next.map((id) => `@${botMap.get(id)?.name || id}`).join(" → ")}</span>
-              )}
-            </div>
-          </div>
-        </div>
+      {/* 全息圆桌议事台：3D 成员席位 + 三模式切换 + 共识白板 + 群配置弹窗 + 实时接力遥测 */}
+      {activeGroup && (
+        <GroupRoundTableBar
+          group={activeGroup}
+          sessionId={activeSessionId}
+          progress={gp}
+          onMention={(name) => {
+            setInput((prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${name} `);
+            textareaRef.current?.focus();
+          }}
+        />
       )}
 
       {/* 消息时间线（零抢焦滚动控制 + 历史加载防跳动 + 日期分割） */}
@@ -1809,12 +2115,12 @@ export function ChatWorkspace() {
         )}
 
         <div
-          className={`mx-auto max-w-4xl rounded-2xl border p-2.5 transition-colors ${
+          className={`mx-auto max-w-4xl rounded-2xl border p-2.5 transition-all ${
             dragOver
-              ? "border-[var(--accent)] bg-[var(--accent-soft)]/40"
+              ? "border-[var(--accent)] bg-[var(--accent-soft)]/40 shadow-[0_0_24px_-4px_var(--accent-glow)]"
               : isBusy
-              ? "border-amber-500/50 bg-[var(--amber-soft)]/30"
-              : "border-[var(--border-strong)] bg-[var(--bg-canvas)] focus-within:border-[var(--accent)]"
+              ? "border-amber-400/60 bg-[var(--amber-soft)]/30 shadow-[0_1px_0_rgba(255,255,255,0.14)_inset]"
+              : "border-[var(--border-strong)]/80 bg-[var(--bg-surface)] shadow-[0_1px_0_var(--specular-edge)_inset,0_14px_34px_-10px_rgba(0,0,0,0.42)] focus-within:border-[var(--holo-cyan)] focus-within:shadow-[0_1px_0_var(--specular-edge)_inset,0_0_0_2px_rgba(56,189,248,0.22),0_14px_34px_-8px_rgba(56,189,248,0.24)]"
           }`}
         >
           {activeGroup && (
@@ -1840,38 +2146,103 @@ export function ChatWorkspace() {
             </div>
           )}
 
-          {attachments.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-1.5">
-              {attachments.map((a, idx) => (
-                <span
-                  key={idx}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px]"
+          <ComposerAttachmentTray
+            attachments={attachments}
+            onRemove={(id) => setAttachments((prev) => prev.filter((x) => x.id !== id))}
+            onClearAll={() => setAttachments([])}
+            onAddMore={() => fileInputRef.current?.click()}
+            onCaptureRegion={() => void handleCaptureRegion()}
+            onPreviewImage={(att) => {
+              const attImgs: LightboxImageItem[] = attachments
+                .filter((x) => x.type === "image" && x.dataUrl)
+                .map((x) => ({ src: x.dataUrl!, alt: x.name, path: x.path, caption: x.name }));
+              const idxInAtt = attImgs.findIndex((x) => x.src === att.dataUrl);
+              setLightboxState({
+                items: attImgs.length ? attImgs : [{ src: att.dataUrl!, alt: att.name, path: att.path }],
+                index: Math.max(0, idxInAtt),
+              });
+            }}
+          />
+
+          {/* M4：进行中的独立子 Bot 委派光束胶囊（可看屏 / 单独取消，互不误杀） */}
+          {activeDelegations.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] pb-2">
+              <span className="text-[10.5px] font-medium text-violet-600 dark:text-violet-400">后台协作子任务：</span>
+              {activeDelegations.map((del) => (
+                <div
+                  key={del.runId}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/35 bg-violet-500/10 px-2.5 py-0.5 text-[11px] text-violet-700 dark:text-violet-300"
                 >
-                  {a.type === "image" && a.dataUrl && (
-                    <img
-                      src={a.dataUrl}
-                      alt={a.name}
-                      onClick={() => {
-                        const attImgs: LightboxImageItem[] = attachments
-                          .filter((x) => x.type === "image" && x.dataUrl)
-                          .map((x) => ({ src: x.dataUrl!, alt: x.name, path: x.path, caption: x.name }));
-                        const idxInAtt = attImgs.findIndex((x) => x.src === a.dataUrl);
-                        setLightboxState({ items: attImgs.length ? attImgs : [{ src: a.dataUrl!, alt: a.name, path: a.path }], index: Math.max(0, idxInAtt) });
-                      }}
-                      className="h-5 w-5 cursor-zoom-in rounded object-cover"
-                    />
-                  )}
-                  <span className="max-w-36 truncate">{a.name}</span>
+                  <span className="h-1.5 w-1.5 rounded-full bg-violet-400 animate-pulse" />
+                  <span className="font-semibold">{del.toBotName}</span>
+                  <span className="max-w-[140px] truncate opacity-80">{del.preview}</span>
                   <button
                     type="button"
-                    aria-label={`移除附件 ${a.name}`}
-                    onClick={() => setAttachments(attachments.filter((_, i) => i !== idx))}
-                    className="cursor-pointer text-[var(--fg-muted)] hover:text-rose-500"
+                    onClick={() => {
+                      void selectBot(del.toBotId).then(() => openStage("browser"));
+                    }}
+                    title={`查看 ${del.toBotName} 的实时屏幕`}
+                    className="cursor-pointer rounded p-0.5 hover:bg-violet-500/20"
                   >
-                    ×
+                    <Monitor className="h-3 w-3" />
                   </button>
-                </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await getBridge()?.chat?.cancelDelegation?.(del.runId);
+                      setActiveDelegations((prev) => prev.filter((x) => x.runId !== del.runId));
+                      flashNotice(`已单独取消 ${del.toBotName} 的子任务，主控与其他协作者不受影响`);
+                    }}
+                    title={`仅取消 ${del.toBotName} 的子任务`}
+                    className="cursor-pointer rounded p-0.5 text-rose-500 hover:bg-rose-500/15"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
               ))}
+            </div>
+          )}
+
+          {/* M4：可视化可编辑待办队列条 */}
+          {sessionQueue.length > 0 && (
+            <div className="mb-2 space-y-1 border-b border-[var(--border-subtle)] pb-2">
+              <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--fg-muted)]">
+                <ListOrdered className="h-3 w-3 text-[var(--accent)]" />
+                <span>待执行队列（{sessionQueue.length} 条 · 本轮结束后自动顺序执行）</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {sessionQueue.map((q, idx) => (
+                  <div
+                    key={q.id}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px]"
+                  >
+                    <span className="font-mono text-[10px] text-[var(--fg-muted)]">#{idx + 1}</span>
+                    <span className="max-w-[220px] truncate text-[var(--fg-primary)]">{q.text}</span>
+                    {isBusy && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!activeSessionId) return;
+                          removeQueuedPrompt(activeSessionId, q.id);
+                          void handleSteerNow(q.text);
+                        }}
+                        title="升格为软纠偏立即注入主控（不打断子 Bot）"
+                        className="cursor-pointer rounded px-1 py-0.5 text-[10px] font-medium text-amber-600 hover:bg-amber-500/15 dark:text-amber-400"
+                      >
+                        纠偏
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => activeSessionId && removeQueuedPrompt(activeSessionId, q.id)}
+                      aria-label="移除队列消息"
+                      className="cursor-pointer text-[var(--fg-muted)] hover:text-rose-500"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -1884,7 +2255,7 @@ export function ChatWorkspace() {
             onPaste={handlePaste}
             placeholder={
               isBusy
-                ? "智能体正在执行中… 输入实时纠偏指令（Enter 注入下一轮，不中断任务）"
+                ? "执行中… Enter 安全入队（不打断）· ⌘Enter 仅纠偏主控（不误杀子 Bot）"
                 : activeGroup
                 ? `在 #${activeGroup.name} 发言（可 @成员 接力协作，支持 ⌘V 粘贴截图）…`
                 : bot
@@ -1909,11 +2280,21 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                title="附带图片或文件"
+                title="附带图片或文件（也支持直接拖入或 ⌘V 粘贴）"
                 className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
               >
                 <Paperclip className="h-3.5 w-3.5 shrink-0" />
                 <span>附件</span>
+              </button>
+              <button
+                type="button"
+                disabled={capturingShot}
+                onClick={() => void handleCaptureRegion()}
+                title="框选屏幕任意区域截图并直接附带到对话"
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] disabled:opacity-45"
+              >
+                {capturingShot ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" /> : <Camera className="h-3.5 w-3.5 shrink-0" />}
+                <span>截屏</span>
               </button>
               <button
                 type="button"
@@ -1927,37 +2308,160 @@ export function ChatWorkspace() {
                 <Sparkles className="h-3.5 w-3.5 shrink-0" />
                 <span>深度思考</span>
               </button>
+              <button
+                type="button"
+                disabled={voiceBusy}
+                onClick={async () => {
+                  const api = getBridge();
+                  if (!api?.voice) return;
+                  setVoiceBusy(true);
+                  try {
+                    const fp = await api.voice.pickAudio();
+                    if (!fp) return;
+                    const r = await api.voice.transcribeFile(fp);
+                    if (r?.ok && r.text) {
+                      setInput((prev) => (prev.trim() ? `${prev}\n${r.text}` : r.text));
+                      flashNotice(`已转写语音文件「${r.fileName}」并填入输入框`);
+                    } else {
+                      flashNotice("未获取到转写结果，可在「设置 → 语音、向量与项目」配置 Whisper");
+                    }
+                  } catch (e) {
+                    flashNotice(`语音转写失败：${formatError(e)}`);
+                  } finally {
+                    setVoiceBusy(false);
+                  }
+                }}
+                title="选择录音/会议音频文件一键转文字填入指令栏"
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] disabled:opacity-45"
+              >
+                {voiceBusy ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" /> : <Mic className="h-3.5 w-3.5 shrink-0" />}
+                <span>语音转写</span>
+              </button>
+              {bot && !activeGroup && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const api = getBridge();
+                    if (!api?.demo) return;
+                    try {
+                      if (!demoRecording) {
+                        await api.demo.start(bot.id, { title: `${bot.name} 演示技能`, sessionId: activeSessionId || undefined });
+                        setDemoRecording(true);
+                        flashNotice(`已开始录制演示：接下来你对 ${bot.name} 下达的步骤将沉淀为可复用技能`);
+                      } else {
+                        const r = (await api.demo.finish(bot.id, { name: `${bot.name} 演示流程` })) as any;
+                        setDemoRecording(false);
+                        flashNotice(r?.ok !== false ? "演示已沉淀为可复用技能，可在「能力中心 → 技能管理」查看" : "演示录制已结束");
+                      }
+                    } catch (e) {
+                      setDemoRecording(false);
+                      flashNotice(`演示录制异常：${formatError(e)}`);
+                    }
+                  }}
+                  title={demoRecording ? "点击结束录制并沉淀为可复用技能" : "手把手演示一遍操作，自动沉淀成可复用技能（Show-Don't-Tell）"}
+                  className={`inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium transition-colors ${
+                    demoRecording
+                      ? "bg-rose-500/15 text-rose-400 ring-1 ring-rose-500/35"
+                      : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+                  }`}
+                >
+                  <CircleDot className={`h-3.5 w-3.5 shrink-0 ${demoRecording ? "animate-pulse text-rose-400" : ""}`} />
+                  <span>{demoRecording ? "结束沉淀技能" : "演示学技能"}</span>
+                </button>
+              )}
               <span className="ml-1 hidden truncate whitespace-nowrap text-[10.5px] text-[var(--fg-muted)]/75 @[580px]/chat:inline">
                 Enter 发送 · Shift+Enter 换行
               </span>
             </div>
 
             {isBusy ? (
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div ref={stopWrapRef} className="relative flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
                   disabled={!input.trim()}
                   onClick={() => void handleSend()}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-40"
+                  title="排入队列，当前轮完成后顺序执行（Enter）"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40"
                 >
-                  <Compass className="h-3.5 w-3.5 shrink-0" />
-                  实时纠偏
+                  <ListOrdered className="h-3.5 w-3.5 shrink-0" />
+                  入队
                 </button>
                 <button
                   type="button"
-                  onClick={() => void cancelStream()}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
+                  disabled={!input.trim()}
+                  onClick={() => void handleSteerNow()}
+                  title="仅向主控注入软纠偏，绝不打断已委派的子 Bot（⌘Enter）"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-40"
                 >
-                  <Square className="h-3 w-3 shrink-0 fill-current" />
-                  停止
+                  <Compass className="h-3.5 w-3.5 shrink-0" />
+                  仅纠偏主控
                 </button>
+                <button
+                  type="button"
+                  disabled={!input.trim()}
+                  onClick={() => void handleForkParallel()}
+                  title="不打断主线，分叉新分支并行处理"
+                  className="hidden shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)] disabled:opacity-40 sm:inline-flex"
+                >
+                  <GitFork className="h-3.5 w-3.5 shrink-0" />
+                  分叉
+                </button>
+                <div className="relative inline-flex overflow-hidden rounded-xl bg-rose-600 text-white">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStopMenuOpen(false);
+                      void cancelStream(undefined, { cascade: false });
+                    }}
+                    title="默认仅停当前主控，保留已委派的子 Bot 继续完成"
+                    className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium hover:bg-rose-700"
+                  >
+                    <Square className="h-3 w-3 shrink-0 fill-current" />
+                    仅停主控
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStopMenuOpen((v) => !v)}
+                    aria-label="选择停止范围"
+                    className="cursor-pointer border-l border-white/20 px-1.5 py-1.5 hover:bg-rose-700"
+                  >
+                    <ChevronDown className="h-3 w-3" />
+                  </button>
+                </div>
+
+                {stopMenuOpen && (
+                  <div className="craft-float anim-enter absolute bottom-10 right-0 z-30 w-56 rounded-2xl p-1.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStopMenuOpen(false);
+                        void cancelStream(undefined, { cascade: false });
+                      }}
+                      className="flex w-full cursor-pointer flex-col rounded-xl px-3 py-2 text-left hover:bg-[var(--bg-elevated)]"
+                    >
+                      <span className="font-semibold text-[var(--fg-primary)]">仅停止当前主控</span>
+                      <span className="text-[10.5px] text-[var(--fg-muted)]">已委派的子 Bot 继续跑完并回传</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStopMenuOpen(false);
+                        void cancelStream(undefined, { cascade: true });
+                      }}
+                      className="mt-0.5 flex w-full cursor-pointer flex-col rounded-xl px-3 py-2 text-left text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                    >
+                      <span className="font-semibold">级联停止全部（含子 Bot）</span>
+                      <span className="text-[10.5px] opacity-80">同时中止整条委派链中的所有任务</span>
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <button
                 type="button"
                 onClick={() => void handleSend()}
                 disabled={(!input.trim() && attachments.length === 0) || (!activeBotId && !activeGroupId)}
-                className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                className="btn-apex-primary inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-1.5 text-xs font-medium disabled:opacity-45"
               >
                 <Send className="h-3.5 w-3.5 shrink-0" />
                 发送
@@ -1966,6 +2470,15 @@ export function ChatWorkspace() {
           </div>
         </div>
       </div>
+
+      {/* 上下文 X 光手术刀 */}
+      <ContextXRayModal
+        open={xrayOpen}
+        onClose={() => setXrayOpen(false)}
+        onCompact={async () => {
+          flashNotice(await compactActiveSession());
+        }}
+      />
 
       {/* 图片放大 Lightbox（支持左右切换、键盘 ←/→、缩放与底部缩略图切换条） */}
       {lightboxState && (

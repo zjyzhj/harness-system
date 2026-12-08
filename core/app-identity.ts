@@ -7,7 +7,9 @@ import { basename, join } from "node:path";
 
 export type AppKind = "app" | "cli" | "system" | "unknown";
 export type BrandId =
-  | "cursor" | "agy" | "codex" | "claude" | "vscode" | "chrome" | "safari"
+  | "cursor" | "agy" | "codex" | "claude" | "gemini" | "opencode" | "qwen"
+  | "aider" | "copilot" | "amp" | "cline" | "kiro" | "goose" | "auggie" | "droid"
+  | "vscode" | "chrome" | "safari"
   | "finder" | "terminal" | "iterm" | "electron" | "wechat" | "feishu"
   | "macos" | "disk" | "usb" | "network" | "shell" | "node" | "python"
   | "unknown";
@@ -38,6 +40,17 @@ const BRAND_MARK: Record<BrandId, string> = {
   agy: "Ag",
   codex: "Cx",
   claude: "Cl",
+  gemini: "Gm",
+  opencode: "Oc",
+  qwen: "Qw",
+  aider: "Ai",
+  copilot: "Cp",
+  amp: "Am",
+  cline: "Cn",
+  kiro: "Kr",
+  goose: "Gs",
+  auggie: "Au",
+  droid: "Dr",
   vscode: "VS",
   chrome: "Ch",
   safari: "Sf",
@@ -61,7 +74,18 @@ const BRAND_LABEL: Partial<Record<BrandId, string>> = {
   cursor: "Cursor",
   agy: "Antigravity",
   codex: "Codex",
-  claude: "Claude",
+  claude: "Claude Code",
+  gemini: "Gemini CLI",
+  opencode: "OpenCode",
+  qwen: "Qwen Code",
+  aider: "Aider",
+  copilot: "GitHub Copilot",
+  amp: "Amp",
+  cline: "Cline",
+  kiro: "Kiro",
+  goose: "Goose",
+  auggie: "Auggie",
+  droid: "Droid",
   vscode: "VS Code",
   chrome: "Chrome",
   safari: "Safari",
@@ -84,6 +108,17 @@ export function detectBrand(raw: string): BrandId {
   if (/\bagy\b|antigravity/.test(s)) return "agy";
   if (/codex/.test(s)) return "codex";
   if (/claude/.test(s)) return "claude";
+  if (/\bgemini\b/.test(s)) return "gemini";
+  if (/\bopencode\b/.test(s)) return "opencode";
+  if (/\bqwen\b/.test(s)) return "qwen";
+  if (/\baider\b/.test(s)) return "aider";
+  if (/\bcopilot\b/.test(s)) return "copilot";
+  if (/\bamp\b/.test(s)) return "amp";
+  if (/\bcline\b/.test(s)) return "cline";
+  if (/\bkiro\b/.test(s)) return "kiro";
+  if (/\bgoose\b/.test(s)) return "goose";
+  if (/\bauggie\b|augment/.test(s)) return "auggie";
+  if (/\bdroid\b/.test(s)) return "droid";
   if (/visual studio code|code helper|\/code$|com\.microsoft\.vscode/.test(s)) return "vscode";
   if (/google chrome|chrome helper|chromium/.test(s)) return "chrome";
   if (/safari/.test(s)) return "safari";

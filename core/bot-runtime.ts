@@ -106,6 +106,21 @@ export class BotRuntime {
     return this.pendingSteers.get(sessionId)?.length ?? 0;
   }
 
+  /** 执行用户显式批准的一条 Dry-Run 暂存变更（跳过本步 Dry-Run 拦截，保留权限/审计/快照/DLP） */
+  async executeApprovedDryRun(
+    bot: Bot,
+    item: { tool: string; args: Record<string, unknown>; sessionId: string },
+  ): Promise<ToolOutcome> {
+    return this.executeTool(
+      bot,
+      { callId: `dry-approve-${Date.now()}`, tool: item.tool, args: item.args },
+      `批准影子演练操作：${item.tool}`,
+      0,
+      item.sessionId,
+      { sources: [], sessionId: item.sessionId, bypassDryRun: true },
+    );
+  }
+
   private drainSteers(sessionId?: string): string[] {
     if (!sessionId) return [];
     const arr = this.pendingSteers.get(sessionId);
@@ -216,11 +231,17 @@ export class BotRuntime {
     const window = contextWindowOf(provider, model);
     /** 这一轮所有模型调用的用量（工具轮、推理预想、自检、压缩、收尾） */
     const meter = { input: 0, output: 0, calls: 0, cached: 0 };
-    const meterAdd = (r?: Pick<CompletionResult, "usage"> | null) => {
+    let estInputTotal = 0;
+    let estOutputTotal = 0;
+    const meterAdd = (r?: Pick<CompletionResult, "usage"> | null, fallbackEst?: { inText?: string; outText?: string }) => {
       meter.calls++;
       meter.input += r?.usage?.inputTokens ?? 0;
       meter.output += r?.usage?.outputTokens ?? 0;
       meter.cached += r?.usage?.cachedTokens ?? 0;
+      if (fallbackEst) {
+        if (fallbackEst.inText) estInputTotal += textTokens(fallbackEst.inText);
+        if (fallbackEst.outText) estOutputTotal += textTokens(fallbackEst.outText);
+      }
     };
     let planNote = "";
     // 首次加载本地向量模型要十几秒，这里最多等 3 秒，没回来就这一轮不带回想
@@ -274,13 +295,19 @@ export class BotRuntime {
           : m);
     const trimmed = await trimHistoryToBudget(history, session?.lastSeq ?? 0, async (msgs) => {
       try {
-        const r = await this.deps.providers.complete(provider, {
+        const routedSummary = this.deps.governor?.get().autoRouteFastModel
+          ? this.deps.governor.routeProvider("summary", this.deps.providers.list(), provider.id).provider
+          : null;
+        const sumProvider = routedSummary ?? provider;
+        const sumModel = routedSummary && routedSummary.id !== provider.id ? routedSummary.model : baseModel;
+        const sumUser = msgs.map((m) => `${m.role}: ${m.content}`).join("\n");
+        const r = await this.deps.providers.complete(sumProvider, {
           system: "把以下对话（可能含已有摘要）合并压缩为一份要点摘要（中文，不超过 12 条），保留人名、决定、待办与关键数字，不要多余内容。",
-          user: msgs.map((m) => `${m.role}: ${m.content}`).join("\n"),
-          model: baseModel,
+          user: sumUser,
+          model: sumModel,
           signal: AbortSignal.timeout(45_000),
         });
-        meterAdd(r);
+        meterAdd(r, { inText: sumUser, outText: r.text });
         return r.text;
       } catch {
         return null;
@@ -311,9 +338,16 @@ export class BotRuntime {
       // 流式时撤回的旁白仍可能留在 timeline：若后文几乎复述前文，落盘时丢掉较短/较早的那段，避免「整轮结束格式一跳还像重复」
       const coalesced = coalesceNarrationBlocks(body);
       const blocks = turn.sources.length ? [...coalesced, { type: "sources" as const, items: turn.sources }] : coalesced;
+      let estimated = false;
+      if (meter.calls > 0 && meter.input === 0 && meter.output === 0 && (estInputTotal > 0 || estOutputTotal > 0)) {
+        // 仅当整轮模型（如 CLI / 本地适配器）完全未回传真实 usage 时，使用字符估算值兜底，避免仪表盘 0.0k 与预算熔断失灵
+        meter.input = estInputTotal;
+        meter.output = estOutputTotal;
+        estimated = true;
+      }
       const usage = meter.calls ? { usage: { ...meter }, tokensUsed: meter.input + meter.output || undefined } : {};
       this.recordRich(bot.id, sessionId, userContent, blocks, { ...(meta ?? { providerId: provider.id, latencyMs: Date.now() - started, streamed: true }), ...usage, ...opts.meta }, input.from, opts.skipUserRecord);
-      if (meter.calls) this.deps.onUsage?.({ botId: bot.id, providerId: provider.id, model: model ?? provider.model, ...meter });
+      if (meter.calls) this.deps.onUsage?.({ botId: bot.id, providerId: provider.id, model: model ?? provider.model, ...meter, ...(estimated ? { estimated: true } : {}) });
       return { text: replyText, toolCalls, memoryEvents, usedSkills, content: blocks };
     };
     /** 本轮结束前：用户定了规范 / bot 声称记下了，但没调用保存工具时兜底落盘，返回「已记住」卡片 */
@@ -401,7 +435,8 @@ export class BotRuntime {
       } finally {
         opts.signal?.removeEventListener("abort", relayAbort);
       }
-      meterAdd(r);
+      const estPromptStr = `${context}\n${history.map((h) => contentText(h.content)).join("\n")}\n${typeof userForModel === "string" ? userForModel : contentText(userForModel)}`;
+      meterAdd(r, { inText: estPromptStr, outText: r.text || roundText() });
       if (opts.signal?.aborted) {
         // cursor 等 CLI 可能在 kill 前已带回比流式更长的全文
         const cur = stripToolBlocks(roundText());
@@ -936,13 +971,45 @@ export class BotRuntime {
     const raw = t.args ?? {};
     let args = raw;
     if (turn.signal?.aborted) return { output: "❌ 用户已停止，这一步没有执行" };
-    // Wave 2：隐私飞行模式（拦截外网工具）与影子演练模式（拦截破坏性写盘/命令执行）
+    // Wave 2：隐私飞行模式（拦截一切外网工具、外部 Coding CLI 与非本机 MCP；bash.run 强制走断网 Seatbelt 沙箱）
     const activeGov = this.deps.governor?.get();
-    if (activeGov?.airGapMode && /^(?:web\.|browser\.open|browser\.goto|webhook\.post|share\.publish)/.test(t.tool)) {
-      return { output: `❌ 隐私飞行模式（Air-Gap）已开启，已拦截外网工具调用（${t.tool}）。如需联网请在「设置 → 系统权限与安全」关闭飞行模式。` };
+    if (activeGov?.airGapMode) {
+      if (/^(?:web\.|browser\.|webhook\.|share\.|cli\.agent$)/.test(t.tool)) {
+        return { output: `❌ 隐私飞行模式（Air-Gap）已开启，已拦截外网/云端工具调用（${t.tool}）。如需联网请在「设置 → 系统权限与安全」关闭飞行模式。` };
+      }
+      if (t.tool.startsWith("mcp:") && !t.tool.startsWith("mcp:computer/")) {
+        return { output: `❌ 隐私飞行模式（Air-Gap）已开启，已拦截外部 MCP 工具调用（${t.tool}）。` };
+      }
     }
-    if (activeGov?.dryRunMode && /^(?:fs\.write|fs\.edit|fs\.delete|fs\.move|shell\.exec|bash\.run|cli\.agent|desktop\.(?:click|type|key))/.test(t.tool)) {
+    if (activeGov?.dryRunMode && !turn.bypassDryRun && /^(?:fs\.write|fs\.edit|fs\.delete|fs\.move|shell\.exec|bash\.run|cli\.agent|desktop\.(?:click|type|key))/.test(t.tool)) {
+      if (this.deps.dryRunStage) {
+        const staged = this.deps.dryRunStage.stage({
+          sessionId: sessionId || turn.sessionId || "default",
+          botId: bot.id,
+          tool: t.tool,
+          args: raw,
+        });
+        this.deps.onDryRunStaged?.(staged);
+        const diffHint = staged.previewDiff ? `\n预览：\n${staged.previewDiff.slice(0, 1200)}` : "";
+        return {
+          output: `🧪 [影子演练模式 Dry-Run] 已暂存变更提案（ID: ${staged.id}，操作：${staged.summary}），尚未改动磁盘。用户可在界面的「影子演练审阅卡」查看预览并一键批准真实执行或丢弃。${diffHint}`,
+        };
+      }
       return { output: `🧪 [影子演练模式 Dry-Run] 已拦截实际修改/执行，仅预览操作：${t.tool}（${summarizeToolCall(t.tool, t.args) || "无参数"}）。如需真实落盘，请关闭影子演练模式。` };
+    }
+    // Wave 3：Shell / Coding CLI 执行前自动拍摄 APFS CoW 工作区快照（每轮每个目录仅拍一次）
+    if (activeGov?.autoSnapshotBeforeShell && this.deps.onAutoSnapshot && (t.tool === "bash.run" || t.tool === "cli.agent")) {
+      const targetWs = String(raw.cwd ?? "").trim()
+        || this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim()
+        || codingDirList(bot)[0]
+        || this.workspaceOf(bot);
+      if (targetWs) {
+        turn.snapshottedDirs ??= new Set<string>();
+        if (!turn.snapshottedDirs.has(targetWs)) {
+          turn.snapshottedDirs.add(targetWs);
+          await this.deps.onAutoSnapshot(targetWs, `auto:${t.tool}`).catch(() => {});
+        }
+      }
     }
     if (turn.unattended && t.tool.startsWith("ui.")) {
       return { output: "❌ 现在是无人值守的自动执行，没有用户能回答或确认。不要再提问，信息不全就自己做合理假设（在产出开头写明假设），直接完成任务。" };
@@ -1025,13 +1092,42 @@ export class BotRuntime {
         env[n] = v;
         if (!used.includes(n)) used.push(n);
       }
-      args = { ...args, shownCommand: cmd, signal: turn.signal, env, extraRisks: used.map((n) => `命令里用了密钥 ${n}`) };
+      const sandboxWs = String(raw.cwd ?? "").trim()
+        || this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim()
+        || codingDirList(bot)[0]
+        || this.workspaceOf(bot)
+        || process.cwd();
+      const useSandbox = Boolean(activeGov?.seatbeltSandbox || activeGov?.airGapMode);
+      args = {
+        ...args,
+        shownCommand: cmd,
+        signal: turn.signal,
+        env,
+        extraRisks: used.map((n) => `命令里用了密钥 ${n}`),
+        ...(useSandbox ? { sandbox: { workspaceDir: sandboxWs, allowNetwork: !activeGov?.airGapMode } } : {}),
+      };
     }
     const out = await this.tools.run({
       bot, tool: t.tool, args, originalText, depth, sessionId, turn,
     });
     if (used.length) this.deps.audit?.append({ botId: bot.id, cap: "secret", action: `use:${t.tool}`, args: used.join(","), granted: true, ok: !out.output.startsWith("❌") });
-    const finalOut = used.length && this.deps.secrets ? { ...out, output: this.deps.secrets.redact(out.output, used) } : out;
+    let safeOutput = used.length && this.deps.secrets ? this.deps.secrets.redact(out.output, used) : out.output;
+    // 主链路 DLP 脱敏：防止工具返回（如 cat .env / 环境变量打印）把真实密钥或云商凭证喂给模型
+    if (this.deps.dlp && safeOutput) {
+      const scrubbed = this.deps.dlp.scrub(safeOutput);
+      if (scrubbed.redactedCount > 0) {
+        safeOutput = scrubbed.text;
+        this.deps.audit?.append({
+          botId: bot.id,
+          cap: "dlp",
+          action: `scrub:${t.tool}`,
+          args: scrubbed.findings.join(",").slice(0, 200),
+          granted: true,
+          ok: true,
+        });
+      }
+    }
+    const finalOut = safeOutput !== out.output ? { ...out, output: safeOutput } : out;
     // 演示录制：引擎内对参数/输出打码；demo.* 自身会被跳过
     this.deps.demo?.record(bot.id, {
       tool: t.tool,
@@ -2339,6 +2435,21 @@ export class BotRuntime {
     }
     if (["fs.read", "fs.write", "fs.edit", "fs.list", "fs.glob", "fs.search", "fs.mkdir", "fs.delete", "bash.run", "web.fetch", "notify"].includes(t.tool)) {
       if (!this.deps.executor) return { output: `工具 ${t.tool} 未启用（executor 未注入）` };
+      if (t.tool === "notify" && this.deps.consent) {
+        if (this.deps.consent.commandRule(bot.id, "notify") === "deny") {
+          return { output: "❌ 系统通知已被权限规则禁止" };
+        }
+        const summary = this.deps.consent.actionSummary("notify", String(args.title ?? ""), args);
+        if (this.deps.consent.matchActionRule(summary)?.decision === "ask_first") {
+          const gate = await this.deps.consent.request(
+            bot.id,
+            "notify",
+            `发送系统通知：${String(args.title ?? "通知")} — ${String(args.body ?? "").slice(0, 80)}`,
+            { unattended: !!turn?.unattended, tool: "notify", args },
+          );
+          if (!gate.granted) return { output: "❌ 用户拒绝发送系统通知" };
+        }
+      }
       const projectRoot = this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim();
       const browseRoots = [...new Set([...codingDirList(bot), ...(projectRoot ? [projectRoot] : [])])];
       const extraRoots = t.tool === "bash.run" ? browseRoots : [];

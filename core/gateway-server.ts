@@ -68,6 +68,16 @@ export class GatewayServer {
     accepted?: boolean;
     priority?: string;
   }>) | null = null;
+  /** 事件驱动流水线入站触发：POST /pipelines/:token */
+  onPipelineWebhook: ((
+    token: string,
+    body: unknown,
+  ) => Promise<{ ok: boolean; runId?: string; pipelineName?: string; error?: string }>) | null = null;
+  /** 外部消息渠道（飞书/钉钉/企微/Slack）入站回调：POST /channels/:id/inbound */
+  onChannelInbound: ((
+    channelId: string,
+    body: unknown,
+  ) => Promise<{ ok: boolean; challenge?: string; accepted?: boolean; error?: string }>) | null = null;
   private routineLimiter = new SlidingWindowLimiter();
 
   constructor(
@@ -111,6 +121,63 @@ export class GatewayServer {
           return;
         }
         const routineMatch = url.match(/^\/routines\/([A-Za-z0-9_-]+)$/);
+        const pipelineMatch = url.match(/^\/pipelines\/([A-Za-z0-9_-]+)$/);
+        if (req.method === "POST" && pipelineMatch) {
+          if (!this.onPipelineWebhook) {
+            res.writeHead(503, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "pipelines not configured" }));
+            return;
+          }
+          const token = pipelineMatch[1]!;
+          const ip = this.clientIp(req);
+          if (!this.routineLimiter.allow(`pipe:${token}`, 20, 60_000) || !this.routineLimiter.allow(`ip:${ip}`, 60, 60_000)) {
+            res.writeHead(429, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "rate limited" }));
+            return;
+          }
+          let body = "";
+          req.on("data", (c) => { if (body.length <= 256 * 1024) body += c; });
+          req.on("end", () => {
+            let parsed: unknown = body;
+            try { if (body.trim()) parsed = JSON.parse(body); } catch { /* raw string */ }
+            void this.onPipelineWebhook!(token, parsed).then((r) => {
+              if (res.headersSent) return;
+              res.writeHead(r.ok ? 202 : 404, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(r));
+            }).catch(() => {
+              if (!res.headersSent) { res.writeHead(500, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "pipeline failed" })); }
+            });
+          });
+          return;
+        }
+        const channelMatch = url.match(/^\/channels\/([A-Za-z0-9_-]+)\/inbound$/);
+        if (req.method === "POST" && channelMatch) {
+          if (!this.onChannelInbound) {
+            res.writeHead(503, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "channels not configured" }));
+            return;
+          }
+          const channelId = channelMatch[1]!;
+          let body = "";
+          req.on("data", (c) => { if (body.length <= 256 * 1024) body += c; });
+          req.on("end", () => {
+            let parsed: unknown = {};
+            try { if (body.trim()) parsed = JSON.parse(body); } catch { /* ignore */ }
+            void this.onChannelInbound!(channelId, parsed).then((r) => {
+              if (res.headersSent) return;
+              if (r.challenge) {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ challenge: r.challenge }));
+                return;
+              }
+              res.writeHead(r.ok ? 200 : 404, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(r));
+            }).catch(() => {
+              if (!res.headersSent) { res.writeHead(500, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "channel inbound failed" })); }
+            });
+          });
+          return;
+        }
         if (req.method === "POST" && routineMatch) {
           if (!this.onRoutine) {
             res.writeHead(503, { "Content-Type": "application/json" });

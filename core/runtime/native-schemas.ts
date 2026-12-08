@@ -121,7 +121,10 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
     schema: obj({
       task: { type: "string", description: "交给 Coding CLI 完成的明确编码任务" },
       cwd: { type: "string", description: "工程根目录绝对路径（可选，默认正在看的工程）" },
-      cli: { type: "string", enum: ["cursor", "agy", "claude", "codex"], description: "指定 Coding CLI（可选）" },
+      cli: {
+        type: "string",
+        description: "指定 Coding CLI（可选，支持 cursor/agy/claude/codex/gemini/opencode/qwen/aider/copilot/amp/cline/kiro/goose/auggie/droid 及自定义 CLI）",
+      },
       fresh: { type: "boolean", description: "是否新开会话而非续上次会话" },
     }, ["task"]),
   },

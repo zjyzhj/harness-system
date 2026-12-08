@@ -1,5 +1,5 @@
-import React, { Suspense, lazy, useEffect, useState } from "react";
-import { X } from "lucide-react";
+import React, { Component, Suspense, lazy, useEffect, useRef, useState } from "react";
+import { RotateCw, X } from "lucide-react";
 import { useAppStore, type StageTab } from "./store/appStore";
 import { ActivityRail } from "./components/ActivityRail";
 import { BotSidebar } from "./components/BotSidebar";
@@ -7,13 +7,86 @@ import { ChatWorkspace } from "./components/ChatWorkspace";
 import { LiveStage } from "./components/LiveStage";
 import { ToastHost } from "./components/ToastHost";
 
-// 路由与重面板代码拆分（压低首屏 JS 体积）
-const MissionControl = lazy(() => import("./components/MissionControl").then((m) => ({ default: m.MissionControl })));
-const IssueBoardView = lazy(() => import("./components/IssueBoardView").then((m) => ({ default: m.IssueBoardView })));
-const StudioHub = lazy(() => import("./components/StudioHub").then((m) => ({ default: m.StudioHub })));
-const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
-const ShortcutsModal = lazy(() => import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })));
-const BotConfigModal = lazy(() => import("./components/BotConfigModal").then((m) => ({ default: m.BotConfigModal })));
+/** 捕获懒加载分包失效（例如开发期间重新构建替换了 dist hash 文件）并自动单次刷新恢复，避免白屏 */
+function lazyWithChunkRecovery<T extends React.ComponentType<any>>(factory: () => Promise<{ default: T }>) {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isChunkErr = /dynamically imported module|module script|ChunkLoadError|Loading chunk|ERR_FILE_NOT_FOUND/i.test(msg);
+      if (isChunkErr && typeof window !== "undefined") {
+        const key = "harness_chunk_reload_at";
+        const last = Number(sessionStorage.getItem(key) || "0");
+        if (Date.now() - last > 8_000) {
+          sessionStorage.setItem(key, String(Date.now()));
+          window.location.reload();
+          return new Promise<never>(() => {});
+        }
+      }
+      throw err;
+    }
+  });
+}
+
+class AppErrorBoundary extends Component<
+  { children: React.ReactNode; onReset?: () => void },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    const msg = this.state.error.message || String(this.state.error);
+    const isChunkErr = /dynamically imported module|module script|ChunkLoadError|ERR_FILE_NOT_FOUND/i.test(msg);
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center bg-[var(--bg-canvas)] p-8 text-center text-[var(--fg-primary)]">
+        <div className="craft-card max-w-md space-y-3 rounded-2xl p-6">
+          <div className="text-sm font-semibold">
+            {isChunkErr ? "前端构建已更新，旧页面分包已过期" : "当前视图渲染异常"}
+          </div>
+          <p className="break-all font-mono text-[11px] text-[var(--fg-muted)]">{msg}</p>
+          <div className="flex items-center justify-center gap-2 pt-1">
+            {this.props.onReset && (
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ error: null });
+                  this.props.onReset?.();
+                }}
+                className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-elevated)]"
+              >
+                返回对话
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:opacity-90"
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              重新加载界面
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
+// 路由与重面板代码拆分（压低首屏 JS 体积 + 分包过期自动恢复）
+const MissionControl = lazyWithChunkRecovery(() => import("./components/MissionControl").then((m) => ({ default: m.MissionControl })));
+const InboxTriageView = lazyWithChunkRecovery(() => import("./components/InboxTriageView").then((m) => ({ default: m.InboxTriageView })));
+const IssueBoardView = lazyWithChunkRecovery(() => import("./components/IssueBoardView").then((m) => ({ default: m.IssueBoardView })));
+const StudioHub = lazyWithChunkRecovery(() => import("./components/StudioHub").then((m) => ({ default: m.StudioHub })));
+const CommandPalette = lazyWithChunkRecovery(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
+const ShortcutsModal = lazyWithChunkRecovery(() => import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })));
+const BotConfigModal = lazyWithChunkRecovery(() => import("./components/BotConfigModal").then((m) => ({ default: m.BotConfigModal })));
+const CinematicOnboardingModal = lazyWithChunkRecovery(() => import("./components/CinematicOnboardingModal").then((m) => ({ default: m.CinematicOnboardingModal })));
 
 function PanelFallback() {
   return (
@@ -40,14 +113,27 @@ export function App() {
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const errorBanner = useAppStore((s) => s.errorBanner);
   const clearError = useAppStore((s) => s.clearError);
+  const selectBot = useAppStore((s) => s.selectBot);
+  const selectSession = useAppStore((s) => s.selectSession);
+  const cmdOpen = useAppStore((s) => s.cmdOpen);
+  const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
+  const editingBotId = useAppStore((s) => s.editingBotId);
+  const warRoomMode = useAppStore((s) => s.warRoomMode);
+  const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
+  const zenMode = useAppStore((s) => s.zenMode);
   const [isNarrow, setIsNarrow] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 920 : false));
+  const prevNarrowRef = useRef(isNarrow);
 
-  // 支持副屏独立拆窗模式（?detached=diffs|timeline|artifact|board）
-  const detachedMode =
-    typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("detached") : null;
+  // 支持副屏独立拆窗模式（?detached=diffs|timeline|artifact|board&botId=...&sessionId=...）
+  const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const detachedMode = urlParams?.get("detached") ?? null;
+  const detachedBotId = urlParams?.get("botId") ?? null;
+  const detachedSessionId = urlParams?.get("sessionId") ?? null;
 
   useEffect(() => {
-    void init().then(() => {
+    void init().then(async () => {
+      if (detachedBotId) await selectBot(detachedBotId);
+      if (detachedSessionId) await selectSession(detachedSessionId);
       if (detachedMode === "board") {
         setSpace("board");
       } else if (detachedMode === "diffs" || detachedMode === "timeline" || detachedMode === "artifact") {
@@ -55,15 +141,17 @@ export function App() {
         openStage(detachedMode as StageTab);
       }
     });
-  }, [init, detachedMode, setSpace, openStage]);
+  }, [init, detachedMode, detachedBotId, detachedSessionId, setSpace, openStage, selectBot, selectSession]);
 
-  // 窄屏响应式自适应：窗口缩窄时自动收折侧边栏防止挤压主对话区
+  // 窄屏响应式自适应：仅在跨越 920px 断点时切换，避免宽屏下拖拽微调窗口强制弹回用户手动收起的侧边栏
   useEffect(() => {
     const onResize = () => {
       const narrow = window.innerWidth < 920;
       setIsNarrow(narrow);
-      if (narrow) setSidebarOpen(false);
-      else setSidebarOpen(true);
+      if (prevNarrowRef.current !== narrow) {
+        prevNarrowRef.current = narrow;
+        setSidebarOpen(!narrow);
+      }
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
@@ -71,13 +159,32 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        !!target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setWarRoomMode(!warRoomMode);
+      } else if (e.key === "Escape" && warRoomMode) {
+        e.preventDefault();
+        setWarRoomMode(false);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCmdOpen(true);
       } else if ((e.metaKey || e.ctrlKey) && e.key === "/") {
         e.preventDefault();
         setShortcutsOpen(true);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "i") {
+        if (isEditable) return;
+        e.preventDefault();
+        setSpace("inbox");
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        if (isEditable) return;
         e.preventDefault();
         setSpace("board");
       } else if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
@@ -102,13 +209,23 @@ export function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key === "4") {
         e.preventDefault();
         setSpace("capabilities");
-      } else if (e.key === "Escape" && space !== "chat" && space !== "mission" && space !== "board") {
+      } else if (
+        e.key === "Escape" &&
+        !e.defaultPrevented &&
+        !isEditable &&
+        !cmdOpen &&
+        !shortcutsOpen &&
+        !editingBotId &&
+        space !== "chat" &&
+        space !== "mission" &&
+        space !== "board"
+      ) {
         setSpace("chat");
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [space, setSpace, setCmdOpen, setShortcutsOpen, stageOpen, openStage, closeStage]);
+  }, [space, setSpace, setCmdOpen, setShortcutsOpen, stageOpen, openStage, closeStage, cmdOpen, shortcutsOpen, editingBotId, warRoomMode, setWarRoomMode]);
 
   // 副屏拆窗模式：全窗专注显示 Diff/时间轴/画布 或 任务看板
   if (detachedMode === "board") {
@@ -141,37 +258,45 @@ export function App() {
         </div>
       )}
       <div className="relative flex min-h-0 flex-1">
-        <ActivityRail />
-        <Suspense fallback={<PanelFallback />}>
-          {space === "mission" ? (
-            <MissionControl />
-          ) : space === "board" ? (
-            <IssueBoardView />
-          ) : space === "chat" ? (
-            <>
-              {isNarrow ? (
-                sidebarOpen && (
-                  <div className="fixed inset-y-0 left-[68px] z-30 flex shadow-2xl">
-                    <BotSidebar />
-                    <div className="fixed inset-0 -z-10 bg-black/30" onClick={() => setSidebarOpen(false)} />
-                  </div>
-                )
-              ) : (
-                sidebarOpen && <BotSidebar />
-              )}
-              <ChatWorkspace />
-              <LiveStage />
-            </>
-          ) : (
-            <StudioHub />
-          )}
-        </Suspense>
+        {!warRoomMode && <ActivityRail />}
+        <AppErrorBoundary onReset={() => setSpace("chat")}>
+          <Suspense fallback={<PanelFallback />}>
+            {space === "mission" ? (
+              <MissionControl />
+            ) : space === "inbox" ? (
+              <InboxTriageView />
+            ) : space === "board" ? (
+              <IssueBoardView />
+            ) : space === "chat" ? (
+              <>
+                {!zenMode &&
+                  (isNarrow ? (
+                    sidebarOpen && (
+                      <div className="fixed inset-y-0 left-[68px] z-30 flex shadow-2xl">
+                        <BotSidebar />
+                        <div className="fixed inset-0 -z-10 bg-black/30" onClick={() => setSidebarOpen(false)} />
+                      </div>
+                    )
+                  ) : (
+                    sidebarOpen && <BotSidebar />
+                  ))}
+                <ChatWorkspace />
+                {!zenMode && <LiveStage />}
+              </>
+            ) : (
+              <StudioHub />
+            )}
+          </Suspense>
+        </AppErrorBoundary>
       </div>
-      <Suspense fallback={null}>
-        <CommandPalette />
-        <ShortcutsModal />
-        <BotConfigModal />
-      </Suspense>
+      <AppErrorBoundary>
+        <Suspense fallback={null}>
+          <CommandPalette />
+          <ShortcutsModal />
+          <BotConfigModal />
+          <CinematicOnboardingModal />
+        </Suspense>
+      </AppErrorBoundary>
       <ToastHost />
     </div>
   );

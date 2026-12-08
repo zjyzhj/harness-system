@@ -306,10 +306,16 @@ export class Store {
   }
 
   private messageListeners = new Set<(m: ChatMessage) => void>();
+  private sessionDeletedListeners = new Set<(sessionId: string) => void>();
   /** 订阅新消息落盘（主进程据此把后台产生的消息实时推给界面） */
   onMessageAdded(fn: (m: ChatMessage) => void): () => void {
     this.messageListeners.add(fn);
     return () => this.messageListeners.delete(fn);
+  }
+  /** 订阅会话删除（供 SQLite FTS5 等二级索引同步清理） */
+  onSessionDeleted(fn: (sessionId: string) => void): () => void {
+    this.sessionDeletedListeners.add(fn);
+    return () => this.sessionDeletedListeners.delete(fn);
   }
 
   addMessage(m: ChatMessage): ChatMessage {
@@ -483,6 +489,41 @@ export class Store {
     this.messageCache.delete(sessionId);
     try { rmSync(this.msgPath(sessionId), { force: true }); } catch {}
     this.persist("sessions.json", this.sessions);
+    for (const fn of this.sessionDeletedListeners) {
+      try { fn(sessionId); } catch { /* ignore */ }
+    }
+  }
+
+  /** 启动时清理异常崩溃/重启残留的 partial=true 僵尸草稿标记，转为静态 interrupted 标记 */
+  clearStalePartialMessages(): number {
+    const dir = join(this.home, MSG_DIR);
+    if (!existsSync(dir)) return 0;
+    let fixed = 0;
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".jsonl")) continue;
+      const fp = join(dir, f);
+      let raw = "";
+      try { raw = readFileSync(fp, "utf8"); } catch { continue; }
+      if (!raw.includes('"partial":true')) continue;
+      const sid = basename(f, ".jsonl");
+      let dirty = false;
+      const msgs = this.readSession(sid).map((m) => {
+        if (m.meta?.partial) {
+          dirty = true;
+          fixed++;
+          const nextMeta = { ...m.meta };
+          delete nextMeta.partial;
+          nextMeta.interrupted = true;
+          return { ...m, meta: nextMeta };
+        }
+        return m;
+      });
+      if (dirty) {
+        if (this.messageCache.has(sid)) this.cacheSet(sid, msgs);
+        this.rewriteSession(sid, msgs);
+      }
+    }
+    return fixed;
   }
 
   /** 确保会话索引存在（压缩边界要写 lastSeq，不能等首条消息才建） */

@@ -6,11 +6,12 @@ import type { StreamBlock } from "@shared/ipc-contract";
 export type { StreamDraft };
 export { applyStreamBlockToDraft, createEmptyStreamDraft };
 
-export type SpaceId = "mission" | "board" | "chat" | "automation" | "assets" | "capabilities" | "settings";
+export type SpaceId = "mission" | "inbox" | "board" | "chat" | "automation" | "assets" | "capabilities" | "settings";
 export type StageTab = "diffs" | "browser" | "artifact" | "timeline";
 export type ThemeMode = "auto" | "light" | "dark";
-export type PaletteId = "default" | "forest" | "midnight";
+export type PaletteId = "default" | "titanium" | "aurora" | "forest" | "midnight";
 export type DensityMode = "comfortable" | "standard" | "compact";
+export type HoloViewMode = "org" | "constellation" | "studio" | "fleet";
 
 // rAF 高频流式合帧缓冲：100 tok/s 爆发时每帧最多触发一次状态合并，且严格保留 text/thinking 到达顺序
 const rafPending = new Map<
@@ -23,6 +24,14 @@ const activeSendSessions = new Set<string>();
 // 防止快速连续点击切换智能体或会话时，先发后至的旧 IPC 响应反向覆盖最新选中态
 let selectBotSeq = 0;
 let selectSessionSeq = 0;
+let notifyBlockedWarnedThisSession = false;
+
+export interface NotifyStatusSnapshot {
+  state: "unknown" | "ok" | "blocked";
+  reason?: string;
+  muted?: boolean;
+  appLabel?: string;
+}
 
 export interface IssueCardItem {
   id: string;
@@ -59,7 +68,15 @@ export interface GroupItem {
   id: string;
   name: string;
   members: string[];
-  settings?: { goal?: string; relay?: boolean; maxTurns?: number };
+  admin?: string;
+  settings?: {
+    goal?: string;
+    mode?: "relay" | "parallel" | "debate";
+    relay?: boolean;
+    maxTurns?: number;
+    moderator?: string;
+    heldBotIds?: string[];
+  };
 }
 
 export interface BotItem {
@@ -70,9 +87,17 @@ export interface BotItem {
   providerId?: string;
   model?: string;
   agentCwd?: string;
+  agentCli?: string;
+  agentResume?: "auto" | "always" | "once";
   isMaster?: boolean;
   pinned?: boolean;
   hidden?: boolean;
+  section?: string;
+  chiefOfStaff?: boolean;
+  managedSections?: string[];
+  computer?: "off" | "host" | "desktop-local" | "desktop-cloud";
+  order?: number;
+  disabledSkills?: string[];
   avatar?: { shape: string; color: string };
   untrustedTemplate?: boolean;
 }
@@ -186,6 +211,10 @@ interface AppState {
   theme: ThemeMode;
   palette: PaletteId;
   density: DensityMode;
+  holoViewMode: HoloViewMode;
+  zenMode: boolean;
+  warRoomMode: boolean;
+  soundEnabled: boolean;
   sidebarOpen: boolean;
   dark: boolean;
   cmdOpen: boolean;
@@ -219,7 +248,9 @@ interface AppState {
   botStatuses: Record<string, { state: string; currentTask?: string }>;
   consents: ConsentPrompt[];
   planBySession: Record<string, PlanState>;
+  queuedBySession: Record<string, Array<{ id: string; text: string; createdAt: number }>>;
   inbox: { needs: any[]; info: any[]; done: any[] };
+  notifyStatus: NotifyStatusSnapshot | null;
   demoStatus: { recording: boolean; title?: string; stepCount?: number } | null;
   contextStats: { ratio?: number; liveTokens?: number; summaryTokens?: number; budgetTokens?: number; totalMessages?: number; canCompact?: boolean } | null;
 
@@ -228,6 +259,13 @@ interface AppState {
   setTheme: (mode: ThemeMode) => void;
   setPalette: (palette: PaletteId) => void;
   setDensity: (density: DensityMode) => void;
+  setHoloViewMode: (mode: HoloViewMode) => void;
+  setZenMode: (on: boolean) => void;
+  setWarRoomMode: (on: boolean) => void;
+  setSoundEnabled: (on: boolean) => void;
+  moveBotToSection: (botId: string, section: string | null) => Promise<void>;
+  renameSection: (from: string, to: string) => Promise<void>;
+  deleteSection: (name: string) => Promise<void>;
   setSidebarOpen: (open: boolean) => void;
   setCmdOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
@@ -242,6 +280,7 @@ interface AppState {
   setActiveArtifact: (artifact: ArtifactItem | null) => void;
   refreshCheckpoints: (sessionId?: string) => Promise<void>;
   refreshInbox: () => Promise<void>;
+  refreshNotifyStatus: () => Promise<void>;
   refreshDemoStatus: (botId?: string) => Promise<void>;
   refreshIssues: () => Promise<void>;
   refreshGroups: () => Promise<void>;
@@ -261,7 +300,10 @@ interface AppState {
   newThread: () => Promise<void>;
   sendMessage: (text: string, opts?: { think?: boolean; attachments?: Array<{ type: "image" | "file"; path?: string; name?: string; dataUrl?: string }> }) => Promise<void>;
   steerActiveSession: (text: string) => Promise<boolean>;
-  cancelStream: (sessionId?: string) => Promise<void>;
+  cancelStream: (sessionId?: string, opts?: { cascade?: boolean }) => Promise<void>;
+  enqueuePrompt: (sessionId: string, text: string) => void;
+  removeQueuedPrompt: (sessionId: string, id: string) => void;
+  shiftQueuedPrompt: (sessionId: string) => { id: string; text: string; createdAt: number } | null;
   compactActiveSession: () => Promise<string>;
   respondConsent: (id: string, decision: string) => Promise<void>;
   undoCheckpoint: (id: string, opts?: { force?: boolean }) => Promise<{ ok: boolean; conflict?: boolean; error?: string; action?: string; path?: string }>;
@@ -280,10 +322,10 @@ function applyThemeClass(mode: ThemeMode): boolean {
   return dark;
 }
 
-const DEFAULT_SECTION: Record<Exclude<SpaceId, "chat" | "mission" | "board">, string> = {
-  automation: "tasks",
+const DEFAULT_SECTION: Record<Exclude<SpaceId, "chat" | "mission" | "inbox" | "board">, string> = {
+  automation: "pipelines",
   assets: "kb",
-  capabilities: "skills",
+  capabilities: "integrations",
   settings: "models",
 };
 
@@ -330,9 +372,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   bridgeAvailable: !!getBridge(),
   space: "mission",
   hubSection: "models",
-  theme: (typeof localStorage !== "undefined" ? (localStorage.getItem("harness_theme") as ThemeMode) : null) || "auto",
+  theme: (() => {
+    if (typeof localStorage === "undefined") return "dark" as ThemeMode;
+    // v5.5 空间黑曜全息升级：首次进入默认启用最具视觉张力的曜石空间玻璃主题（用户仍可随时一键切换浅色/跟随系统）
+    if (!localStorage.getItem("harness_v55_holo_theme_boot")) {
+      try {
+        localStorage.setItem("harness_v55_holo_theme_boot", "1");
+        localStorage.setItem("harness_theme", "dark");
+      } catch { /* ignore */ }
+      return "dark" as ThemeMode;
+    }
+    return ((localStorage.getItem("harness_theme") as ThemeMode) || "dark");
+  })(),
   palette: (typeof localStorage !== "undefined" ? (localStorage.getItem("harness_palette") as PaletteId) : null) || "default",
   density: (typeof localStorage !== "undefined" ? (localStorage.getItem("harness_density") as DensityMode) : null) || "standard",
+  holoViewMode: (typeof localStorage !== "undefined" ? (localStorage.getItem("harness_holo_view") as HoloViewMode) : null) || "org",
+  zenMode: typeof localStorage !== "undefined" ? localStorage.getItem("harness_zen_mode") === "1" : false,
+  warRoomMode: false,
+  soundEnabled: typeof localStorage !== "undefined" ? localStorage.getItem("harness_sound") !== "0" : true,
   sidebarOpen: typeof window !== "undefined" ? window.innerWidth >= 920 : true,
   dark: false,
   cmdOpen: false,
@@ -364,7 +421,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   botStatuses: {},
   consents: [],
   planBySession: {},
+  queuedBySession: {},
   inbox: { needs: [], info: [], done: [] },
+  notifyStatus: null,
   demoStatus: null,
   contextStats: null,
 
@@ -531,6 +590,46 @@ export const useAppStore = create<AppState>((set, get) => ({
         void get().selectSession(sid);
       }
     });
+    api.onInboxOpenNeeds?.(() => {
+      set({ space: "inbox" });
+      void get().refreshInbox();
+    });
+    api.onNotifyState?.((st: NotifyStatusSnapshot) => {
+      if (!st) return;
+      set({ notifyStatus: st });
+      if (st.state === "blocked" && !st.muted && !notifyBlockedWarnedThisSession) {
+        notifyBlockedWarnedThisSession = true;
+        get().pushToast({
+          tone: "warn",
+          title: "系统通知权限被拦截",
+          detail: `窗口在后台时无法弹出提醒（设置中查找「${st.appLabel || "harness-bot"}」）`,
+          action: {
+            label: "去开启",
+            onClick: () => get().setSpace("settings", "general"),
+          },
+        });
+      }
+    });
+    api.onNotifyChip?.((ev: { title?: string; body?: string; sessionId?: string | null }) => {
+      if (!ev) return;
+      const targetSid = ev.sessionId;
+      get().pushToast({
+        tone: "info",
+        title: ev.title || "新通知",
+        detail: ev.body ? String(ev.body).slice(0, 120) : undefined,
+        ...(targetSid
+          ? {
+              action: {
+                label: "查看对话",
+                onClick: () => {
+                  set({ space: "chat" });
+                  void get().selectSession(targetSid);
+                },
+              },
+            }
+          : {}),
+      });
+    });
     api.onSuggestions?.((ev: { sessionId?: string; msgId?: number; suggestions?: string[] }) => {
       if (!ev?.sessionId || !ev?.msgId || !Array.isArray(ev.suggestions) || ev.suggestions.length === 0) return;
       if (get().activeSessionId !== ev.sessionId) return;
@@ -542,7 +641,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
     api.onOpenAbout?.(() => set({ space: "settings", hubSection: "about" }));
 
-    await Promise.all([get().refreshBots(), get().refreshGroups(), get().refreshIssues(), get().refreshInbox()]);
+    await Promise.all([
+      get().refreshBots(),
+      get().refreshGroups(),
+      get().refreshIssues(),
+      get().refreshInbox(),
+      get().refreshNotifyStatus(),
+    ]);
     const bots = get().bots;
     const initial = bots.find((b) => b.isMaster) ?? bots[0];
     if (initial) {
@@ -563,10 +668,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (space !== "chat" && prevBot) {
       void getBridge()?.browser.show(prevBot, false);
     }
-    if (space === "chat" || space === "mission" || space === "board") {
+    if (space === "chat" || space === "mission" || space === "inbox" || space === "board") {
       set({ space });
-      if (space === "mission") void get().refreshInbox();
-      if (space === "board") void get().refreshIssues();
+      if (space === "mission" || space === "inbox") void get().refreshInbox();
+      if (space === "board" || space === "inbox") void get().refreshIssues();
     } else {
       set({ space, hubSection: section || DEFAULT_SECTION[space] });
     }
@@ -594,6 +699,70 @@ export const useAppStore = create<AppState>((set, get) => ({
       document.documentElement.setAttribute("data-density", density);
     }
     set({ density });
+  },
+
+  setHoloViewMode: (mode) => {
+    try { localStorage.setItem("harness_holo_view", mode); } catch { /* ignore */ }
+    set({ holoViewMode: mode });
+  },
+
+  setZenMode: (on) => {
+    try { localStorage.setItem("harness_zen_mode", on ? "1" : "0"); } catch { /* ignore */ }
+    set({ zenMode: on });
+    if (on && get().space !== "chat") {
+      set({ space: "chat", warRoomMode: false });
+    }
+  },
+
+  setWarRoomMode: (on) => {
+    set({ warRoomMode: on });
+    if (on) set({ space: "mission", zenMode: false });
+  },
+
+  setSoundEnabled: (on) => {
+    try { localStorage.setItem("harness_sound", on ? "1" : "0"); } catch { /* ignore */ }
+    set({ soundEnabled: on });
+  },
+
+  moveBotToSection: async (botId, section) => {
+    const api = getBridge();
+    if (!api) return;
+    const clean = section?.trim() || null;
+    set((s) => ({
+      bots: s.bots.map((b) => (b.id === botId ? { ...b, section: clean || undefined } : b)),
+    }));
+    try {
+      await api.bots.update(botId, { section: clean });
+      await get().refreshBots();
+    } catch (e) {
+      get().pushToast({ tone: "error", title: "调整部门失败", detail: formatError(e) });
+      await get().refreshBots();
+    }
+  },
+
+  renameSection: async (from, to) => {
+    const api = getBridge();
+    const next = to.trim();
+    if (!api || !from.trim() || !next || from.trim() === next) return;
+    try {
+      await api.sections?.rename?.(from.trim(), next);
+      await get().refreshBots();
+      get().pushToast({ tone: "success", title: `已将部门重命名为「${next}」` });
+    } catch (e) {
+      get().pushToast({ tone: "error", title: "重命名部门失败", detail: formatError(e) });
+    }
+  },
+
+  deleteSection: async (name) => {
+    const api = getBridge();
+    if (!api || !name.trim()) return;
+    try {
+      await api.sections?.remove?.(name.trim());
+      await get().refreshBots();
+      get().pushToast({ tone: "info", title: `已解散部门「${name}」`, detail: "成员已保留在未分组中" });
+    } catch (e) {
+      get().pushToast({ tone: "error", title: "解散部门失败", detail: formatError(e) });
+    }
   },
 
   setSidebarOpen: (open) => set({ sidebarOpen: open }),
@@ -673,6 +842,29 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch { /* ignore */ }
   },
 
+  refreshNotifyStatus: async () => {
+    const api = getBridge();
+    if (!api) return;
+    try {
+      const res = (await api.system.notifyState()) as NotifyStatusSnapshot | null;
+      if (res) {
+        set({ notifyStatus: res });
+        if (res.state === "blocked" && !res.muted && !notifyBlockedWarnedThisSession) {
+          notifyBlockedWarnedThisSession = true;
+          get().pushToast({
+            tone: "warn",
+            title: "系统通知权限被拦截",
+            detail: `窗口在后台时无法弹出提醒（设置中查找「${res.appLabel || "harness-bot"}」）`,
+            action: {
+              label: "去开启",
+              onClick: () => get().setSpace("settings", "general"),
+            },
+          });
+        }
+      }
+    } catch { /* ignore */ }
+  },
+
   refreshDemoStatus: async (botId) => {
     const api = getBridge();
     const id = botId ?? get().activeBotId;
@@ -747,9 +939,30 @@ export const useAppStore = create<AppState>((set, get) => ({
     selectBotSeq++;
     const prevBot = get().activeBotId;
     if (prevBot) void getBridge()?.browser.show(prevBot, false);
-    const sid = `group-${groupId}`;
-    set({ activeGroupId: groupId, space: "chat", threads: [] });
-    await get().selectSession(sid);
+    const prefix = `group-${groupId}`;
+    set({ activeGroupId: groupId, space: "chat" });
+    const api = getBridge();
+    let groupThreads: ThreadItem[] = [];
+    if (api?.sessions?.list) {
+      try {
+        const all = (await api.sessions.list()) as Array<{ id: string; title?: string; updatedAt?: number }>;
+        groupThreads = (all ?? [])
+          .filter((s) => s.id === prefix || s.id.startsWith(`${prefix}-`))
+          .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+          .map((s) => ({
+            id: s.id,
+            title: s.title || (s.id === prefix ? "主议题频道" : "新话题"),
+            updatedAt: s.updatedAt ?? Date.now(),
+            runState: get().groupProgress[s.id] ? "running" : "idle",
+            live: !!get().groupProgress[s.id],
+          }));
+      } catch { /* ignore */ }
+    }
+    if (groupThreads.length === 0) {
+      groupThreads = [{ id: prefix, title: "主议题频道", updatedAt: Date.now(), runState: "idle", live: false }];
+    }
+    set({ threads: groupThreads });
+    await get().selectSession(groupThreads[0]!.id);
   },
 
   createGroup: async (name, members, goal) => {
@@ -918,9 +1131,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (selectSessionSeq === reqSeq && get().activeSessionId === sessionId) {
         const artifact = extractLatestArtifact(msgs ?? []);
         const isGroupSess = sessionId.startsWith("group-");
+        const groupId = isGroupSess ? sessionId.slice("group-".length) : null;
+        const needSwitchGroup = isGroupSess && !!groupId && groupId !== get().activeGroupId;
         const ownerBotId = !isGroupSess && sessInfo?.botId ? sessInfo.botId : null;
-        const needSwitchBot = !!ownerBotId && ownerBotId !== get().activeBotId;
+        const needSwitchBot = !isGroupSess && (!!ownerBotId && (ownerBotId !== get().activeBotId || !!get().activeGroupId));
+        if (needSwitchGroup && get().activeBotId) {
+          void getBridge()?.browser.show(get().activeBotId!, false);
+        }
         set((s) => ({
+          ...(needSwitchGroup ? { activeGroupId: groupId, threads: [] } : {}),
           ...(needSwitchBot ? { activeBotId: ownerBotId, activeGroupId: null } : {}),
           messages: msgs ?? [],
           contextStats: stats,
@@ -942,6 +1161,19 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   newThread: async () => {
     const api = getBridge();
+    const activeGroupId = get().activeGroupId;
+    if (activeGroupId) {
+      const sid = `group-${activeGroupId}-${Date.now().toString(36)}`;
+      const nextItem: ThreadItem = {
+        id: sid,
+        title: `新议题 · ${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`,
+        updatedAt: Date.now(),
+        runState: "idle",
+        live: false,
+      };
+      set((s) => ({ threads: [nextItem, ...s.threads], activeSessionId: sid, messages: [] }));
+      return;
+    }
     const botId = get().activeBotId;
     if (!api || !botId) return;
     try {
@@ -971,9 +1203,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         ]
       : trimmed;
 
-    // 群聊模式
+    // 群聊模式（支持进行中实时插话 interject + 接力/并发/辩论三模式）
     if (activeGroupId) {
       const sid = activeSessionId || `group-${activeGroupId}`;
+      const isRelayRunning = !!get().streaming[sid] || !!get().groupProgress[sid];
       const optimistic: ChatMsg = {
         sessionId: sid,
         from: "user",
@@ -983,6 +1216,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         content: payload as any,
         createdAt: Date.now(),
       };
+      if (isRelayRunning && api.groups?.interject) {
+        set((s) => ({ messages: [...s.messages, optimistic], errorBanner: null }));
+        try {
+          await api.groups.interject(activeGroupId, sid, payload);
+        } catch (e) {
+          set({ errorBanner: formatError(e) });
+        }
+        return;
+      }
       set((s) => ({
         messages: [...s.messages, optimistic],
         streaming: {
@@ -1086,12 +1328,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  cancelStream: async (sessionId) => {
+  cancelStream: async (sessionId, opts) => {
     const api = getBridge();
     const sid = sessionId ?? get().activeSessionId;
     if (!api || !sid) return;
     rafPending.delete(sid);
-    await api.chat.cancel(sid).catch(() => {});
+    await api.chat.cancel(sid, opts).catch(() => {});
     // 若后端已不在运行（例如残留状态），立即清理流式草稿并同步消息
     if (!activeSendSessions.has(sid)) {
       if (get().activeSessionId === sid) {
@@ -1124,6 +1366,44 @@ export const useAppStore = create<AppState>((set, get) => ({
     }, 2500);
   },
 
+  enqueuePrompt: (sessionId, text) => {
+    const clean = text.trim();
+    if (!sessionId || !clean) return;
+    set((s) => {
+      const cur = s.queuedBySession[sessionId] || [];
+      return {
+        queuedBySession: {
+          ...s.queuedBySession,
+          [sessionId]: [...cur, { id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: clean, createdAt: Date.now() }],
+        },
+      };
+    });
+  },
+
+  removeQueuedPrompt: (sessionId, id) => {
+    set((s) => {
+      const cur = s.queuedBySession[sessionId] || [];
+      const next = cur.filter((x) => x.id !== id);
+      const map = { ...s.queuedBySession };
+      if (next.length) map[sessionId] = next;
+      else delete map[sessionId];
+      return { queuedBySession: map };
+    });
+  },
+
+  shiftQueuedPrompt: (sessionId) => {
+    const cur = get().queuedBySession[sessionId] || [];
+    if (!cur.length) return null;
+    const [head, ...rest] = cur;
+    set((s) => {
+      const map = { ...s.queuedBySession };
+      if (rest.length) map[sessionId] = rest;
+      else delete map[sessionId];
+      return { queuedBySession: map };
+    });
+    return head!;
+  },
+
   compactActiveSession: async () => {
     const api = getBridge();
     const sid = get().activeSessionId;
@@ -1142,7 +1422,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const api = getBridge();
     if (!api) return;
     try {
-      await api.consent.respond(id, decision);
+      const res = (await api.consent.respond(id, decision)) as { ok?: boolean; error?: string } | undefined;
+      if (res && res.ok === false) {
+        get().pushToast({ tone: "warn", title: res.error || "授权验证未通过，已保留待批请求" });
+        return;
+      }
       set((s) => ({ consents: s.consents.filter((c) => c.id !== id) }));
       await get().refreshInbox();
     } catch (e) {

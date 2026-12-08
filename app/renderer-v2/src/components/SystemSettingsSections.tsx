@@ -27,6 +27,7 @@ import {
 import { useAppStore, type DensityMode, type PaletteId, type ThemeMode } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
 import { ExtremeGovernancePanel } from "./ExtremePanels";
+import { SecurityRadarCockpit } from "./SecurityRadarCockpit";
 
 interface TccSnapshot {
   accessibility?: boolean;
@@ -98,24 +99,28 @@ export function SectionGeneral() {
   const setDensity = useAppStore((s) => s.setDensity);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const [notifyInfo, setNotifyInfo] = useState<NotifySnapshot | null>(null);
+  const notifyInfo = useAppStore((s) => s.notifyStatus);
+  const refreshNotifyStatus = useAppStore((s) => s.refreshNotifyStatus);
   const [checkingNotify, setCheckingNotify] = useState(false);
 
-  const loadNotify = async () => {
-    const res = await getBridge()?.system.notifyState().catch(() => null);
-    if (res) setNotifyInfo(res as NotifySnapshot);
-  };
-
   useEffect(() => {
-    void loadNotify();
-  }, []);
+    void refreshNotifyStatus();
+  }, [refreshNotifyStatus]);
 
   const handleRecheckNotify = async () => {
     setCheckingNotify(true);
     try {
-      await getBridge()?.system.notifyRecheck();
-      await loadNotify();
-      pushToast({ tone: "info", title: "已完成系统通知权限复测" });
+      const res = (await getBridge()?.system.notifyRecheck()) as NotifySnapshot | undefined;
+      await refreshNotifyStatus();
+      if (res?.state === "ok") {
+        pushToast({ tone: "success", title: "测试通知已送达" });
+      } else {
+        pushToast({
+          tone: "warn",
+          title: "系统通知仍被拦截",
+          detail: `请到「系统设置 → 通知」开启「${res?.appLabel || notifyInfo?.appLabel || "harness-bot"}」的允许通知`,
+        });
+      }
     } catch (err) {
       pushToast({ tone: "error", title: "通知检测失败", detail: formatError(err) });
     } finally {
@@ -123,8 +128,10 @@ export function SectionGeneral() {
     }
   };
 
+  const isBlockedMuted = notifyInfo?.state === "blocked" && !!notifyInfo?.muted;
+
   const notifyTone =
-    notifyInfo?.muted
+    isBlockedMuted
       ? "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
       : notifyInfo?.state === "ok"
       ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
@@ -132,8 +139,8 @@ export function SectionGeneral() {
       ? "bg-rose-500/15 text-rose-500"
       : "bg-amber-500/15 text-amber-600 dark:text-amber-400";
 
-  const notifyLabel = notifyInfo?.muted
-    ? "已静音"
+  const notifyLabel = isBlockedMuted
+    ? "被拦截（已忽略提示）"
     : notifyInfo?.state === "ok"
     ? "正常送达"
     : notifyInfo?.state === "blocked"
@@ -188,11 +195,13 @@ export function SectionGeneral() {
               <div className="text-[11px] text-[var(--fg-muted)]">自定义强调色与深色画布基调</div>
             </div>
           </div>
-          <div className="flex gap-1.5">
+          <div className="flex flex-wrap gap-1.5">
             {([
-              { id: "default", label: "曜石 / 暖纸" },
-              { id: "forest", label: "苍松 Forest" },
-              { id: "midnight", label: "午夜靛 Midnight" },
+              { id: "default", label: "温润象牙 / 曜石星穹" },
+              { id: "titanium", label: "钛金精密" },
+              { id: "aurora", label: "深海极光" },
+              { id: "forest", label: "苍松" },
+              { id: "midnight", label: "午夜靛" },
             ] as Array<{ id: PaletteId; label: string }>).map((p) => (
               <button
                 key={p.id}
@@ -217,9 +226,9 @@ export function SectionGeneral() {
           </div>
           <div className="flex gap-1.5">
             {([
-              { id: "compact", label: "高密 Compact" },
-              { id: "standard", label: "均衡 Standard" },
-              { id: "comfortable", label: "舒展 Comfortable" },
+              { id: "compact", label: "高密" },
+              { id: "standard", label: "均衡" },
+              { id: "comfortable", label: "舒展" },
             ] as Array<{ id: DensityMode; label: string }>).map((d) => (
               <button
                 key={d.id}
@@ -242,7 +251,7 @@ export function SectionGeneral() {
       <div className="craft-card space-y-3 rounded-2xl p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            {notifyInfo?.muted ? (
+            {isBlockedMuted ? (
               <BellOff className="h-4 w-4 text-[var(--fg-muted)]" />
             ) : (
               <Bell className="h-4 w-4 text-[var(--accent)]" />
@@ -277,13 +286,13 @@ export function SectionGeneral() {
               <ExternalLink className="h-3 w-3" />
               打开通知设置
             </button>
-            {!notifyInfo?.muted && (
+            {notifyInfo?.state === "blocked" && !notifyInfo?.muted && (
               <button
                 type="button"
                 onClick={async () => {
                   await getBridge()?.system.notifyMute();
-                  await loadNotify();
-                  pushToast({ tone: "info", title: "已静默系统通知提示" });
+                  await refreshNotifyStatus();
+                  pushToast({ tone: "info", title: "已忽略通知权限拦截提示" });
                 }}
                 className="cursor-pointer rounded-lg px-2 py-1.5 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
               >
@@ -412,6 +421,9 @@ export function SectionSecurity() {
           <RefreshCw className="h-3.5 w-3.5" /> 刷新
         </button>
       </div>
+
+      {/* 0. 航空驾驶舱级六维安全护盾雷达 */}
+      <SecurityRadarCockpit />
 
       {/* 1. macOS TCC 系统权限体检 */}
       <div className="craft-card space-y-3 rounded-2xl p-4">

@@ -5,6 +5,8 @@ import { join, resolve, normalize, extname, dirname, basename, relative } from "
 import { analyzeCommand, HARMLESS_BUILTINS } from "./shell-parse";
 import { isSensitivePath } from "./runtime/tool-helpers";
 import { readCapped, safeFetch } from "./web-search";
+import { buildSeatbeltSpawnArgs, isSeatbeltAvailable } from "./os-sandbox";
+import { runMacosNativeAction, type MacosNativeModuleId } from "./macos-native-tools";
 import type { SystemKit } from "./system-kit";
 import type { MemorySystem } from "./memory-system";
 import type { ConsentCenter, Cap } from "./consent-center";
@@ -164,12 +166,29 @@ export class ToolExecutor {
         {
           cwd: args.cwd ? String(args.cwd) : undefined,
           timeoutMs: args.timeoutMs != null ? Number(args.timeoutMs) : undefined,
+          sandbox: args.sandbox && typeof args.sandbox === "object"
+            ? {
+                workspaceDir: String((args.sandbox as any).workspaceDir ?? ""),
+                allowNetwork: Boolean((args.sandbox as any).allowNetwork),
+              }
+            : undefined,
         },
       );
       case "web.fetch": return this.webFetch(String(args.url ?? ""));
-      case "notify": return this.notify(String(args.title ?? "通知"), String(args.body ?? ""));
+      case "notify": return this.notify(String(args.title ?? "通知"), String(args.body ?? ""), args.sessionId ? String(args.sessionId) : undefined);
       case "memory.add": return this.memoryAdd(String(args.botId ?? ""), args);
       case "memory.search": return this.memorySearch(String(args.botId ?? ""), String(args.query ?? ""));
+      case "macos.notes":
+      case "macos.reminders":
+      case "macos.calendar":
+      case "macos.shortcuts":
+      case "macos.mail":
+      case "macos.spotlight": {
+        const mod = tool.replace(".", "_") as MacosNativeModuleId;
+        const res = await runMacosNativeAction(mod, String(args.action || "list"), args);
+        if (!res.ok) throw new Error(res.error || `${tool} 调用失败`);
+        return res.output;
+      }
       default: throw new Error(`未知工具: ${tool}`);
     }
   }
@@ -432,7 +451,7 @@ export class ToolExecutor {
   private async bashRun(
     cmd: string, callerBotId = "user", shown = cmd, signal?: AbortSignal, extraRisks: string[] = [],
     env?: Record<string, string>, unattended = false, extraRoots: string[] = [],
-    runOpts?: { cwd?: string; timeoutMs?: number },
+    runOpts?: { cwd?: string; timeoutMs?: number; sandbox?: { workspaceDir: string; allowNetwork: boolean } },
   ): Promise<string> {
     if (!cmd.trim()) throw new Error("命令为空");
     if (this.opts.deniedCommands.some((d) => cmd.includes(d))) throw new Error(`命令被安全策略禁止: ${shown.slice(0, 60)}`);
@@ -487,7 +506,10 @@ export class ToolExecutor {
     const timeoutMs = runOpts?.timeoutMs && Number.isFinite(runOpts.timeoutMs)
       ? Math.min(Math.max(Math.floor(runOpts.timeoutMs), 1000), 120_000)
       : this.opts.maxExecMs;
-    return runShell(cmd, { timeoutMs, maxBytes: this.opts.maxOutputBytes, signal, env, cwd });
+    const sandbox = runOpts?.sandbox
+      ? { workspaceDir: runOpts.sandbox.workspaceDir || cwd || this.opts.allowedRoots[0] || process.cwd(), allowNetwork: runOpts.sandbox.allowNetwork }
+      : undefined;
+    return runShell(cmd, { timeoutMs, maxBytes: this.opts.maxOutputBytes, signal, env, cwd, sandbox });
   }
 
   // ---- web ----
@@ -499,8 +521,8 @@ export class ToolExecutor {
   }
 
   // ---- notify ----
-  private async notify(title: string, body: string): Promise<string> {
-    if (this.system && (await this.system.notify(title, body)) === false) {
+  private async notify(title: string, body: string, sessionId?: string): Promise<string> {
+    if (this.system && (await this.system.notify(title, body, sessionId ? { sessionId } : undefined)) === false) {
       return "❌ 系统通知没弹出来：macOS 没给本软件通知权限。不要说已通知，要提醒的内容直接写在回复里，并原样附上这个可点的链接让用户一键去开启：[去开启通知](app:settings/notifications)";
     }
     return `已通知: ${title}`;
@@ -593,11 +615,28 @@ function tryRipgrepSearch(
   });
 }
 
-/** 在独立进程组里跑 shell；超时或停止时整组结束（包括 & / nohup 起的后台子进程）；大输出滚动保留头尾窗口而非误杀进程 */
-export function runShell(cmd: string, opts: { timeoutMs: number; maxBytes: number; signal?: AbortSignal; env?: Record<string, string>; cwd?: string }): Promise<string> {
+/** 在独立进程组里跑 shell；超时或停止时整组结束（包括 & / nohup 起的后台子进程）；大输出滚动保留头尾窗口而非误杀进程；支持 macOS Seatbelt 物理沙箱 */
+export function runShell(
+  cmd: string,
+  opts: {
+    timeoutMs: number;
+    maxBytes: number;
+    signal?: AbortSignal;
+    env?: Record<string, string>;
+    cwd?: string;
+    sandbox?: { workspaceDir: string; allowNetwork: boolean };
+  },
+): Promise<string> {
   return new Promise((resolvePromise, reject) => {
     if (opts.signal?.aborted) { reject(new Error("用户已停止")); return; }
-    const child = spawn("/bin/sh", ["-c", cmd], {
+    let spawnBin = "/bin/sh";
+    let spawnArgs = ["-c", cmd];
+    if (opts.sandbox && isSeatbeltAvailable()) {
+      const sb = buildSeatbeltSpawnArgs(cmd, opts.sandbox);
+      spawnBin = sb.bin;
+      spawnArgs = sb.args;
+    }
+    const child = spawn(spawnBin, spawnArgs, {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
       cwd: opts.cwd,

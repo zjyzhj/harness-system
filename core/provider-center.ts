@@ -79,8 +79,9 @@ export class ProviderCenter {
     if (p.baseUrl && p.apiKey) {
       return testOpenAICompat(p);
     }
-    const cap = await detectCli(p.cliName ?? "claude");
-    return { ok: cap.installed, detail: cap.installed ? `已安装 ${cap.version}` : `${p.cliName} 未安装` };
+    const { testSingleCodingAgent } = await import("./coding-agents");
+    const r = await testSingleCodingAgent(p.cliName ?? "claude");
+    return { ok: r.ok, detail: r.detail };
   }
 
   async streamComplete(p: Provider, req: CompletionRequest & { _onChunk: (b: import("./types").ContentBlock) => void }): Promise<CompletionResult> {

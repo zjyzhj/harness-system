@@ -1,7 +1,5 @@
 import React, { useEffect, useState } from "react";
 import {
-  Radar,
-  ShieldAlert,
   CheckCircle2,
   ArrowUpRight,
   Sparkles,
@@ -19,10 +17,33 @@ import {
   Command,
   Zap,
   Loader2,
+  Network,
+  Orbit,
+  Building2,
+  Monitor,
+  BarChart3,
+  Plus,
+  X,
 } from "lucide-react";
 import { useAppStore, type CheckpointItem } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
-import { ActivitySparkline, BoardDistributionBar, DualTelemetryChart, ModelUsageBars, type DailyTelemetryPoint } from "./Visualizations";
+import {
+  ActivityHeatmap,
+  ActivitySparkline,
+  BoardDistributionBar,
+  DualTelemetryChart,
+  ModelUsageBars,
+  type DailyTelemetryPoint,
+} from "./Visualizations";
+import { BotEmblem } from "./BotEmblem";
+import { WindowDynamicPill } from "./WindowDynamicPill";
+import { OrgCanvasView } from "./holo/OrgCanvasView";
+import { NeuralConstellationView } from "./holo/NeuralConstellationView";
+import { IsometricGlassStudio } from "./holo/IsometricGlassStudio";
+import { LiveFleetWallView } from "./holo/LiveFleetWallView";
+import { TeamOmnibar } from "./holo/TeamOmnibar";
+import { resolveLivingPulse } from "../lib/orgTopology";
+import { playSound } from "../lib/soundscape";
 
 interface SquadPreset {
   id: string;
@@ -84,10 +105,17 @@ const SQUAD_PRESETS: SquadPreset[] = [
 
 export function MissionControl() {
   const bots = useAppStore((s) => s.bots);
+  const groups = useAppStore((s) => s.groups);
   const issues = useAppStore((s) => s.issues);
   const botStatuses = useAppStore((s) => s.botStatuses);
   const consents = useAppStore((s) => s.consents);
+  const b2bRelays = useAppStore((s) => s.b2bRelays);
   const inbox = useAppStore((s) => s.inbox);
+  const holoViewMode = useAppStore((s) => s.holoViewMode);
+  const setHoloViewMode = useAppStore((s) => s.setHoloViewMode);
+  const warRoomMode = useAppStore((s) => s.warRoomMode);
+  const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
   const selectBot = useAppStore((s) => s.selectBot);
   const selectSession = useAppStore((s) => s.selectSession);
   const setSpace = useAppStore((s) => s.setSpace);
@@ -95,15 +123,30 @@ export function MissionControl() {
   const respondConsent = useAppStore((s) => s.respondConsent);
   const undoCheckpoint = useAppStore((s) => s.undoCheckpoint);
   const redoCheckpoint = useAppStore((s) => s.redoCheckpoint);
+  const createBot = useAppStore((s) => s.createBot);
+  const moveBotToSection = useAppStore((s) => s.moveBotToSection);
   const refreshBots = useAppStore((s) => s.refreshBots);
+  const refreshGroups = useAppStore((s) => s.refreshGroups);
   const refreshInbox = useAppStore((s) => s.refreshInbox);
   const pushToast = useAppStore((s) => s.pushToast);
 
+  const [activeTab, setActiveTab] = useState<"org" | "constellation" | "studio" | "fleet" | "telemetry">(holoViewMode);
+
+  useEffect(() => {
+    setActiveTab(holoViewMode);
+  }, [holoViewMode]);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [quickCreateSection, setQuickCreateSection] = useState<string | undefined>(undefined);
+  const [quickCreatePrompt, setQuickCreatePrompt] = useState("");
+  const [busyQuickCreate, setBusyQuickCreate] = useState(false);
+  const [externalNodes, setExternalNodes] = useState<Array<{ id: string; kind: "env" | "channel"; label: string; sub?: string; color?: string }>>([]);
+
+  const [fleetCheckpoints, setFleetCheckpoints] = useState<CheckpointItem[]>([]);
   const [recentCps, setRecentCps] = useState<CheckpointItem[]>([]);
-  const [metrics, setMetrics] = useState({ tasks: 0, kbChunks: 0, tokensToday: 0, cacheRateToday: 0 });
-  const [sparkValues, setSparkValues] = useState<number[]>([1, 2, 1, 3, 2, 4, 3]);
+  const [metrics, setMetrics] = useState({ tasks: 0, kbChunks: 0, tokensToday: 0, callsToday: 0, cacheRateToday: 0, cachedTokensToday: 0 });
+  const [sparkValues, setSparkValues] = useState<number[]>([0, 0, 0, 0, 0, 0, 0]);
   const [recentDays, setRecentDays] = useState<DailyTelemetryPoint[]>([]);
-  const [modelRows, setModelRows] = useState<Array<{ label: string; input: number; output: number; cached: number; calls: number }>>([]);
+  const [modelRows, setModelRows] = useState<Array<{ label: string; input: number; output: number; cached: number; calls: number; estimated?: boolean }>>([]);
   const [interruptedRuns, setInterruptedRuns] = useState<Array<{ runId: string; kind: string; botId: string; sessionId: string; prompt: string; steps: Array<{ phase: string }> }>>([]);
   const [evolveRules, setEvolveRules] = useState<Array<{ id: string; botId: string; rule: string; sourceKind: string }>>([]);
   const [deploying, setDeploying] = useState<string | null>(null);
@@ -122,6 +165,7 @@ export function MissionControl() {
       ]);
       setInterruptedRuns(interrupted ?? []);
       setEvolveRules(pendingRules ?? []);
+      setFleetCheckpoints(cps ?? []);
       setRecentCps((cps ?? []).slice(0, 8));
       const audits = (await api.audit.list({ limit: 80 }).catch(() => [])) as Array<{ at?: number }>;
       if (Array.isArray(audits) && audits.length > 0) {
@@ -135,13 +179,14 @@ export function MissionControl() {
         setSparkValues(buckets);
       }
       const kbChunks = (kb ?? []).reduce((acc, f) => acc + (Number(f.chunkCount) || 0), 0);
-      const todayMap = (usage?.today && typeof usage.today === "object" ? usage.today : {}) as Record<string, { input?: number; output?: number; cached?: number; calls?: number }>;
-      const monthMap = (usage?.month && typeof usage.month === "object" ? usage.month : {}) as Record<string, { input?: number; output?: number; cached?: number; calls?: number }>;
-      let todayIn = 0, todayOut = 0, todayCached = 0;
+      const todayMap = (usage?.today && typeof usage.today === "object" ? usage.today : {}) as Record<string, { input?: number; output?: number; cached?: number; calls?: number; estimated?: boolean }>;
+      const monthMap = (usage?.month && typeof usage.month === "object" ? usage.month : {}) as Record<string, { input?: number; output?: number; cached?: number; calls?: number; estimated?: boolean }>;
+      let todayIn = 0, todayOut = 0, todayCached = 0, todayCalls = 0;
       for (const r of Object.values(todayMap)) {
         todayIn += Number(r?.input) || 0;
         todayOut += Number(r?.output) || 0;
         todayCached += Number(r?.cached) || 0;
+        todayCalls += Number(r?.calls) || 0;
       }
       const tokensToday = todayIn + todayOut;
       const cacheRateToday = todayIn > 0 ? Math.round((todayCached / todayIn) * 100) : 0;
@@ -153,14 +198,49 @@ export function MissionControl() {
           output: Number(r?.output) || 0,
           cached: Number(r?.cached) || 0,
           calls: Number(r?.calls) || 0,
+          estimated: Boolean(r?.estimated),
         })),
       );
       setMetrics({
         tasks: (tasks ?? []).filter((t) => t.enabled).length,
         kbChunks,
         tokensToday,
+        callsToday: todayCalls,
         cacheRateToday,
+        cachedTokensToday: todayCached,
       });
+
+      // 加载外部算力环境与连接应用节点，供神经星图外环可视化
+      const extList: Array<{ id: string; kind: "env" | "channel"; label: string; sub?: string; color?: string }> = [];
+      const placesRes = await api.places?.list?.().catch(() => null);
+      if (placesRes?.places?.length) {
+        for (const p of placesRes.places.slice(0, 3)) {
+          extList.push({
+            id: `place-${p.id}`,
+            kind: "env",
+            label: p.name || "这台电脑",
+            sub: p.kind === "remote" ? "远程算力节点" : "本机环境",
+            color: p.color || "#0ea5e9",
+          });
+        }
+      } else {
+        extList.push({ id: "env-mac", kind: "env", label: "这台电脑", sub: "Apple Silicon 本机", color: "#0ea5e9" });
+      }
+      const compRes = (await api.composio?.status?.().catch(() => null)) as { accounts?: Array<{ toolkit?: string; label?: string }> } | null;
+      if (compRes?.accounts?.length) {
+        for (const acc of compRes.accounts.slice(0, 3)) {
+          extList.push({
+            id: `comp-${acc.toolkit || acc.label}`,
+            kind: "channel",
+            label: acc.label || acc.toolkit || "外部应用",
+            sub: "已连接集成",
+            color: "#8b5cf6",
+          });
+        }
+      } else {
+        extList.push({ id: "ch-mcp", kind: "channel", label: "MCP / 渠道", sub: "连接外部应用与群聊", color: "#8b5cf6" });
+      }
+      setExternalNodes(extList);
     } catch { /* ignore */ }
   };
 
@@ -169,22 +249,43 @@ export function MissionControl() {
     void loadTelemetry();
   }, [refreshInbox]);
 
+  const isSquadDeployed = (sq: SquadPreset) => {
+    const botNames = new Set(bots.map((b) => b.name));
+    const groupNames = new Set(groups.map((g) => g.name));
+    return sq.members.every((m) => botNames.has(m.name)) && groupNames.has(sq.groupName);
+  };
+
   const deploySquad = async (sq: SquadPreset) => {
     const api = getBridge();
     if (!api || deploying) return;
     setDeploying(sq.id);
     try {
-      const createdIds: string[] = [];
+      const existingByName = new Map(bots.map((b) => [b.name, b]));
+      const memberIds: string[] = [];
+      let newlyCreated = 0;
       for (const m of sq.members) {
+        const hit = existingByName.get(m.name);
+        if (hit) {
+          memberIds.push(hit.id);
+          continue;
+        }
         const b = await api.bots.create(m.prompt, { name: m.name, role: m.role, persona: m.persona });
-        if (b?.id) createdIds.push(b.id);
+        if (b?.id) {
+          memberIds.push(b.id);
+          newlyCreated++;
+        }
       }
-      if (createdIds.length >= 2) {
-        await api.groups.create(sq.groupName, createdIds, { settings: { goal: sq.groupGoal, relay: true, maxTurns: 6 } });
+      const existingGroup = groups.find((g) => g.name === sq.groupName);
+      if (!existingGroup && memberIds.length >= 2) {
+        await api.groups.create(sq.groupName, memberIds, { settings: { goal: sq.groupGoal, relay: true, maxTurns: 6 } });
       }
-      await refreshBots();
-      pushToast({ tone: "success", title: `已一键部署「${sq.name}」`, detail: `${createdIds.length} 名成员与协作群聊已就位` });
-      if (createdIds[0]) await selectBot(createdIds[0]);
+      await Promise.all([refreshBots(), refreshGroups()]);
+      if (newlyCreated === 0 && existingGroup) {
+        pushToast({ tone: "info", title: `「${sq.name}」已就位，已直接为你切换到主控`, detail: "未重复创建同名智能体与群聊" });
+      } else {
+        pushToast({ tone: "success", title: `已部署「${sq.name}」`, detail: `${memberIds.length} 名成员与协作群聊已就位` });
+      }
+      if (memberIds[0]) await selectBot(memberIds[0]);
     } catch (e) {
       pushToast({ tone: "error", title: "部署失败", detail: formatError(e) });
     } finally {
@@ -202,30 +303,98 @@ export function MissionControl() {
     if (r.ok) void loadTelemetry();
   };
 
-  const activeCount = bots.filter((b) => botStatuses[b.id]?.state === "running").length;
   const totalNeeds = consents.length + inbox.needs.length;
 
+  const handleQuickCreateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickCreatePrompt.trim() || busyQuickCreate) return;
+    setBusyQuickCreate(true);
+    try {
+      const created = await createBot(quickCreatePrompt.trim());
+      if (created?.id && quickCreateSection) {
+        await moveBotToSection(created.id, quickCreateSection);
+      }
+      playSound("chime", soundEnabled);
+      setQuickCreatePrompt("");
+      setQuickCreateOpen(false);
+      setQuickCreateSection(undefined);
+    } finally {
+      setBusyQuickCreate(false);
+    }
+  };
+
+  // War Room 全屏作战室电影模式
+  if (warRoomMode) {
+    return (
+      <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+        <NeuralConstellationView
+          externalNodes={externalNodes}
+          warRoomMode
+          onExitWarRoom={() => setWarRoomMode(false)}
+          tokensToday={metrics.tokensToday}
+          callsToday={metrics.callsToday}
+        />
+        <TeamOmnibar />
+      </main>
+    );
+  }
+
   return (
-    <main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--bg-canvas)]">
-      {/* 顶部标题栏 */}
-      <header className="sticky top-0 z-10 flex h-14 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-7 glass-panel titlebar-drag">
-        <div className="flex items-center gap-3">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
-            <Radar className="h-4 w-4" />
-          </div>
-          <div>
-            <h1 className="text-sm font-semibold tracking-tight">Mission Control</h1>
-          </div>
-          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--fg-muted)]">
-            {activeCount > 0 ? `${activeCount} 运行中` : `${bots.length} 就绪`}
-          </span>
+    <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {/* 一体化毛玻璃灵动顶栏 */}
+      <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 glass-panel titlebar-drag">
+        {/* 左：全息四态视图 + 遥测切换 */}
+        <div className="flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-1 titlebar-no-drag">
+          {([
+            { id: "org", label: "团队地图", Icon: Network },
+            { id: "constellation", label: "神经星图", Icon: Orbit },
+            { id: "studio", label: "2.5D 总部", Icon: Building2 },
+            { id: "fleet", label: "作战屏墙", Icon: Monitor },
+            { id: "telemetry", label: "遥测", Icon: BarChart3 },
+          ] as const).map(({ id, label, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  playSound("tick", soundEnabled);
+                  setActiveTab(id);
+                  if (id !== "telemetry") setHoloViewMode(id);
+                }}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-all ${
+                  active
+                    ? "btn-apex-primary"
+                    : "text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{label}</span>
+              </button>
+            );
+          })}
         </div>
 
+        {/* 中：一体化灵动环境与态势药丸 */}
+        <WindowDynamicPill />
+
+        {/* 右：添加 + 快问条 + 命令 */}
         <div className="flex items-center gap-2 titlebar-no-drag">
           <button
             type="button"
+            onClick={() => {
+              setQuickCreateSection(undefined);
+              setQuickCreateOpen(true);
+            }}
+            className="btn-apex-primary inline-flex cursor-pointer items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            添加
+          </button>
+          <button
+            type="button"
             onClick={() => void getBridge()?.quickbar.toggle()}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]"
+            className="hidden cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)] lg:inline-flex"
           >
             <Zap className="h-3.5 w-3.5 text-amber-500" />
             快问条
@@ -237,22 +406,116 @@ export function MissionControl() {
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]"
           >
             <Command className="h-3.5 w-3.5" />
-            命令
+            <span className="hidden sm:inline">命令</span>
             <kbd className="rounded bg-[var(--bg-elevated)] px-1 font-mono text-[10px]">⌘K</kbd>
           </button>
         </div>
       </header>
 
+      {/* 快速新建智能体浮层 */}
+      {quickCreateOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-xs">
+          <form onSubmit={(e) => void handleQuickCreateSubmit(e)} className="craft-float anim-enter w-full max-w-md rounded-2xl p-5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--fg-primary)]">
+                <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                <span>{quickCreateSection ? `向「${quickCreateSection}」添加智能体` : "一句话创建专属智能体"}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickCreateOpen(false)}
+                className="cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-[var(--fg-muted)]">
+              描述名称、职责或擅长模型，系统会自动匹配雕塑徽章与系统提示词。
+            </p>
+            <input
+              autoFocus
+              value={quickCreatePrompt}
+              onChange={(e) => setQuickCreatePrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setQuickCreateOpen(false);
+                }
+              }}
+              placeholder="例如：量化研究员 Kairos，负责策略回测与因子统计分析"
+              className="mt-3 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setQuickCreateOpen(false)}
+                className="cursor-pointer rounded-lg px-3 py-1.5 text-xs text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={!quickCreatePrompt.trim() || busyQuickCreate}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-white disabled:opacity-45"
+              >
+                {busyQuickCreate && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                立即创建
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 主视图切换：团队地图 / 神经星图 / 2.5D 总部 / 多屏作战墙 / 效能遥测 */}
+      {activeTab === "org" ? (
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <OrgCanvasView
+            tokensToday={metrics.tokensToday}
+            fleetCheckpoints={fleetCheckpoints}
+            onQuickCreateBot={(sec) => {
+              setQuickCreateSection(sec);
+              setQuickCreateOpen(true);
+            }}
+          />
+          <TeamOmnibar />
+        </div>
+      ) : activeTab === "constellation" ? (
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <NeuralConstellationView
+            externalNodes={externalNodes}
+            tokensToday={metrics.tokensToday}
+            callsToday={metrics.callsToday}
+          />
+          <TeamOmnibar />
+        </div>
+      ) : activeTab === "studio" ? (
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <IsometricGlassStudio externalNodes={externalNodes} />
+          <TeamOmnibar />
+        </div>
+      ) : activeTab === "fleet" ? (
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <LiveFleetWallView fleetCheckpoints={fleetCheckpoints} />
+          <TeamOmnibar />
+        </div>
+      ) : (
+      <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-6xl space-y-6 px-7 py-6">
         {/* 指标条 + 活跃脉冲图 */}
         <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div className={`craft-card rounded-2xl p-4 ${totalNeeds > 0 ? "takeover-glow border-amber-500/40" : ""}`}>
+          <div className="craft-card rounded-2xl p-4">
             <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--fg-muted)]">
-              <span>待你拍板</span>
-              <ShieldAlert className={`h-4 w-4 ${totalNeeds > 0 ? "text-amber-500" : "text-[var(--fg-muted)]"}`} />
+              <span>今日模型用量</span>
+              <Activity className="h-4 w-4 text-[var(--accent)]" />
             </div>
-            <div className="mt-2 font-mono text-2xl font-semibold tracking-tight">{totalNeeds}</div>
-            <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">权限审批 · 选择 · 接管</div>
+            <div className="mt-2 font-mono text-2xl font-semibold tracking-tight tabular-nums">
+              {metrics.tokensToday > 0 ? `${(metrics.tokensToday / 1000).toFixed(1)}k` : metrics.callsToday}
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)]">
+              {metrics.tokensToday > 0
+                ? `${metrics.callsToday} 次调用${metrics.cacheRateToday > 0 ? ` · 缓存 ${metrics.cacheRateToday}%` : ""}`
+                : metrics.callsToday > 0 ? `今日调用 ${metrics.callsToday} 次` : "今日尚未发起调用"}
+            </div>
           </div>
           <div className="craft-card rounded-2xl p-4">
             <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--fg-muted)]">
@@ -291,27 +554,43 @@ export function MissionControl() {
           </div>
         </section>
 
-        {/* 近 7 日 Token 与缓存命中率透视 */}
-        {(recentDays.length > 0 || modelRows.length > 0) && (
-          <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            <div className="craft-card rounded-2xl p-4 lg:col-span-7">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="ds-kicker">近 7 日 Token 消耗与调用趋势</span>
-                <span className="font-mono text-[10.5px] text-[var(--fg-muted)]">LOCAL TELEMETRY</span>
-              </div>
-              <DualTelemetryChart days={recentDays} />
+        {/* 近 7 日 Token 与 28 日活跃热力图透视 */}
+        <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <div className="specular-card rounded-2xl p-4 lg:col-span-7">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold text-[var(--fg-secondary)]">近 7 日模型消耗与调用趋势</span>
+              <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
+                {metrics.cachedTokensToday > 0
+                  ? `今日缓存命中 ${(metrics.cachedTokensToday / 1000).toFixed(1)}k Token`
+                  : "本地实时统计"}
+              </span>
             </div>
-            <div className="craft-card rounded-2xl p-4 lg:col-span-5">
-              <div className="mb-3 flex items-center justify-between">
-                <span className="ds-kicker">本月模型消耗与缓存命中</span>
+            {recentDays.length > 0 ? (
+              <DualTelemetryChart days={recentDays} />
+            ) : (
+              <div className="flex h-32 items-center justify-center text-xs text-[var(--fg-muted)]">
+                发起首次任务后，这里将自动呈现每日消耗与缓存命中曲线
+              </div>
+            )}
+          </div>
+          <div className="specular-card flex flex-col justify-between gap-4 rounded-2xl p-4 lg:col-span-5">
+            <div>
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--fg-secondary)]">28 日活跃热力轨迹</span>
                 <button type="button" onClick={() => setSpace("settings", "models")} className="cursor-pointer text-[11px] font-medium text-[var(--accent)] hover:underline">
                   模型配置 →
                 </button>
               </div>
-              <ModelUsageBars rows={modelRows} />
+              <ActivityHeatmap days={recentDays} />
             </div>
-          </section>
-        )}
+            {modelRows.length > 0 && (
+              <div className="border-t border-[var(--border-subtle)] pt-3">
+                <div className="mb-2 text-[11px] font-medium text-[var(--fg-muted)]">本月各模型分布</div>
+                <ModelUsageBars rows={modelRows} />
+              </div>
+            )}
+          </div>
+        </section>
 
         {/* 断点续跑恢复条 + 返工自进化候选规范 */}
         {(interruptedRuns.length > 0 || evolveRules.length > 0) && (
@@ -451,20 +730,15 @@ export function MissionControl() {
                     key={b.id}
                     type="button"
                     onClick={() => void selectBot(b.id)}
-                    className={`craft-card group flex cursor-pointer items-start gap-3 rounded-2xl p-4 text-left transition-all duration-150 hover:border-[var(--border-strong)] ${
+                    className={`specular-card group flex cursor-pointer items-start gap-3 rounded-2xl p-4 text-left transition-all duration-150 ${
                       st === "running"
-                        ? "running-bar border-blue-500/35"
+                        ? "running-bar border-emerald-500/35"
                         : st === "waiting"
                         ? "border-amber-500/40"
                         : ""
                     }`}
                   >
-                    <div
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-sm font-semibold text-white"
-                      style={{ backgroundColor: b.avatar?.color || "#2563eb" }}
-                    >
-                      {b.name.slice(0, 1)}
-                    </div>
+                    <BotEmblem bot={b} size="md" pulse={resolveLivingPulse(b.id, botStatuses, consents, b2bRelays)} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-sm font-semibold text-[var(--fg-primary)]">{b.name}</span>
@@ -473,9 +747,11 @@ export function MissionControl() {
                         </span>
                       </div>
                       <div className="mt-0.5 truncate text-xs text-[var(--fg-muted)]">{taskText || b.role || "通用智能体"}</div>
-                      <div className="mt-2.5 flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
-                        <span className="font-mono">{b.isMaster ? "PRIMARY · 主控" : "SPECIALIST"}</span>
-                        <span className="inline-flex items-center gap-0.5 text-[var(--accent)] opacity-0 transition-opacity group-hover:opacity-100">
+                      <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)]">
+                        <span className="truncate font-mono text-[10.5px]">
+                          {b.section ? `${b.section} · ` : ""}{b.isMaster ? "核心主控" : b.model || b.providerId || "默认模型"}
+                        </span>
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[var(--accent)] opacity-0 transition-opacity group-hover:opacity-100">
                           打开指挥 <ArrowUpRight className="h-3 w-3" />
                         </span>
                       </div>
@@ -569,7 +845,7 @@ export function MissionControl() {
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-1.5">
                 <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--fg-muted)]">开箱场景编队（1-Click Squads）</h2>
+                <h2 className="text-xs font-semibold text-[var(--fg-secondary)]">开箱场景编队</h2>
               </div>
               <span className="text-[11px] text-[var(--fg-muted)]">自动建员 + 拉群协作</span>
             </div>
@@ -578,6 +854,7 @@ export function MissionControl() {
               {SQUAD_PRESETS.map((sq) => {
                 const Icon = sq.Icon;
                 const busy = deploying === sq.id;
+                const deployed = isSquadDeployed(sq);
                 return (
                   <div
                     key={sq.id}
@@ -599,10 +876,14 @@ export function MissionControl() {
                       type="button"
                       disabled={!!deploying}
                       onClick={() => void deploySquad(sq)}
-                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[var(--fg-primary)] px-3 py-1.5 text-xs font-medium text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                      className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-50 ${
+                        deployed
+                          ? "border border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                          : "bg-[var(--fg-primary)] text-[var(--bg-canvas)]"
+                      }`}
                     >
                       {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-                      {busy ? "部署中" : "一键部署"}
+                      {busy ? "部署中" : deployed ? "已就位 · 打开" : "一键部署"}
                     </button>
                   </div>
                 );
@@ -674,6 +955,8 @@ export function MissionControl() {
           </section>
         )}
       </div>
+      </div>
+      )}
     </main>
   );
 }

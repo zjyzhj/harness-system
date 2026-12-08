@@ -13,9 +13,10 @@ function cliWorkspaceDir(): string {
   return dir;
 }
 
-export type CliName = BuiltinCliId;
+export type CliName = BuiltinCliId | (string & {});
 
-const CLI_BIN: Record<CliName, string> = { ...CLI_BINS };
+const CLI_BIN: Record<string, string> = { ...CLI_BINS };
+const STREAM_CAPABLE_CLIS = new Set<string>(["claude", "cursor", "agy", "gemini", "qwen", "amp"]);
 
 export interface CliCapability {
   installed: boolean;
@@ -27,10 +28,12 @@ export interface CliCapability {
 
 export async function detectCli(name: CliName): Promise<CliCapability> {
   // 探测路径要快：详情栏会调；默认 60s 会把「正在打开…」卡死
-  const v = await runQuiet(resolveCliBin(CLI_BIN[name]), ["--version"], { timeoutMs: 4_000 });
-  if (v.code === 0 && v.stdout.trim()) {
+  const bin = CLI_BIN[name] ?? name;
+  const v = await runQuiet(resolveCliBin(bin), ["--version"], { timeoutMs: 4_000 });
+  if (v.code === 0 && (v.stdout.trim() || v.stderr.trim())) {
+    const verLine = (v.stdout.trim() || v.stderr.trim()).split("\n")[0];
     const account = await cliAccount(name);
-    return { installed: true, version: v.stdout.trim().split("\n")[0], chat: true, account };
+    return { installed: true, version: verLine, chat: true, account };
   }
   return { installed: false, chat: false };
 }
@@ -50,7 +53,7 @@ function readCursorCliAuthEmail(): string | undefined {
 /** 读本机 CLI 登录身份（每次现查；Electron 不缓存） */
 async function cliAccount(name: CliName): Promise<string | undefined> {
   if (name !== "cursor") return undefined;
-  const r = await runQuiet(CLI_BIN.cursor, ["status"], { timeoutMs: 3_500 });
+  const r = await runQuiet(resolveCliBin(CLI_BIN.cursor!), ["status"], { timeoutMs: 3_500 });
   const text = `${r.stdout}\n${r.stderr}`.trim();
   if (/not logged in|未登录/i.test(text)) return "未登录";
   const m = text.match(/Logged in as\s+(\S+)/i) || text.match(/登录(?:为|成)\s*(\S+)/);
@@ -78,13 +81,17 @@ export async function completeCli(
 ): Promise<string> {
   const cli = p.cliName ?? "claude";
   const prompt = buildPrompt(cli, user, system, history);
-  if (onDelta && cli !== "codex") return streamCli(cli, p, prompt, system, onDelta, signal, onThinking);
+  if (onDelta && STREAM_CAPABLE_CLIS.has(cli)) {
+    return streamCli(cli, p, prompt, system, onDelta, signal, onThinking);
+  }
   const outDir = cli === "codex" ? mkdtempSync(join(tmpdir(), "harness-codex-")) : undefined;
   const outFile = outDir ? join(outDir, "last.txt") : undefined;
   try {
     const args = cliArgs(cli, prompt, system, p.model, outFile);
     const env = mergeCliEnv(cli, p);
-    const r = await runQuiet(resolveCliBin(CLI_BIN[cli]), args, { timeoutMs: 180_000, env });
+    const { agentBin } = await import("../coding-agents");
+    const cmd = agentBin(cli) ?? resolveCliBin(CLI_BIN[cli] ?? cli);
+    const r = await runQuiet(cmd, args, { timeoutMs: 180_000, env });
     if (r.code !== 0) {
       throw new Error(formatCliError(cli, r.code, r.stderr.trim().slice(0, 300) || r.stdout.trim().slice(0, 300)));
     }
@@ -98,17 +105,28 @@ export async function completeCli(
 }
 
 /**
- * claude / cursor-agent / agy 流式：stream-json 逐行解析文本增量。
- * claude 用轻量参数跳过 MCP、工具、斜杠命令与会话落盘，降低冷启动；
- * agy 的 -p 接收 prompt 参数，因此所有选项放在 -p 之前。
+ * claude / cursor-agent / agy / gemini / qwen / amp 流式：stream-json 逐行解析文本增量。
  */
-export function streamCliArgs(cli: "claude" | "cursor" | "agy", prompt: string, system?: string, model?: string): string[] {
+export function streamCliArgs(cli: string, prompt: string, system?: string, model?: string): string[] {
   if (cli === "agy") {
     return [
       "--output-format", "stream-json",
       "--disable-slash-commands",
       ...(model ? ["--model", model] : []),
       "-p", prompt,
+    ];
+  }
+  if (cli === "gemini" || cli === "qwen") {
+    return [
+      "--output-format", "stream-json",
+      ...(model ? ["-m", model] : []),
+      "-p", prompt,
+    ];
+  }
+  if (cli === "amp") {
+    return [
+      "-x", prompt,
+      "--stream-json",
     ];
   }
   if (cli === "cursor") {
@@ -133,7 +151,7 @@ export function streamCliArgs(cli: "claude" | "cursor" | "agy", prompt: string, 
 }
 
 /** 解析一行 stream-json，返回新增文本（cursor 最后会重发一次完整消息，需跳过）与最终结果 */
-export function parseStreamLine(cli: "claude" | "cursor" | "agy", line: string, acc: string): { delta?: string; result?: string; error?: string; thinking?: string; toolUse?: boolean } {
+export function parseStreamLine(cli: string, line: string, acc: string): { delta?: string; result?: string; error?: string; thinking?: string; toolUse?: boolean } {
   let e: any;
   try { e = JSON.parse(line); } catch { return {}; }
   if (cli === "agy") {
@@ -159,6 +177,19 @@ export function parseStreamLine(cli: "claude" | "cursor" | "agy", line: string, 
     }
     return {};
   }
+  if (cli === "gemini" || cli === "qwen") {
+    if (e.type === "error") return { error: String(e.message || e.error || `${cli} CLI 返回错误`) };
+    if (e.type === "message" && e.role === "assistant" && typeof e.content === "string" && e.content) {
+      if (e.delta) return { delta: e.content };
+      if (acc && e.content.startsWith(acc)) return { delta: e.content.slice(acc.length) };
+      return { delta: e.content };
+    }
+    if (e.type === "result") {
+      if (e.status === "error" || e.is_error) return { error: String(e.error || e.response || `${cli} CLI 返回错误`) };
+      return { result: typeof e.response === "string" ? e.response : typeof e.result === "string" ? e.result : undefined };
+    }
+    return {};
+  }
   if (e.type === "result") {
     if (e.is_error) return { error: String(e.result || e.error || "CLI 返回错误") };
     return { result: typeof e.result === "string" ? e.result : undefined };
@@ -173,22 +204,19 @@ export function parseStreamLine(cli: "claude" | "cursor" | "agy", line: string, 
     const toolUse = parts.some((c: any) => c?.type === "tool_use");
     const text = parts.filter((c: any) => c?.type === "text").map((c: any) => c.text ?? "").join("");
     if (!text) return toolUse ? { toolUse: true } : {};
-    // --stream-partial-output 下 assistant 多为「本片增量」（春天/是/万物…）；
-    // 偶发也会推全文快照或收尾重发。两种都要吃对，不能把短增量当成回退快照丢掉。
     if (acc && text === acc) return toolUse ? { toolUse: true } : {};
     if (acc && text.startsWith(acc)) return { delta: text.slice(acc.length), ...(toolUse ? { toolUse: true } : {}) };
     if (acc && acc.startsWith(text) && text.length < acc.length) return toolUse ? { toolUse: true } : {};
     return { delta: text, ...(toolUse ? { toolUse: true } : {}) };
   }
-  // cursor 思考增量（与正文分流；无 text 的 completed 忽略）
   if (e.type === "thinking" && e.subtype === "delta" && typeof e.text === "string" && e.text) {
     return { thinking: e.text };
   }
   return {};
 }
 
-function streamCli(
-  cli: "claude" | "cursor" | "agy",
+async function streamCli(
+  cli: string,
   p: Provider,
   prompt: string,
   system: string | undefined,
@@ -198,11 +226,12 @@ function streamCli(
 ): Promise<string> {
   const args = streamCliArgs(cli, prompt, system, p.model);
   const env = mergeCliEnv(cli, p);
-  // 不再强行把 claude 思考强度降为 low，沿用 CLI 默认或用户环境配置
+  const { agentBin } = await import("../coding-agents");
+  const cmd = agentBin(cli) ?? resolveCliBin(CLI_BIN[cli] ?? cli);
   return new Promise((resolve, reject) => {
     let proc: ReturnType<typeof spawn>;
     try {
-      proc = spawn(resolveCliBin(CLI_BIN[cli]), args, {
+      proc = spawn(cmd, args, {
         stdio: ["ignore", "pipe", "pipe"],
         env,
         cwd: cli === "cursor" || cli === "agy" ? cliWorkspaceDir() : undefined,
@@ -351,11 +380,17 @@ function cliEnv(cli: CliName, p: Provider): NodeJS.ProcessEnv | undefined {
   const env: NodeJS.ProcessEnv = {};
   if (p.baseUrl) {
     env.OPENAI_BASE_URL = p.baseUrl;
-    env.CODEX_BASE_URL = p.baseUrl; // codex 也认这个
+    env.CODEX_BASE_URL = p.baseUrl;
+    if (cli === "claude") env.ANTHROPIC_BASE_URL = p.baseUrl;
   }
   if (p.apiKey) {
     env.OPENAI_API_KEY = p.apiKey;
     env.CODEX_API_KEY = p.apiKey;
+    if (cli === "claude") env.ANTHROPIC_API_KEY = p.apiKey;
+    if (cli === "gemini") env.GEMINI_API_KEY = p.apiKey;
+    if (cli === "qwen") env.DASHSCOPE_API_KEY = p.apiKey;
+    if (cli === "amp") env.AMP_API_KEY = p.apiKey;
+    if (cli === "droid") env.FACTORY_API_KEY = p.apiKey;
   }
   return env;
 }
@@ -378,9 +413,50 @@ export function cliArgs(cli: CliName, prompt: string, system?: string, model?: s
         ...(model ? ["--model", model] : []),
         prompt,
       ];
+    case "gemini":
+    case "qwen":
+      return [
+        "--output-format", "text",
+        ...(model ? ["-m", model] : []),
+        "-p", prompt,
+      ];
+    case "opencode":
+      return [
+        "run",
+        ...(model ? ["-m", model] : []),
+        prompt,
+      ];
+    case "aider":
+      return [
+        "--yes-always",
+        "--no-auto-commits",
+        "--no-stream",
+        "--no-pretty",
+        "--chat-mode", "ask",
+        ...(model ? ["--model", model] : []),
+        "--message", prompt,
+      ];
+    case "copilot":
+      return [
+        "-p", prompt,
+        ...(model ? ["--model", model] : []),
+      ];
+    case "amp":
+      return ["-x", prompt];
+    case "cline":
+      return [prompt];
+    case "kiro":
+      return ["chat", "--no-interactive", prompt];
+    case "goose":
+      return ["run", "--no-session", "-t", prompt];
+    case "auggie":
+      return ["--print", "--quiet", prompt];
+    case "droid":
+      return ["exec", prompt];
     case "claude":
-    default:
       return ["-p", prompt, ...(system ? ["--system-prompt", system] : []), ...(model ? ["--model", model] : [])];
+    default:
+      return [prompt];
   }
 }
 

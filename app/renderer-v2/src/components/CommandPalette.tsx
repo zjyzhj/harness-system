@@ -14,12 +14,23 @@ import {
   MessageSquare,
   Keyboard,
   Clock,
+  Inbox,
+  Network,
+  Orbit,
+  Building2,
+  Monitor,
+  Maximize2,
+  Cpu,
+  Shield,
+  Brain,
+  Terminal,
 } from "lucide-react";
 import { useAppStore } from "../store/appStore";
+import { getBridge } from "../lib/bridge";
 
 interface CmdItem {
   id: string;
-  group: "recent" | "action" | "bot" | "issue" | "thread";
+  group: "recent" | "action" | "bot" | "issue" | "thread" | "fts";
   label: string;
   sub?: string;
   shortcut?: string;
@@ -33,6 +44,7 @@ const GROUP_LABEL: Record<CmdItem["group"], string> = {
   bot: "智能体团队",
   issue: "任务看板单 (Issues)",
   thread: "当前会话线程",
+  fts: "历史消息全文检索 (FTS5)",
 };
 
 function loadRecentIds(): string[] {
@@ -63,25 +75,58 @@ export function CommandPalette() {
   const selectBot = useAppStore((s) => s.selectBot);
   const selectSession = useAppStore((s) => s.selectSession);
   const setSpace = useAppStore((s) => s.setSpace);
+  const setHoloViewMode = useAppStore((s) => s.setHoloViewMode);
+  const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
   const newThread = useAppStore((s) => s.newThread);
   const openStage = useAppStore((s) => s.openStage);
 
   const [q, setQ] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [recentIds, setRecentIds] = useState<string[]>(() => loadRecentIds());
+  const [ftsHits, setFtsHits] = useState<Array<{ sessionId: string; botId: string; msgId: number; role: string; createdAt: number; snippet: string }>>([]);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const kw = q.trim();
+    if (!open || kw.length < 2) {
+      setFtsHits([]);
+      return;
+    }
+    let cancelled = false;
+    const t = setTimeout(() => {
+      void getBridge()?.extreme?.searchFts?.(kw, { limit: 8 })
+        .then((rows) => { if (!cancelled) setFtsHits(Array.isArray(rows) ? rows : []); })
+        .catch(() => { if (!cancelled) setFtsHits([]); });
+    }, 140);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [q, open]);
 
   const allItems = useMemo<CmdItem[]>(() => {
     const actions: CmdItem[] = [
-      { id: "mission", group: "action", label: "Mission Control 作战总览", shortcut: "⌘0", icon: Radar, run: () => setSpace("mission") },
-      { id: "board", group: "action", label: "任务看板与 DAG 依赖图", shortcut: "⌘B", icon: KanbanSquare, run: () => setSpace("board") },
+      { id: "mission-org", group: "action", label: "团队地图：空间部门编排与 Finder 拖拽直派", shortcut: "⌘0", icon: Network, run: () => { setHoloViewMode("org"); setSpace("mission"); } },
+      { id: "mission-constellation", group: "action", label: "神经星图：三环引力轨道与实时能量脉冲", icon: Orbit, run: () => { setHoloViewMode("constellation"); setSpace("mission"); } },
+      { id: "mission-studio", group: "action", label: "2.5D 玻璃数字总部：实验室工位与算力机房", icon: Building2, run: () => { setHoloViewMode("studio"); setSpace("mission"); } },
+      { id: "mission-fleet", group: "action", label: "多屏作战监控墙：实时浏览器与终端画面矩阵", icon: Monitor, run: () => { setHoloViewMode("fleet"); setSpace("mission"); } },
+      { id: "war-room", group: "action", label: "全息作战室电影大屏（War Room Cinema）", shortcut: "⇧⌘F", icon: Maximize2, run: () => setWarRoomMode(true) },
+      { id: "inbox", group: "action", label: "统一收件箱：极速审批、验收与简报分拣", shortcut: "⌘I", icon: Inbox, run: () => setSpace("inbox") },
+      { id: "board", group: "action", label: "任务看板、使命河流与影子 A/B 竞技场", shortcut: "⌘B", icon: KanbanSquare, run: () => setSpace("board") },
       { id: "new-thread", group: "action", label: "新建当前 Bot 对话线程", icon: MessageSquarePlus, run: () => { setSpace("chat"); void newThread(); } },
       { id: "stage-diff", group: "action", label: "打开右侧舞台：Diff 审阅与行内批注", shortcut: "⌘\\", icon: FileDiff, run: () => { setSpace("chat"); openStage("diffs"); } },
-      { id: "stage-browser", group: "action", label: "打开右侧舞台：活体浏览器与接管", icon: Globe, run: () => { setSpace("chat"); openStage("browser"); } },
+      { id: "stage-browser", group: "action", label: "打开右侧舞台：活体浏览器与人工接管", icon: Globe, run: () => { setSpace("chat"); openStage("browser"); } },
+      { id: "stage-timeline", group: "action", label: "打开右侧舞台：时间旅行回放与检查点分叉", icon: Radar, run: () => { setSpace("chat"); openStage("timeline"); } },
+      { id: "integrations-hub", group: "action", label: "全域应用集成中心：macOS 原生套件、24+ 热门 MCP、电脑操控与入站网关", icon: Blocks, run: () => setSpace("capabilities", "integrations") },
+      { id: "cli-hub", group: "action", label: "Coding CLI 引擎中心：15 大主流 CLI 探测、一键安装与自定义接入", icon: Terminal, run: () => setSpace("capabilities", "cli") },
+      { id: "event-pipelines", group: "action", label: "事件驱动多智能体流水线：目录/Git/Webhook 自动触发接力", icon: Zap, run: () => setSpace("automation", "pipelines") },
+      { id: "channels-hub", group: "action", label: "7 渠道双向远程遥控：飞书、钉钉、企微、Slack、Discord、Telegram", icon: Globe, run: () => setSpace("automation", "channels") },
+      { id: "voice-vector", group: "action", label: "语音转写（STT/TTS）、语义向量 RAG 与多项目空间", icon: Settings, run: () => setSpace("settings", "voice") },
+      { id: "playbooks", group: "action", label: "组织剧本画廊：一键拉起多部门 AI 团队", icon: Blocks, run: () => setSpace("capabilities", "playbooks") },
+      { id: "mesh", group: "action", label: "多机算力机房：本机与远程工作站编排", icon: Cpu, run: () => setSpace("capabilities", "compute") },
+      { id: "memory-graph", group: "action", label: "记忆星云图谱：可视神经记忆与冲突治理", icon: Brain, run: () => setSpace("assets", "memory") },
       { id: "space-auto", group: "action", label: "自动化：例行日历与远程消息桥接", shortcut: "⌘2", icon: Zap, run: () => setSpace("automation", "tasks") },
-      { id: "space-kb", group: "action", label: "资产库：BM25 本地知识库与记忆中心", shortcut: "⌘3", icon: FolderKanban, run: () => setSpace("assets", "kb") },
-      { id: "space-cap", group: "action", label: "能力中心：技能与 MCP 商店", shortcut: "⌘4", icon: Blocks, run: () => setSpace("capabilities", "skills") },
-      { id: "space-set", group: "action", label: "设置中心：模型、零配置探测与安全", shortcut: "⌘,", icon: Settings, run: () => setSpace("settings", "models") },
+      { id: "space-kb", group: "action", label: "资产库：BM25 本地知识库与检索", shortcut: "⌘3", icon: FolderKanban, run: () => setSpace("assets", "kb") },
+      { id: "space-cap", group: "action", label: "能力中心：技能与 MCP 生态", shortcut: "⌘4", icon: Blocks, run: () => setSpace("capabilities", "skills") },
+      { id: "security-radar", group: "action", label: "六维安全雷达、钥匙串与权限治理", icon: Shield, run: () => setSpace("settings", "security") },
+      { id: "space-set", group: "action", label: "设置中心：模型、外观主题世界与手机伴侣", shortcut: "⌘,", icon: Settings, run: () => setSpace("settings", "models") },
       { id: "shortcuts", group: "action", label: "查看全部键盘快捷键", shortcut: "⌘/", icon: Keyboard, run: () => setShortcutsOpen(true) },
     ];
 
@@ -123,17 +168,33 @@ export function CommandPalette() {
     }));
 
     return [...actions, ...botItems, ...issueItems, ...threadItems];
-  }, [bots, issues, threads, newThread, openStage, selectBot, selectSession, setShortcutsOpen, setSpace]);
+  }, [bots, issues, threads, newThread, openStage, selectBot, selectSession, setHoloViewMode, setShortcutsOpen, setSpace, setWarRoomMode]);
 
   const flatItems = useMemo<CmdItem[]>(() => {
     const kw = q.trim().toLowerCase();
     if (kw) {
-      return allItems.filter(
+      const matched = allItems.filter(
         (x) =>
           x.label.toLowerCase().includes(kw) ||
           (x.sub && x.sub.toLowerCase().includes(kw)) ||
           x.id.toLowerCase().includes(kw),
       );
+      const botMap = new Map(bots.map((b) => [b.id, b.name]));
+      const ftsItems: CmdItem[] = ftsHits.map((h) => ({
+        id: `fts-${h.sessionId}-${h.msgId}`,
+        group: "fts",
+        label: h.snippet.replace(/\s+/g, " ").trim() || "(空片段)",
+        sub: `${botMap.get(h.botId) || h.botId} · ${h.role === "user" ? "用户" : "助手"}`,
+        icon: Search,
+        run: () => {
+          setSpace("chat");
+          void (async () => {
+            if (h.botId && botMap.has(h.botId)) await selectBot(h.botId);
+            await selectSession(h.sessionId);
+          })();
+        },
+      }));
+      return [...matched, ...ftsItems];
     }
     const recentItems: CmdItem[] = recentIds
       .map((id) => allItems.find((x) => x.id === id))
@@ -141,7 +202,7 @@ export function CommandPalette() {
       .map((x) => ({ ...x, group: "recent", icon: Clock }));
     const recentSet = new Set(recentItems.map((x) => x.id));
     return [...recentItems, ...allItems.filter((x) => !recentSet.has(x.id))];
-  }, [allItems, q, recentIds]);
+  }, [allItems, q, recentIds, ftsHits, bots, selectBot, selectSession, setSpace]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -186,6 +247,7 @@ export function CommandPalette() {
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
               if (e.key === "Escape") {
                 setOpen(false);
               } else if (e.key === "ArrowDown") {

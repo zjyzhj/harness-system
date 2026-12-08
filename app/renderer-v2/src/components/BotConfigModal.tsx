@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { X, SlidersHorizontal, FolderOpen, Shield, Trash2, Crown, Check } from "lucide-react";
+import { X, SlidersHorizontal, FolderOpen, Shield, Trash2, Crown, Check, Terminal } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
 
@@ -14,6 +14,12 @@ const PERM_OPTIONS: Array<{ id: "ask" | "auto" | "always"; label: string; desc: 
   { id: "ask", label: "每次询问", desc: "写文件/命令均需人工确认" },
   { id: "auto", label: "安全自动", desc: "工作区内自动，敏感项确认" },
   { id: "always", label: "全自动信任", desc: "除高危密钥外尽量直接执行" },
+];
+
+const RESUME_OPTIONS: Array<{ id: "auto" | "always" | "once"; label: string; desc: string }> = [
+  { id: "auto", label: "智能续接", desc: "默认续上次会话，说「重做」时新开" },
+  { id: "always", label: "始终续接", desc: "持续沿用同目录 CLI 上下文" },
+  { id: "once", label: "每次新开", desc: "单次执行后不自动复用旧会话" },
 ];
 
 export function BotConfigModal() {
@@ -31,9 +37,12 @@ export function BotConfigModal() {
   const [persona, setPersona] = useState("");
   const [providerId, setProviderId] = useState("");
   const [agentCwd, setAgentCwd] = useState("");
+  const [agentCli, setAgentCli] = useState("");
+  const [agentResume, setAgentResume] = useState<"auto" | "always" | "once">("auto");
   const [isMaster, setIsMaster] = useState(false);
   const [permMode, setPermMode] = useState<"ask" | "auto" | "always">("auto");
   const [providers, setProviders] = useState<ProviderOption[]>([]);
+  const [cliOptions, setCliOptions] = useState<Array<{ id: string; label: string; bin: string; ready: boolean; installed: boolean; version?: string }>>([]);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -44,12 +53,15 @@ export function BotConfigModal() {
     setPersona(bot.persona || "");
     setProviderId(bot.providerId || "");
     setAgentCwd(bot.agentCwd || "");
+    setAgentCli(bot.agentCli || "");
+    setAgentResume(bot.agentResume || "auto");
     setIsMaster(!!bot.isMaster);
     setConfirmDelete(false);
 
     const api = getBridge();
     if (!api) return;
     void api.providers.list().then((r) => setProviders((r as ProviderOption[]) ?? [])).catch(() => {});
+    void api.codingCli?.list?.(false).then((r) => setCliOptions(r?.items ?? [])).catch(() => {});
     void api.consent.mode(bot.id).then((m) => { if (m) setPermMode(m); }).catch(() => {});
   }, [bot]);
 
@@ -77,6 +89,8 @@ export function BotConfigModal() {
         persona: persona.trim(),
         providerId: providerId || undefined,
         agentCwd: agentCwd.trim() || null,
+        agentCli: agentCli || null,
+        agentResume,
         isMaster,
       });
       await api.consent.setMode(bot.id, permMode);
@@ -195,6 +209,54 @@ export function BotConfigModal() {
                 <FolderOpen className="h-3.5 w-3.5" />
                 选目录
               </button>
+            </div>
+          </div>
+
+          <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
+            <div>
+              <label className="mb-1 flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
+                <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
+                专属 Coding CLI 外包引擎偏好
+              </label>
+              <select
+                value={agentCli}
+                onChange={(e) => setAgentCli(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-[var(--accent)]"
+              >
+                <option value="">跟随全队默认 / 自动选用已就绪 CLI</option>
+                {cliOptions.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label} ({c.bin}) — {c.ready ? `✓ 已就绪${c.version ? ` ${c.version.split(/\s+/)[0]}` : ""}` : c.installed ? "已装待登录" : "未安装"}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-[11px] font-medium text-[var(--fg-muted)]">CLI 会话连续性策略</label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {RESUME_OPTIONS.map((opt) => {
+                  const active = agentResume === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setAgentResume(opt.id)}
+                      className={`cursor-pointer rounded-xl border p-2 text-left transition-colors ${
+                        active
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--fg-primary)]"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-semibold">
+                        <span>{opt.label}</span>
+                        {active && <Check className="h-3 w-3 text-[var(--accent)]" />}
+                      </div>
+                      <div className="mt-0.5 text-[9.5px] leading-snug text-[var(--fg-muted)]">{opt.desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 

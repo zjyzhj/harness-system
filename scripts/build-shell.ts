@@ -1,17 +1,21 @@
 /**
- * 用 bun build 编译 Electron 主进程与 preload 到 dist/，并复制 renderer 静态文件。
- * 用法：bun run scripts/build-shell.ts
+ * 用 bun build 编译 Electron 主进程与 preload 到 dist/，并构建现代化 React 19 前端（renderer-v2）。
+ * 默认仅复制 Quickbar / Pet / Share 所需的精简运行时文件，不再把 15 MB 废弃旧版 UI 与 Live2D 样板无条件打进安装包。
+ * 如需旧版前端或 Live2D 样板：HARNESS_INCLUDE_LEGACY_UI=1 / HARNESS_INCLUDE_LIVE2D=1 bun run build
  */
 import { $ } from "bun";
-import { mkdirSync, cpSync, existsSync } from "node:fs";
+import { mkdirSync, cpSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..");
 const dist = join(root, "dist");
 const rendererSrc = join(root, "app", "renderer");
 const rendererDist = join(dist, "renderer");
+const includeLegacyUi = process.env.HARNESS_INCLUDE_LEGACY_UI === "1";
+const includeLive2d = process.env.HARNESS_INCLUDE_LIVE2D === "1" || includeLegacyUi;
 
 mkdirSync(dist, { recursive: true });
+rmSync(rendererDist, { recursive: true, force: true });
 mkdirSync(rendererDist, { recursive: true });
 
 // 主进程（CJS，external electron）
@@ -19,12 +23,37 @@ await $`bun build ${join(root, "app/main.ts")} --outfile ${join(dist, "main.cjs"
 // preload（CJS）
 await $`bun build ${join(root, "app/preload.ts")} --outfile ${join(dist, "preload.cjs")} --format cjs --target node --external electron`.quiet();
 
-cpSync(rendererSrc, rendererDist, { recursive: true });
-// G14 Wave 0：状态词典 → renderer 全局 statusLabelOf
+if (includeLegacyUi) {
+  cpSync(rendererSrc, rendererDist, { recursive: true });
+} else {
+  // 仅保留仍在使用的独立小窗与共享渲染脚本（Quickbar / Pet / Share），瘦身 dist/renderer 约 90%+
+  const runtimeFiles = [
+    "quickbar.html",
+    "quickbar.js",
+    "pet.html",
+    "pet.js",
+    "pet.css",
+    "common-render.js",
+    "tokens.css",
+    "avatar-shapes.css",
+    "avatar-shapes.js",
+  ];
+  for (const name of runtimeFiles) {
+    const src = join(rendererSrc, name);
+    if (existsSync(src)) cpSync(src, join(rendererDist, name));
+  }
+  if (includeLive2d) {
+    for (const dir of ["live2d", "vendor"]) {
+      const src = join(rendererSrc, dir);
+      if (existsSync(src)) cpSync(src, join(rendererDist, dir), { recursive: true });
+    }
+  }
+}
+
+// 状态词典 / 授权文案 / 本机 QR
 await $`bun build ${join(root, "core/status-dict.ts")} --outfile ${join(rendererDist, "status-dict.js")} --format iife --target browser`.quiet();
 await $`bun build ${join(root, "core/consent-copy.ts")} --outfile ${join(rendererDist, "consent-copy.js")} --format iife --target browser`.quiet();
-// G14 Wave 3：本机 QR（覆盖任意手写 qr-svg.js）
 await $`bun build ${join(root, "app/renderer/qr-bundle.ts")} --outfile ${join(rendererDist, "qr-svg.js")} --format iife --target browser`.quiet();
-// P4：现代化 React 19 + TypeScript + Tailwind v4 前端（Strangler Fig 双轨并行）
+// 现代化 React 19 + TypeScript + Tailwind v4 前端
 await $`bunx vite build --config ${join(root, "app/renderer-v2/vite.config.ts")}`.quiet();
-console.log("✅ shell + renderer-v2 built → dist/");
+console.log(`✅ shell + renderer-v2 built → dist/ (legacyUi=${includeLegacyUi}, live2d=${includeLive2d})`);

@@ -55,7 +55,11 @@ import {
 } from "lucide-react";
 import { useAppStore, type StageTab } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
-import { parseUnifiedDiff, buildSplitDiffRows, type ParsedDiffLine } from "../lib/diffParser";
+import { DiffViewer } from "./stage/DiffViewer";
+import { RunTraceWaterfall } from "./stage/RunTraceWaterfall";
+import { TimeTravelReplayPanel } from "./stage/TimeTravelReplayPanel";
+import { GenerativeWidgetHost, parseGenerativeWidget } from "./stage/GenerativeWidgetHost";
+import { BrowserStageTab } from "./stage/BrowserStageTab";
 import {
   ArtifactPreview,
   canVisualPreview,
@@ -68,12 +72,7 @@ import {
   inferLanguageFromPath,
   type CanvasArtifact,
 } from "../lib/canvasArtifacts";
-import {
-  buildSessionTimeline,
-  type RawInspectorEvent,
-  type TimelineSpan,
-  type TimelineSpanCategory,
-} from "../lib/timelineBuilder";
+import type { RawInspectorEvent } from "../lib/timelineBuilder";
 
 const TABS: Array<{ id: StageTab; label: string; tooltip: string; Icon: React.ComponentType<{ className?: string }> }> = [
   { id: "diffs", label: "Diff", tooltip: "代码 Diff 审阅与回滚", Icon: FileDiff },
@@ -83,740 +82,6 @@ const TABS: Array<{ id: StageTab; label: string; tooltip: string; Icon: React.Co
 ];
 
 type InspectorEventRow = RawInspectorEvent;
-
-function DiffLineContent({ line }: { line: ParsedDiffLine }) {
-  if (line.kind === "hunk") return <>{line.content}</>;
-  if (!line.inlineSpans || line.inlineSpans.length === 0) {
-    return <>{`${line.prefix}${line.content}` || " "}</>;
-  }
-  const hiCls = line.kind === "del"
-    ? "rounded-xs bg-rose-500/30 text-rose-950 dark:bg-rose-500/35 dark:text-rose-100"
-    : "rounded-xs bg-emerald-500/30 text-emerald-950 dark:bg-emerald-500/35 dark:text-emerald-100";
-  return (
-    <>
-      {line.prefix}
-      {line.inlineSpans.map((sp, i) =>
-        sp.changed ? (
-          <mark key={i} className={hiCls}>{sp.text}</mark>
-        ) : (
-          <React.Fragment key={i}>{sp.text}</React.Fragment>
-        ),
-      )}
-    </>
-  );
-}
-
-function DiffViewer({
-  filePath,
-  lines,
-  viewMode,
-  onInlineComment,
-  onRevertHunk,
-}: {
-  filePath: string;
-  lines: string[];
-  viewMode: "unified" | "split";
-  onInlineComment: (lineNo: number | null, lineText: string, note: string) => Promise<void>;
-  onRevertHunk?: (hunkIdx: number) => Promise<void>;
-}) {
-  const parsed = useMemo(() => parseUnifiedDiff(lines), [lines]);
-  const splitRows = useMemo(() => (viewMode === "split" ? buildSplitDiffRows(parsed) : []), [parsed, viewMode]);
-  const [commentLineIdx, setCommentLineIdx] = useState<number | null>(null);
-  const [note, setNote] = useState("");
-
-  // 预先为每个 hunk 行分配 0-based hunkIndex
-  const hunkIndexByLine = useMemo(() => {
-    const map = new Map<number, number>();
-    let h = 0;
-    for (const l of parsed) {
-      if (l.kind === "hunk") map.set(l.index, h++);
-    }
-    return map;
-  }, [parsed]);
-
-  const lineCls = (kind: ParsedDiffLine["kind"]) =>
-    kind === "add"
-      ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-      : kind === "del"
-      ? "bg-rose-500/12 text-rose-600 dark:text-rose-400"
-      : kind === "hunk"
-      ? "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
-      : "text-[var(--fg-secondary)]";
-
-  if (viewMode === "split") {
-    return (
-      <div className="max-h-72 overflow-auto border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono text-[11px] leading-relaxed">
-        {splitRows.map((row, i) => {
-          if (row.left?.kind === "hunk") {
-            return (
-              <div key={i} className="bg-[var(--bg-elevated)] px-3 py-0.5 text-[10.5px] text-[var(--fg-muted)]">
-                {row.left.content}
-              </div>
-            );
-          }
-          const rightLine = row.right;
-          const isCommenting = rightLine && commentLineIdx === rightLine.index;
-          return (
-            <div key={i}>
-              <div className="grid grid-cols-2 divide-x divide-[var(--border-subtle)]">
-                <div className={`flex min-w-0 ${row.left ? lineCls(row.left.kind) : "bg-[var(--bg-surface)]/40"}`}>
-                  <span className="w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10px] text-[var(--fg-muted)]/70 tabular-nums">
-                    {row.left?.oldLine ?? ""}
-                  </span>
-                  <span className="min-w-0 flex-1 whitespace-pre px-2">{row.left ? <DiffLineContent line={row.left} /> : " "}</span>
-                </div>
-                <div
-                  onClick={() => {
-                    if (rightLine && rightLine.kind !== "hunk") {
-                      setCommentLineIdx(isCommenting ? null : rightLine.index);
-                      setNote("");
-                    }
-                  }}
-                  title={rightLine ? "点击该行发起 PR 级行内批注返工" : undefined}
-                  className={`group flex min-w-0 cursor-pointer ${rightLine ? lineCls(rightLine.kind) : "bg-[var(--bg-surface)]/40"}`}
-                >
-                  <span className="w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10px] text-[var(--fg-muted)]/70 tabular-nums">
-                    {rightLine?.newLine ?? ""}
-                  </span>
-                  <span className="min-w-0 flex-1 whitespace-pre px-2">{rightLine ? <DiffLineContent line={rightLine} /> : " "}</span>
-                </div>
-              </div>
-              {isCommenting && rightLine && (
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!note.trim()) return;
-                    const txt = note.trim();
-                    setCommentLineIdx(null);
-                    setNote("");
-                    await onInlineComment(rightLine.newLine, rightLine.content, txt);
-                  }}
-                  className="flex items-center gap-1.5 border-y border-[var(--accent)]/40 bg-[var(--accent-soft)]/35 px-3 py-1.5 font-sans"
-                >
-                  <span className="shrink-0 font-mono text-[10px] font-semibold text-[var(--accent)]">
-                    L{rightLine.newLine ?? rightLine.oldLine ?? "?"}
-                  </span>
-                  <input
-                    autoFocus
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                    placeholder={`针对 ${filePath.split("/").pop()}:L${rightLine.newLine ?? "?"} 写行内修改批注…`}
-                    className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] outline-none"
-                  />
-                  <button type="submit" className="cursor-pointer rounded-md bg-[var(--accent)] px-2 py-0.5 text-[10.5px] font-medium text-white">
-                    行内返工
-                  </button>
-                </form>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    );
-  }
-
-  return (
-    <div className="max-h-72 overflow-auto border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono text-[11px] leading-relaxed">
-      {parsed.map((line) => {
-        const isCommenting = commentLineIdx === line.index;
-        const hIdx = hunkIndexByLine.get(line.index);
-        if (line.kind === "hunk") {
-          return (
-            <div key={line.index} className="flex items-center justify-between gap-2 bg-[var(--bg-elevated)] px-3 py-1 text-[10.5px] text-[var(--fg-muted)]">
-              <span className="truncate font-mono">{line.content}</span>
-              {onRevertHunk && hIdx !== undefined && (
-                <button
-                  type="button"
-                  onClick={() => void onRevertHunk(hIdx)}
-                  title="仅撤销这一个变更块（保留同一文件中其他改动）"
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] font-medium text-[var(--fg-secondary)] hover:border-rose-500/40 hover:text-rose-500"
-                >
-                  <Undo2 className="h-2.5 w-2.5" />
-                  撤销此块
-                </button>
-              )}
-            </div>
-          );
-        }
-        return (
-          <div key={line.index}>
-            <div
-              onClick={() => {
-                setCommentLineIdx(isCommenting ? null : line.index);
-                setNote("");
-              }}
-              className={`group flex cursor-pointer items-stretch hover:brightness-95 dark:hover:brightness-110 ${lineCls(line.kind)}`}
-            >
-              <span className="w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 py-0.5 text-right text-[10px] text-[var(--fg-muted)]/70 tabular-nums">
-                {line.oldLine ?? ""}
-              </span>
-              <span className="w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 py-0.5 text-right text-[10px] text-[var(--fg-muted)]/70 tabular-nums">
-                {line.newLine ?? ""}
-              </span>
-              <span className="w-5 shrink-0 select-none text-center opacity-0 transition-opacity group-hover:opacity-100">
-                <span className="font-sans font-bold text-[var(--accent)]">+</span>
-              </span>
-              <span className="min-w-0 flex-1 whitespace-pre py-0.5 pr-3">
-                <DiffLineContent line={line} />
-              </span>
-            </div>
-            {isCommenting && (
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!note.trim()) return;
-                  const txt = note.trim();
-                  setCommentLineIdx(null);
-                  setNote("");
-                  await onInlineComment(line.newLine ?? line.oldLine, line.content, txt);
-                }}
-                className="flex items-center gap-1.5 border-y border-[var(--accent)]/40 bg-[var(--accent-soft)]/35 px-3 py-1.5 font-sans"
-              >
-                <span className="shrink-0 font-mono text-[10px] font-semibold text-[var(--accent)]">
-                  L{line.newLine ?? line.oldLine ?? "?"}
-                </span>
-                <input
-                  autoFocus
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  placeholder="写这一行的审阅批注，回车直接打回给 Bot 精准修改…"
-                  className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] outline-none"
-                />
-                <button type="submit" className="cursor-pointer rounded-md bg-[var(--accent)] px-2 py-0.5 text-[10.5px] font-medium text-white">
-                  行内返工
-                </button>
-              </form>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function fmtDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "0ms";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const m = Math.floor(ms / 60_000);
-  const s = Math.round((ms % 60_000) / 1000);
-  return `${m}m${s}s`;
-}
-
-function RunTraceWaterfall({
-  events,
-  onOpenDiff,
-  onOpenFileInCanvas,
-  onJumpMessage,
-}: {
-  events: InspectorEventRow[];
-  onOpenDiff: () => void;
-  onOpenFileInCanvas: (filePath: string) => void;
-  onJumpMessage: (msgIdx: number) => void;
-}) {
-  const messages = useAppStore((s) => s.messages);
-  const activeSessionId = useAppStore((s) => s.activeSessionId);
-  const live = useAppStore((s) => (s.activeSessionId ? s.streaming[s.activeSessionId] : undefined));
-  const checkpoints = useAppStore((s) => s.checkpoints);
-
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [filterCat, setFilterCat] = useState<"all" | "tool" | "thinking" | "error" | "diag">("all");
-  const [collapsedTurns, setCollapsedTurns] = useState<Record<string, boolean>>({});
-
-  const timeline = useMemo(
-    () => buildSessionTimeline(messages, live, events, checkpoints),
-    [messages, live, events, checkpoints],
-  );
-
-  // 切换会话时重置折叠状态
-  useEffect(() => {
-    setExpandedId(null);
-    setCollapsedTurns({});
-  }, [activeSessionId]);
-
-  if (!timeline.turns.length) {
-    return (
-      <div className="mt-14 flex flex-col items-center px-6 text-center text-xs text-[var(--fg-muted)]">
-        <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[var(--bg-elevated)] text-[var(--fg-muted)]">
-          <Activity className="h-5 w-5" />
-        </div>
-        <p className="mt-3 font-medium text-[var(--fg-primary)]">暂无执行轨迹</p>
-        <p className="mt-1 max-w-xs leading-relaxed">
-          发送一轮对话或工具任务后，这里会按轮次呈现思考、工具执行、子智能体委派与耗时的分段瀑布流。
-        </p>
-      </div>
-    );
-  }
-
-  const catStyle = (cat: TimelineSpanCategory, status: TimelineSpan["status"]) => {
-    if (status === "error" || cat === "error") {
-      return { bar: "bg-rose-500", badge: "bg-rose-500/12 text-rose-500", label: "失败" };
-    }
-    if (cat === "thinking") {
-      return { bar: "bg-sky-500", badge: "bg-sky-500/12 text-sky-600 dark:text-sky-400", label: "思考" };
-    }
-    if (cat === "delegate") {
-      return { bar: "bg-violet-500", badge: "bg-violet-500/12 text-violet-600 dark:text-violet-400", label: "委派" };
-    }
-    if (cat === "wait") {
-      return { bar: "bg-amber-500", badge: "bg-amber-500/12 text-amber-600 dark:text-amber-400", label: "等待" };
-    }
-    if (cat === "tool") {
-      return { bar: "bg-emerald-500", badge: "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400", label: "工具" };
-    }
-    if (cat === "diag") {
-      return { bar: "bg-slate-400", badge: "bg-[var(--bg-elevated)] text-[var(--fg-muted)]", label: "诊断" };
-    }
-    return { bar: "bg-indigo-500", badge: "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400", label: "回答" };
-  };
-
-  const matchFilter = (sp: TimelineSpan) => {
-    if (filterCat === "all") return true;
-    if (filterCat === "tool") return !!sp.tool || sp.category === "tool" || sp.category === "delegate";
-    if (filterCat === "thinking") return sp.category === "thinking";
-    if (filterCat === "error") return sp.status === "error" || sp.category === "error";
-    if (filterCat === "diag") return sp.category === "diag" || sp.category === "wait";
-    return true;
-  };
-
-  // 最新轮次优先显示在上方，方便实时盯盘
-  const orderedTurns = [...timeline.turns].reverse();
-
-  return (
-    <div className="space-y-3">
-      {/* 顶部诊断 KPI 摘要条 */}
-      <div className="grid grid-cols-4 gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 text-center">
-        <div>
-          <div className="font-mono text-xs font-semibold text-[var(--fg-primary)] tabular-nums">{timeline.turns.length}</div>
-          <div className="text-[10px] text-[var(--fg-muted)]">对话轮次</div>
-        </div>
-        <div>
-          <div className="font-mono text-xs font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">{timeline.totalTools}</div>
-          <div className="text-[10px] text-[var(--fg-muted)]">工具调用</div>
-        </div>
-        <div>
-          <div className={`font-mono text-xs font-semibold tabular-nums ${timeline.totalErrors > 0 ? "text-rose-500" : "text-[var(--fg-primary)]"}`}>
-            {timeline.totalErrors}
-          </div>
-          <div className="text-[10px] text-[var(--fg-muted)]">异常步骤</div>
-        </div>
-        <div>
-          <div className="font-mono text-xs font-semibold text-[var(--fg-primary)] tabular-nums">{fmtDuration(timeline.totalDurationMs)}</div>
-          <div className="text-[10px] text-[var(--fg-muted)]">
-            {timeline.totalTokens > 0 ? `${Math.round(timeline.totalTokens / 100) / 10}k tok` : "累计耗时"}
-          </div>
-        </div>
-      </div>
-
-      {/* 过滤条 + 图例 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[10.5px]">
-          {([
-            ["all", `全部 (${timeline.totalSpans})`],
-            ["tool", `工具 (${timeline.totalTools})`],
-            ["thinking", "思考"],
-            ["error", `失败${timeline.totalErrors > 0 ? ` (${timeline.totalErrors})` : ""}`],
-            ["diag", "诊断"],
-          ] as const).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setFilterCat(id)}
-              className={`cursor-pointer whitespace-nowrap rounded-md px-2 py-0.5 transition-colors ${
-                filterCat === id
-                  ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                  : "text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        {timeline.liveRunningCount > 0 && (
-          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-            实时追踪中
-          </span>
-        )}
-      </div>
-
-      {/* 按对话轮次分组的独立时间轴瀑布流 */}
-      {orderedTurns.map((turn) => {
-        const visibleSpans = turn.spans.filter(matchFilter);
-        if (visibleSpans.length === 0) return null;
-        const isCollapsed = !!collapsedTurns[turn.id];
-        return (
-          <div key={turn.id} className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
-            {/* 轮次头栏 */}
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
-              <button
-                type="button"
-                onClick={() => setCollapsedTurns((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))}
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
-              >
-                {isCollapsed ? (
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
-                )}
-                <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--fg-secondary)]">
-                  #{turn.turnIndex}
-                </span>
-                <span className="min-w-0 truncate text-xs font-medium text-[var(--fg-primary)]" title={turn.prompt}>
-                  {turn.prompt}
-                </span>
-                {turn.isLive && (
-                  <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
-                )}
-              </button>
-              <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-[var(--fg-muted)] tabular-nums">
-                {turn.model && (
-                  <span className="hidden max-w-24 truncate rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[9.5px] sm:inline" title={turn.model}>
-                    {turn.model}
-                  </span>
-                )}
-                <span className="inline-flex items-center gap-0.5">
-                  <Clock className="h-2.5 w-2.5" />
-                  {fmtDuration(turn.totalDurationMs)}
-                </span>
-                {turn.msgIdx !== undefined && (
-                  <button
-                    type="button"
-                    onClick={() => onJumpMessage(turn.msgIdx!)}
-                    title="定位到对话中的这一轮"
-                    className="cursor-pointer rounded px-1 py-0.5 text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-                  >
-                    定位
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* 轮次内分段瀑布流 */}
-            {!isCollapsed && (
-              <div className="divide-y divide-[var(--border-subtle)]/70">
-                {visibleSpans.map((sp) => {
-                  const st = catStyle(sp.category, sp.status);
-                  const open = expandedId === sp.id;
-                  const hasDetail = !!(sp.argsText || sp.resultText || sp.detail || sp.filePath);
-                  return (
-                    <div key={sp.id} className="text-xs">
-                      <button
-                        type="button"
-                        onClick={() => hasDetail && setExpandedId(open ? null : sp.id)}
-                        className={`w-full px-3 py-2 text-left transition-colors ${hasDetail ? "cursor-pointer hover:bg-[var(--bg-surface)]" : "cursor-default"}`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                            <span className={`shrink-0 rounded px-1.5 py-0.25 text-[9.5px] font-medium ${st.badge}`}>
-                              {st.label}
-                            </span>
-                            {sp.status === "running" && (
-                              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent)]" />
-                            )}
-                            {sp.status === "error" && (
-                              <AlertCircle className="h-3 w-3 shrink-0 text-rose-500" />
-                            )}
-                            <span className="truncate font-mono text-[11px] font-medium text-[var(--fg-primary)]">
-                              {sp.title}
-                            </span>
-                            {sp.subtitle && (
-                              <span className="min-w-0 truncate text-[10.5px] text-[var(--fg-muted)]" title={sp.subtitle}>
-                                · {sp.subtitle}
-                              </span>
-                            )}
-                          </div>
-                          <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)] tabular-nums">
-                            +{fmtDuration(sp.startMs)} · {fmtDuration(sp.durationMs)}
-                          </span>
-                        </div>
-                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                          <div
-                            className={`h-full rounded-full ${st.bar} ${sp.status === "running" ? "animate-pulse" : ""}`}
-                            style={{ marginLeft: `${sp.offsetPct}%`, width: `${sp.widthPct}%` }}
-                          />
-                        </div>
-                      </button>
-
-                      {open && hasDetail && (
-                        <div className="space-y-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-[11px]">
-                          {(sp.hasCheckpoint || sp.filePath) && (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {sp.filePath && (
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenFileInCanvas(sp.filePath!)}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)] hover:border-[var(--accent)]"
-                                >
-                                  <Code2 className="h-3 w-3" /> 在画布打开文件
-                                </button>
-                              )}
-                              {sp.hasCheckpoint && (
-                                <button
-                                  type="button"
-                                  onClick={onOpenDiff}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fg-primary)] hover:border-[var(--accent)]"
-                                >
-                                  <FileDiff className="h-3 w-3" /> 查看 Diff 改动
-                                </button>
-                              )}
-                            </div>
-                          )}
-                          {sp.argsText && (
-                            <div>
-                              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]">入参 Args</div>
-                              <pre className="max-h-32 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[10.5px] whitespace-pre-wrap text-[var(--fg-secondary)]">
-                                {sp.argsText}
-                              </pre>
-                            </div>
-                          )}
-                          {(sp.resultText || sp.detail) && (
-                            <div>
-                              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]">输出 / 详情</div>
-                              <pre className="max-h-40 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[10.5px] whitespace-pre-wrap text-[var(--fg-secondary)]">
-                                {sp.resultText || sp.detail}
-                              </pre>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function BrowserStageTab() {
-  const activeBotId = useAppStore((s) => s.activeBotId);
-  const browserState = useAppStore((s) => s.browserState);
-  const sendMessage = useAppStore((s) => s.sendMessage);
-  const cmdOpen = useAppStore((s) => s.cmdOpen);
-  const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
-  const editingBotId = useAppStore((s) => s.editingBotId);
-  const modalOccluding = cmdOpen || shortcutsOpen || !!editingBotId;
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const [urlInput, setUrlInput] = useState(browserState?.url || "https://");
-  const [tabs, setTabs] = useState<Array<{ id: string; title?: string; url?: string; active?: boolean }>>([]);
-  const [errorCount, setErrorCount] = useState(0);
-
-  useEffect(() => {
-    if (browserState?.url) setUrlInput(browserState.url);
-  }, [browserState?.url]);
-
-  useEffect(() => {
-    const api = getBridge();
-    if (!api || !activeBotId || !browserState?.open) return;
-    let alive = true;
-    const poll = async () => {
-      try {
-        const [tRes, cRes, nRes] = await Promise.all([
-          api.browser.tabs(activeBotId).catch(() => null),
-          api.browser.consoleLogs(activeBotId, { level: "error", limit: 15 }).catch(() => null),
-          api.browser.networkLogs(activeBotId, { failedOnly: true, limit: 15 }).catch(() => null),
-        ]);
-        if (!alive) return;
-        if (Array.isArray(tRes?.tabs)) setTabs(tRes.tabs);
-        const cErr = Array.isArray(cRes?.entries) ? cRes.entries.length : Array.isArray(cRes) ? cRes.length : 0;
-        const nErr = Array.isArray(nRes?.entries) ? nRes.entries.length : Array.isArray(nRes) ? nRes.length : 0;
-        setErrorCount(cErr + nErr);
-      } catch { /* ignore */ }
-    };
-    void poll();
-    const timer = setInterval(() => void poll(), 4000);
-    return () => { alive = false; clearInterval(timer); };
-  }, [activeBotId, browserState?.open, browserState?.url]);
-
-  const sendBrowserErrorsToBot = async () => {
-    const api = getBridge();
-    if (!api || !activeBotId) return;
-    const [cRes, nRes] = await Promise.all([
-      api.browser.consoleLogs(activeBotId, { level: "error", limit: 15 }).catch(() => null),
-      api.browser.networkLogs(activeBotId, { failedOnly: true, limit: 15 }).catch(() => null),
-    ]);
-    const cList = (cRes?.entries ?? cRes ?? []) as any[];
-    const nList = (nRes?.entries ?? nRes ?? []) as any[];
-    const lines = [
-      `我在活体浏览器当前页面（${browserState?.url || urlInput}）捕获到以下报错，请帮我定位根因并修复：`,
-      cList.length ? `\n【Console 错误】\n${cList.slice(0, 10).map((e) => `- ${e.message || e.text || JSON.stringify(e)}`).join("\n")}` : "",
-      nList.length ? `\n【网络失败请求】\n${nList.slice(0, 10).map((e) => `- ${e.status || "ERR"} ${e.method || "GET"} ${e.url || ""}`).join("\n")}` : "",
-    ].filter(Boolean).join("\n");
-    await sendMessage(lines);
-  };
-
-  // 像素级同步原生 WebContentsView 坐标到右侧容器；遮挡或卸载时立即隐藏
-  useEffect(() => {
-    const api = getBridge();
-    const el = stageRef.current;
-    if (!api || !activeBotId || !el || modalOccluding || !browserState?.open) {
-      if (api && activeBotId) void api.browser.show(activeBotId, false);
-      return;
-    }
-
-    const syncBounds = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width < 40 || r.height < 40) {
-        void api.browser.show(activeBotId, false);
-        return;
-      }
-      void api.browser.bounds(activeBotId, {
-        x: Math.round(r.left),
-        y: Math.round(r.top),
-        width: Math.round(r.width),
-        height: Math.round(r.height),
-      });
-      void api.browser.show(activeBotId, true);
-    };
-
-    syncBounds();
-    const ro = new ResizeObserver(syncBounds);
-    ro.observe(el);
-    window.addEventListener("resize", syncBounds);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener("resize", syncBounds);
-      void api.browser.show(activeBotId, false);
-    };
-  }, [activeBotId, browserState?.open, modalOccluding]);
-
-  const handleOpen = async (target?: string) => {
-    if (!activeBotId) return;
-    const raw = (target ?? urlInput).trim();
-    const url = raw && raw !== "https://" ? (/^https?:\/\//i.test(raw) ? raw : `https://${raw}`) : "https://www.google.com";
-    await getBridge()?.browser.open(activeBotId, url);
-  };
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {/* 多标签页条 + Console/Network 报错一键喂给 Bot 修 Bug */}
-      {browserState?.open && (
-        <div className="flex items-center justify-between gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px]">
-          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-            {tabs.map((t) => (
-              <div
-                key={t.id}
-                onClick={() => activeBotId && void getBridge()?.browser.switchTab(activeBotId, t.id)}
-                className={`inline-flex max-w-36 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 ${
-                  t.active ? "bg-[var(--bg-surface)] font-medium text-[var(--fg-primary)] ring-1 ring-[var(--border-subtle)]" : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
-                }`}
-              >
-                <span className="truncate">{t.title || t.url || "标签页"}</span>
-                {tabs.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={(e) => { e.stopPropagation(); if (activeBotId) void getBridge()?.browser.closeTab(activeBotId, t.id); }}
-                    className="cursor-pointer opacity-60 hover:opacity-100"
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-            ))}
-            <button
-              type="button"
-              onClick={() => activeBotId && void getBridge()?.browser.newTab(activeBotId, "about:blank")}
-              title="新建标签页"
-              className="cursor-pointer rounded-md p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
-            >
-              <Plus className="h-3 w-3" />
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => void sendBrowserErrorsToBot()}
-            title="读取当前页 Console 与失败网络请求，一键发给 Bot 定位修 Bug"
-            className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 font-medium ${
-              errorCount > 0 ? "bg-rose-500/15 text-rose-500 hover:bg-rose-500/25" : "bg-[var(--bg-elevated)] text-[var(--fg-secondary)] hover:text-[var(--accent)]"
-            }`}
-          >
-            <Bug className="h-3 w-3" />
-            {errorCount > 0 ? `${errorCount} 报错 · 喂给 Bot 修` : "抓报错修 Bug"}
-          </button>
-        </div>
-      )}
-
-      {/* 浏览器控制栏 */}
-      <div className="flex items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
-        <button type="button" onClick={() => activeBotId && void getBridge()?.browser.back(activeBotId)} title="后退" className="cursor-pointer rounded-md p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]">
-          <ArrowLeft className="h-3.5 w-3.5" />
-        </button>
-        <button type="button" onClick={() => activeBotId && void getBridge()?.browser.forward(activeBotId)} title="前进" className="cursor-pointer rounded-md p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]">
-          <ArrowRight className="h-3.5 w-3.5" />
-        </button>
-        <button type="button" onClick={() => activeBotId && void getBridge()?.browser.reload(activeBotId)} title="刷新" className="cursor-pointer rounded-md p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]">
-          <RefreshCw className={`h-3.5 w-3.5 ${browserState?.loading ? "animate-spin text-[var(--accent)]" : ""}`} />
-        </button>
-        <form
-          className="flex min-w-0 flex-1 items-center gap-1"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!activeBotId) return;
-            const u = /^https?:\/\//i.test(urlInput.trim()) ? urlInput.trim() : `https://${urlInput.trim()}`;
-            if (browserState?.open) void getBridge()?.browser.goto(activeBotId, u);
-            else void handleOpen(u);
-          }}
-        >
-          <input
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="输入网址回车打开…"
-            className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 font-mono text-[11px] outline-none focus:border-[var(--accent)]"
-          />
-        </form>
-        {browserState?.url && (
-          <button type="button" onClick={() => void getBridge()?.browser.openExternal(browserState.url!)} title="系统浏览器打开" className="cursor-pointer rounded-md p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]">
-            <ExternalLink className="h-3.5 w-3.5" />
-          </button>
-        )}
-      </div>
-
-      {/* 人工接管高亮条 */}
-      {browserState?.takeover && (
-        <div className="takeover-glow flex items-center justify-between gap-2 border-b border-amber-500/40 bg-[var(--amber-soft)] px-3.5 py-2.5">
-          <div className="flex min-w-0 items-center gap-2 text-xs text-amber-600 dark:text-amber-400">
-            <Hand className="h-4 w-4 shrink-0" />
-            <span className="truncate font-medium">{browserState.takeoverReason || "请在下方网页完成登录或验证码"}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => void sendMessage("我已在浏览器完成操作，请继续下一步。")}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-semibold text-black hover:bg-amber-400"
-          >
-            <Play className="h-3 w-3 fill-current" />
-            完成，继续
-          </button>
-        </div>
-      )}
-
-      {/* 原生 WebContentsView 停靠区 */}
-      <div ref={stageRef} className="relative flex flex-1 items-center justify-center bg-[var(--bg-canvas)]">
-        {!browserState?.open && (
-          <div className="max-w-xs px-6 text-center">
-            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--bg-elevated)] text-[var(--fg-muted)]">
-              <Globe className="h-5 w-5" />
-            </div>
-            <p className="mt-3 text-xs font-semibold text-[var(--fg-primary)]">Bot 专属活体浏览器</p>
-            <p className="mt-1 text-[11px] leading-relaxed text-[var(--fg-muted)]">
-              隔离登录态与 Cookie；AI 操作网页时在此实时呈现，遇验证码可直接鼠标接管。
-            </p>
-            <button
-              type="button"
-              onClick={() => void handleOpen()}
-              className="mt-4 cursor-pointer rounded-xl bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
-            >
-              启动浏览器会话
-            </button>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
 
 function CanvasStageTab({
   sessionArtifacts,
@@ -1787,24 +1052,38 @@ function CanvasStageTab({
             </button>
           )}
         </div>
-      ) : (
-        <ArtifactPreview
-          artifact={{ ...current, code: effectiveCode }}
-          mode={canVisual ? viewMode : "source"}
-          imageSrc={current.imageSrc}
-          filePath={current.filePath}
-          editable={canVisual ? !isImage : codeEditable}
-          onChangeCode={(next) => setEditedCodeByKey((prev) => ({ ...prev, [currentKey]: next }))}
-          onSaveShortcut={handleSaveShortcut}
-          onSendErrorsToBot={(logs) => void handleSendCanvasErrors(logs)}
-          onRewriteSelection={(sel, inst) => void handleRewriteSelection(sel, inst)}
-        />
-      )}
+      ) : (() => {
+        const genWidget =
+          (current.language === "json" || current.language === "ui-widget" || current.language === "widget") &&
+          viewMode !== "source"
+            ? parseGenerativeWidget(effectiveCode)
+            : null;
+        if (genWidget) {
+          return (
+            <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg-canvas)]">
+              <GenerativeWidgetHost spec={genWidget} />
+            </div>
+          );
+        }
+        return (
+          <ArtifactPreview
+            artifact={{ ...current, code: effectiveCode }}
+            mode={canVisual ? viewMode : "source"}
+            imageSrc={current.imageSrc}
+            filePath={current.filePath}
+            editable={canVisual ? !isImage : codeEditable}
+            onChangeCode={(next) => setEditedCodeByKey((prev) => ({ ...prev, [currentKey]: next }))}
+            onSaveShortcut={handleSaveShortcut}
+            onSendErrorsToBot={(logs) => void handleSendCanvasErrors(logs)}
+            onRewriteSelection={(sel, inst) => void handleRewriteSelection(sel, inst)}
+          />
+        );
+      })()}
 
-      {/* 右下角轻盈悬浮「✨ 让 AI 修改」胶囊（不常驻占位，按需展开浮层） */}
-      <div ref={aiPopRef} className="pointer-events-none absolute bottom-3.5 right-3.5 z-20 flex flex-col items-end">
+      {/* 底部停靠「✨ 让 AI 修改」栏（绝不浮在正文上方遮挡内容） */}
+      <div ref={aiPopRef} className="relative shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-1.5">
         {aiPopOpen && (
-          <div className="craft-float anim-enter pointer-events-auto mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] p-2.5 shadow-2xl">
+          <div className="craft-float anim-enter absolute bottom-full right-3 z-30 mb-2 w-80 max-w-[calc(100%-1.5rem)] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-popover)] p-2.5 shadow-2xl">
             <div className="mb-1.5 flex items-center justify-between text-[11px]">
               <span className="inline-flex items-center gap-1 font-medium text-[var(--fg-primary)]">
                 <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -1853,18 +1132,23 @@ function CanvasStageTab({
             </form>
           </div>
         )}
-        <button
-          type="button"
-          onClick={() => setAiPopOpen((v) => !v)}
-          className={`pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-md backdrop-blur-md transition-all ${
-            aiPopOpen
-              ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-              : "border-[var(--border-strong)] bg-[var(--bg-surface)]/92 text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-          }`}
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          <span>让 AI 修改</span>
-        </button>
+        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)]">
+          <span className="truncate font-mono text-[10.5px]">
+            {current.filePath ? current.filePath.split(/[\\/]/).slice(-2).join("/") : `${current.language.toUpperCase()} · 画布`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setAiPopOpen((v) => !v)}
+            className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-all ${
+              aiPopOpen
+                ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                : "border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            }`}
+          >
+            <Sparkles className="h-3 w-3" />
+            <span>让 AI 修改</span>
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -1898,7 +1182,7 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
   const [collapsedCps, setCollapsedCps] = useState<Record<string, boolean>>({});
   const [fullDiffs, setFullDiffs] = useState<Record<string, { lines: string[]; truncated: boolean }>>({});
   const [loadingFullId, setLoadingFullId] = useState<string | null>(null);
-  const [timelineMode, setTimelineMode] = useState<"trace" | "audit">("trace");
+  const [timelineMode, setTimelineMode] = useState<"trace" | "replay" | "audit">("trace");
   const [auditRows, setAuditRows] = useState<Array<{ botId?: string; action?: string; cap?: string; args?: string; detail?: string; granted?: boolean; createdAt?: number; at?: number }>>([]);
   const [auditFilter, setAuditFilter] = useState<"all" | "bot" | "denied" | "high">("all");
   const [auditQuery, setAuditQuery] = useState("");
@@ -2034,20 +1318,22 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
                 type="button"
                 title={tooltip}
                 onClick={() => openStage(id)}
-                className={`relative inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`relative inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all ${
                   active
-                    ? "bg-[var(--bg-elevated)] text-[var(--fg-primary)]"
-                    : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--fg-primary)]"
+                    ? "bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_2px_10px_-2px_rgba(0,0,0,0.22)] ring-1 ring-[var(--border-strong)]"
+                    : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]/65 hover:text-[var(--fg-primary)]"
                 }`}
               >
-                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? "text-[var(--accent)]" : ""}`} />
                 <span>{label}</span>
                 {badgeCount > 0 && (
                   <span
                     className={`rounded-full px-1.5 py-0.25 font-mono text-[10px] leading-none tabular-nums ${
-                      id === "diffs"
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                        : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      active
+                        ? id === "diffs"
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
                     }`}
                   >
                     {badgeCount}
@@ -2064,7 +1350,12 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
           {!standalone && stageTab !== "browser" && (
             <button
               type="button"
-              onClick={() => void getBridge()?.extreme.tearOffStage(stageTab)}
+              onClick={() =>
+                void getBridge()?.extreme.tearOffStage(stageTab, {
+                  botId: activeBotId || undefined,
+                  sessionId: activeSessionId || undefined,
+                })
+              }
               title="拆出到独立副屏窗口（支持双屏并行审阅）"
               className="cursor-pointer rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent)]"
             >
@@ -2226,35 +1517,39 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
                 const displayLines = expanded ? expanded.lines : cp.diffLines;
                 const isTruncated = expanded ? expanded.truncated : !!cp.truncated;
                 return (
-                <div key={cp.id} className={`overflow-hidden rounded-xl border bg-[var(--bg-surface)] ${cp.undone ? "border-[var(--border-subtle)] opacity-80" : "border-[var(--border-subtle)]"}`}>
-                  <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                <div key={cp.id} className={`overflow-hidden rounded-xl border bg-[var(--bg-surface)] ${cp.undone ? "border-[var(--border-subtle)] opacity-75" : "border-[var(--border-subtle)]"}`}>
+                  <div className="space-y-1.5 px-3 py-2 text-xs">
                     <button
                       type="button"
                       onClick={() => setCollapsedCps((prev) => ({ ...prev, [cp.id]: !prev[cp.id] }))}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left font-mono"
+                      className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left font-mono"
                     >
                       {isCollapsed ? (
                         <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
                       ) : (
                         <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
                       )}
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium text-[var(--fg-primary)]" title={cp.path}>
-                          {cp.path.split("/").slice(-2).join("/")}
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 text-[10px]">
-                          <span className="text-emerald-500">+{cp.added}</span>
-                          <span className="text-rose-500">-{cp.removed}</span>
-                          <span className="text-[var(--fg-muted)]">{cp.existed ? "修改" : "新建"}</span>
-                          {cp.createdAt && (
-                            <span className="text-[var(--fg-muted)]/80">
-                              {new Date(cp.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
-                            </span>
-                          )}
-                        </div>
-                      </div>
+                      <span className="min-w-0 flex-1 truncate font-medium text-[var(--fg-primary)]" title={cp.path}>
+                        {cp.path.split("/").slice(-2).join("/")}
+                      </span>
+                      {cp.undone && (
+                        <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--fg-muted)]">
+                          已撤销
+                        </span>
+                      )}
                     </button>
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 pl-5">
+                      <div className="flex items-center gap-2 font-mono text-[10px]">
+                        <span className="text-emerald-500">+{cp.added}</span>
+                        <span className="text-rose-500">-{cp.removed}</span>
+                        <span className="text-[var(--fg-muted)]">{cp.existed ? "修改" : "新建"}</span>
+                        {cp.createdAt && (
+                          <span className="text-[var(--fg-muted)]/80">
+                            {new Date(cp.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
                         onClick={() => openFileInCanvas(cp.path)}
@@ -2320,6 +1615,7 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
                           撤销
                         </button>
                       )}
+                      </div>
                     </div>
                   </div>
                   {diffCommentId === cp.id && (
@@ -2426,18 +1722,25 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
       {stageTab === "timeline" && (
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs">
-            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
               <button
                 type="button"
                 onClick={() => setTimelineMode("trace")}
-                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 font-medium ${timelineMode === "trace" ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--fg-muted)]"}`}
+                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-0.5 font-medium transition-all ${timelineMode === "trace" ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--border-strong)]/60" : "text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"}`}
               >
                 <Activity className="h-3 w-3" /> 执行瀑布流
               </button>
               <button
                 type="button"
+                onClick={() => setTimelineMode("replay")}
+                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-0.5 font-medium transition-all ${timelineMode === "replay" ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--border-strong)]/60" : "text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"}`}
+              >
+                <Play className="h-3 w-3" /> 黑匣子回放
+              </button>
+              <button
+                type="button"
                 onClick={() => setTimelineMode("audit")}
-                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 font-medium ${timelineMode === "audit" ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--fg-muted)]"}`}
+                className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-0.5 font-medium transition-all ${timelineMode === "audit" ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--border-strong)]/60" : "text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"}`}
               >
                 <ShieldCheck className="h-3 w-3" /> 安全审计 ({auditRows.length})
               </button>
@@ -2456,6 +1759,11 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
           </div>
+          {timelineMode === "replay" ? (
+            <div className="min-h-0 flex-1 overflow-hidden">
+              <TimeTravelReplayPanel />
+            </div>
+          ) : (
           <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
             {timelineMode === "trace" ? (
               <RunTraceWaterfall
@@ -2543,6 +1851,7 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
               </>
             )}
           </div>
+          )}
         </div>
       )}
     </aside>

@@ -1,6 +1,7 @@
 import React from "react";
 import {
   Radar,
+  Inbox,
   KanbanSquare,
   MessageSquare,
   Zap,
@@ -12,11 +13,14 @@ import {
   Moon,
   Monitor,
   Keyboard,
+  Focus,
 } from "lucide-react";
 import { useAppStore, type SpaceId, type ThemeMode } from "../store/appStore";
+import { playSound } from "../lib/soundscape";
 
 const NAV_ITEMS: Array<{ id: SpaceId; label: string; shortcut: string; Icon: React.ComponentType<{ className?: string }> }> = [
   { id: "mission", label: "总控", shortcut: "⌘0", Icon: Radar },
+  { id: "inbox", label: "收件箱", shortcut: "⌘I", Icon: Inbox },
   { id: "board", label: "任务板", shortcut: "⌘B", Icon: KanbanSquare },
   { id: "chat", label: "对话", shortcut: "⌘1", Icon: MessageSquare },
   { id: "automation", label: "自动化", shortcut: "⌘2", Icon: Zap },
@@ -33,6 +37,9 @@ export function ActivityRail() {
   const setTheme = useAppStore((s) => s.setTheme);
   const setCmdOpen = useAppStore((s) => s.setCmdOpen);
   const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen);
+  const zenMode = useAppStore((s) => s.zenMode);
+  const setZenMode = useAppStore((s) => s.setZenMode);
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
   const needsCount = useAppStore((s) => s.inbox.needs.length + s.consents.length);
   const reviewIssuesCount = useAppStore((s) => s.issues.filter((i) => i.status === "in_review").length);
 
@@ -52,7 +59,7 @@ export function ActivityRail() {
         {NAV_ITEMS.map(({ id, label, shortcut, Icon }) => {
           const active = space === id;
           const badge =
-            id === "mission" ? needsCount : id === "board" ? reviewIssuesCount : 0;
+            id === "inbox" ? needsCount + reviewIssuesCount : id === "board" ? reviewIssuesCount : 0;
           return (
             <button
               key={id}
@@ -61,13 +68,16 @@ export function ActivityRail() {
               title={`${label}（${shortcut}）`}
               aria-label={label}
               aria-pressed={active}
-              className={`relative flex h-12 w-12 cursor-pointer flex-col items-center justify-center rounded-xl transition-all duration-150 ${
+              className={`relative flex h-12 w-12 cursor-pointer flex-col items-center justify-center rounded-xl transition-all duration-200 ${
                 active
-                  ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-xs ring-1 ring-[var(--border-strong)]"
-                  : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]/70 hover:text-[var(--fg-primary)]"
+                  ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-[var(--shadow-card)] ring-1 ring-[var(--border-strong)]"
+                  : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]/75 hover:text-[var(--fg-primary)]"
               }`}
             >
-              <Icon className={`h-[18px] w-[18px] ${active ? "text-[var(--accent)]" : ""}`} />
+              {active && (
+                <span className="pointer-events-none absolute -left-2.5 h-5 w-1 rounded-r-full bg-[var(--holo-cyan)] shadow-[0_0_10px_var(--holo-cyan)]" />
+              )}
+              <Icon className={`h-[18px] w-[18px] ${active ? "text-[var(--holo-cyan)] drop-shadow-[0_0_8px_var(--accent-glow)]" : ""}`} />
               <span className="mt-1 text-[10px] font-medium leading-none">{label}</span>
               {badge > 0 && (
                 <span className="absolute right-1.5 top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 font-mono text-[9px] font-bold text-black">
@@ -80,6 +90,27 @@ export function ActivityRail() {
       </div>
 
       <div className="flex flex-col items-center gap-1.5 titlebar-no-drag">
+        <button
+          type="button"
+          onClick={() => {
+            playSound("tick", soundEnabled);
+            if (space !== "chat") {
+              setZenMode(true);
+            } else {
+              setZenMode(!zenMode);
+            }
+          }}
+          title={zenMode && space === "chat" ? "当前：纯净禅意对话模式（点击恢复双栏）" : "进入纯净禅意对话模式"}
+          aria-label="切换纯净禅意模式"
+          aria-pressed={zenMode && space === "chat"}
+          className={`flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl transition-colors ${
+            zenMode && space === "chat"
+              ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40"
+              : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+          }`}
+        >
+          <Focus className="h-[17px] w-[17px]" />
+        </button>
         <button
           type="button"
           onClick={() => setCmdOpen(true)}

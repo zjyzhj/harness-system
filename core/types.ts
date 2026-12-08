@@ -8,7 +8,23 @@ export interface Provider {
   apiKey?: string;
   model?: string;
   isDefault: boolean;
-  cliName?: "codex" | "cursor" | "claude" | "agy";
+  cliName?:
+    | "codex"
+    | "cursor"
+    | "claude"
+    | "agy"
+    | "gemini"
+    | "opencode"
+    | "qwen"
+    | "aider"
+    | "copilot"
+    | "amp"
+    | "cline"
+    | "kiro"
+    | "goose"
+    | "auggie"
+    | "droid"
+    | (string & {});
   /** 手动指定 wire 协议（探测失败时兜底）：chat/completions 或 responses */
   wireApi?: "chat" | "responses";
   /** 工具调用方式：默认 native（原生 function calling，端点不支持时自动退回 text 工具块） */
@@ -209,12 +225,16 @@ export interface MessageMeta {
   audioPath?: string;
   /** 回复还没写完就落盘的草稿，结束后会去掉 */
   partial?: boolean;
+  /** 上次运行异常退出/重启导致中断的未完成回复 */
+  interrupted?: boolean;
   /** 桌宠空闲小事产出 */
   petIdleWork?: boolean;
   /** 桌宠陪伴消息来源（chat / work / appear 等） */
   companion?: string;
   /** 陪伴/空闲小事的生成途径（model / rule） */
   via?: string;
+  /** M4：父会话已被软停后，独立存活的子 Bot 完成并自动回传的结果标记 */
+  isolatedDelegation?: { fromBotId: string; viaBotId: string; runId: string };
 }
 
 export interface ChatMessage {

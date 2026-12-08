@@ -94,10 +94,18 @@ export interface RuntimeDeps {
   onIssueDispatch?: (issueId: string) => void;
   /** Wave 2：预算熔断 / 飞行模式 / 影子演练 / 分层路由治理器 */
   governor?: import("../budget-governor").BudgetGovernor;
+  /** 出站与工具返回 DLP 脱敏网关（防密钥泄漏给云端模型或外发渠道） */
+  dlp?: import("../dlp-guard").DlpGuard;
+  /** Dry-Run 影子演练真实暂存队列（支持 Diff 预览与一键批准执行） */
+  dryRunStage?: import("../dry-run-stage").DryRunStage;
+  /** 影子演练暂存项变更回调（通知前端弹出预览审阅卡片） */
+  onDryRunStaged?: (item: import("../dry-run-stage").DryRunItem) => void;
+  /** Shell / Coding CLI 执行前自动拍摄 APFS CoW 工作区快照 */
+  onAutoSnapshot?: (workspaceDir: string, label: string) => Promise<void>;
   /** 今日累计 Token 用量查询（供预算熔断器实时校验） */
   getTodayTokens?: () => number;
   /** 每轮结束时上报这一轮的模型用量（主进程汇总成每日统计） */
-  onUsage?: (u: { botId: string; providerId: string; model?: string; input: number; output: number; calls: number; cached: number }) => void;
+  onUsage?: (u: { botId: string; providerId: string; model?: string; input: number; output: number; calls: number; cached: number; estimated?: boolean }) => void;
   /** 图片生成接口配置（未配置时 image.* 工具提示用户去设置） */
   imageConfig?: () => ImageGenConfig | null;
   /** 授权中心：MCP 工具、内网地址、工作区外文件、改共享技能都要过它 */
@@ -151,4 +159,8 @@ export interface TurnCtx {
   callChain?: string[];
   /** 长工具运行中刷新卡片摘要（如 cli.agent 进度尾） */
   onToolProgress?: (text: string) => void;
+  /** 本轮已自动拍过 APFS 快照的目录（同轮不重复拍） */
+  snapshottedDirs?: Set<string>;
+  /** 仅用于用户显式批准一条 Dry-Run 暂存项后跳过 Dry-Run 拦截执行 */
+  bypassDryRun?: boolean;
 }

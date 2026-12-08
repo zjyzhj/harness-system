@@ -1,15 +1,21 @@
 import { describe, expect, test, afterEach } from "bun:test";
 import {
+  applyCodingCliPrefs,
   buildCodingAgentArgs,
   cliAgentToolDescription,
+  expandArgsTemplate,
   formatCodingAgentsPromptLine,
+  getCodingAgent,
   invalidateCodingAgentsCache,
   listCodingAgentBackends,
   parseCodingAgentId,
   registerCodingAgent,
   resetCodingAgentExtrasForTests,
+  splitCliArgs,
 } from "../core/coding-agents";
 import { agentCliArgs } from "../core/cli-agent";
+import { cliArgs, parseStreamLine, streamCliArgs } from "../core/adapters/cli";
+import { parseAgentOutput } from "../core/coding-thread";
 
 afterEach(() => {
   resetCodingAgentExtrasForTests();
@@ -55,5 +61,63 @@ describe("coding-agents 注册表", () => {
     ]);
     expect(line).toContain("可外包");
     expect(line).toContain("未就绪");
+  });
+
+  test("内置全面覆盖 15 款全球热门 Coding CLI 及完整派工/流式/对话参数", () => {
+    const all = listCodingAgentBackends();
+    const expectedIds = [
+      "cursor", "agy", "claude", "codex", "gemini", "opencode", "qwen",
+      "aider", "copilot", "amp", "cline", "kiro", "goose", "auggie", "droid",
+    ];
+    for (const id of expectedIds) {
+      const b = getCodingAgent(id);
+      expect(b).toBeDefined();
+      expect(b!.agent).toBe(true);
+      expect(b!.installCmd).toBeTruthy();
+      const args = buildCodingAgentArgs(id, "fix bug", "/tmp/repo");
+      expect(args.join(" ")).toContain("fix bug");
+      const chatArgs = cliArgs(id, "hello");
+      expect(chatArgs.join(" ")).toContain("hello");
+    }
+    expect(all.length).toBeGreaterThanOrEqual(15);
+
+    // 验证 Gemini / Qwen 流式解析与 OpenCode JSON 输出解析
+    expect(streamCliArgs("gemini", "hi", undefined, "gemini-2.5-pro")).toContain("stream-json");
+    expect(parseStreamLine("gemini", JSON.stringify({ type: "message", role: "assistant", content: "你好", delta: true }), "")).toEqual({ delta: "你好" });
+    expect(parseStreamLine("qwen", JSON.stringify({ type: "result", response: "完成" }), "")).toEqual({ result: "完成" });
+    const oc = parseAgentOutput(
+      `${JSON.stringify({ type: "text", sessionID: "ses_abc", part: { text: "已修复测试" } })}\n`,
+      0,
+    );
+    expect(oc.sessionId).toBe("ses_abc");
+    expect(oc.text).toBe("已修复测试");
+  });
+
+  test("用户配置覆盖（路径 / 附加参数）与自定义 CLI 模板展开", () => {
+    expect(splitCliArgs('--model "claude-sonnet-4" --max-turns 8')).toEqual(["--model", "claude-sonnet-4", "--max-turns", "8"]);
+    expect(expandArgsTemplate("run --dir {cwd} --task {prompt}", "重构路由", "/proj")).toEqual([
+      "run", "--dir", "/proj", "--task", "重构路由",
+    ]);
+
+    applyCodingCliPrefs({
+      defaultAgentCli: "opencode",
+      overrides: {
+        claude: { binOverride: "/custom/bin/claude", extraArgs: "--model opus" },
+      },
+      customClis: [
+        {
+          id: "my-coder",
+          label: "自研研发代理",
+          bin: "/opt/my-coder",
+          argsTemplate: "exec --workspace {cwd} {prompt}",
+        },
+      ],
+    });
+
+    expect(getCodingAgent("claude")?.bin).toBe("/custom/bin/claude");
+    const claudeArgs = buildCodingAgentArgs("claude", "hello", "/repo");
+    expect(claudeArgs.slice(-3)).toEqual(["--model", "opus", "hello"]);
+    expect(parseCodingAgentId("my-coder")).toBe("my-coder");
+    expect(buildCodingAgentArgs("my-coder", "写单测", "/repo")).toEqual(["exec", "--workspace", "/repo", "写单测"]);
   });
 });

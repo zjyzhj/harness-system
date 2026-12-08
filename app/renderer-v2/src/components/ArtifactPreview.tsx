@@ -348,22 +348,62 @@ function CsvTablePreview({ code, title }: { code: string; title: string }) {
 }
 
 function MermaidDiagramPreview({ code }: { code: string }) {
-  const diagram = useMemo(() => parseMermaidDiagram(code), [code]);
+  const fallbackDiagram = useMemo(() => parseMermaidDiagram(code), [code]);
   const [scale, setScale] = useState(1);
+  const [renderedSvg, setRenderedSvg] = useState<string | null>(null);
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const svgWrapRef = useRef<HTMLDivElement | null>(null);
 
-  if (!diagram) {
+  useEffect(() => {
+    let alive = true;
+    setRenderError(null);
+    const trimmed = code.trim();
+    if (!trimmed) {
+      setRenderedSvg(null);
+      return;
+    }
+    void (async () => {
+      try {
+        const mod = await import("mermaid");
+        const mermaid = mod.default;
+        const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: isDark ? "dark" : "default",
+          fontFamily: "ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif",
+        });
+        const id = `harness-mm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        const { svg } = await mermaid.render(id, trimmed);
+        if (alive) {
+          setRenderedSvg(svg);
+          setRenderError(null);
+        }
+      } catch (e) {
+        if (alive) {
+          setRenderedSvg(null);
+          setRenderError(e instanceof Error ? e.message : String(e));
+        }
+      }
+    })();
+    return () => { alive = false; };
+  }, [code]);
+
+  if (!renderedSvg && !fallbackDiagram) {
     return (
       <div className="flex-1 overflow-auto bg-[var(--bg-canvas)] p-4">
-        <div className="mb-2 text-[11px] text-[var(--fg-muted)]">当前 Mermaid 语法暂不支持离线图表解析，已展示源码：</div>
+        <div className="mb-2 text-[11px] text-[var(--fg-muted)]">
+          Mermaid 渲染失败{renderError ? `（${renderError.slice(0, 120)}）` : ""}，已展示源码：
+        </div>
         <pre className="font-mono text-xs leading-relaxed text-[var(--fg-primary)]">{code}</pre>
       </div>
     );
   }
 
   const downloadSvg = () => {
-    const svgEl = document.getElementById("harness-mermaid-svg");
-    if (!svgEl) return;
-    const blob = new Blob([svgEl.outerHTML], { type: "image/svg+xml;charset=utf-8" });
+    const svgText = renderedSvg || svgWrapRef.current?.querySelector("svg")?.outerHTML;
+    if (!svgText) return;
+    const blob = new Blob([svgText], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -375,7 +415,13 @@ function MermaidDiagramPreview({ code }: { code: string }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px] text-[var(--fg-muted)]">
-        <span className="truncate">{diagram.kind === "flowchart" ? "Mermaid 流程架构图" : "Mermaid 时序交互图"}</span>
+        <span className="truncate">
+          {renderedSvg
+            ? "Mermaid 实时图表"
+            : fallbackDiagram?.kind === "flowchart"
+            ? "Mermaid 流程架构图（离线降级）"
+            : "Mermaid 时序交互图（离线降级）"}
+        </span>
         <div className="flex shrink-0 items-center gap-1">
           <button type="button" onClick={() => setScale((s) => Math.max(0.4, Number((s - 0.15).toFixed(2))))} className="cursor-pointer rounded p-1 hover:bg-[var(--bg-elevated)]">
             <ZoomOut className="h-3.5 w-3.5" />
@@ -399,15 +445,17 @@ function MermaidDiagramPreview({ code }: { code: string }) {
           backgroundSize: "16px 16px",
         }}
       >
-        <div style={{ transform: `scale(${scale})`, transformOrigin: "0 0" }} className="inline-block">
-          {diagram.kind === "flowchart" ? (
-            <svg id="harness-mermaid-svg" width={diagram.width} height={diagram.height} className="block overflow-visible">
+        <div ref={svgWrapRef} style={{ transform: `scale(${scale})`, transformOrigin: "0 0" }} className="inline-block">
+          {renderedSvg ? (
+            <div dangerouslySetInnerHTML={{ __html: renderedSvg }} />
+          ) : fallbackDiagram?.kind === "flowchart" ? (
+            <svg width={fallbackDiagram.width} height={fallbackDiagram.height} className="block overflow-visible">
               <defs>
                 <marker id="mm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
                 </marker>
               </defs>
-              {diagram.edges.map((e, i) => (
+              {fallbackDiagram.edges.map((e, i) => (
                 <g key={i}>
                   <path
                     d={e.path}
@@ -426,7 +474,7 @@ function MermaidDiagramPreview({ code }: { code: string }) {
                   )}
                 </g>
               ))}
-              {diagram.nodes.map((n) => (
+              {fallbackDiagram.nodes.map((n) => (
                 <g key={n.id} transform={`translate(${n.x}, ${n.y})`}>
                   {n.shape === "diamond" ? (
                     <polygon
@@ -451,23 +499,23 @@ function MermaidDiagramPreview({ code }: { code: string }) {
                 </g>
               ))}
             </svg>
-          ) : (
-            <svg id="harness-mermaid-svg" width={diagram.width} height={diagram.height} className="block overflow-visible">
+          ) : fallbackDiagram ? (
+            <svg width={fallbackDiagram.width} height={fallbackDiagram.height} className="block overflow-visible">
               <defs>
                 <marker id="seq-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
                 </marker>
               </defs>
-              {diagram.participants.map((p) => (
+              {fallbackDiagram.participants.map((p) => (
                 <g key={p.id}>
-                  <line x1={p.x} y1={52} x2={p.x} y2={diagram.height - 20} stroke="var(--border-strong)" strokeDasharray="4 4" />
+                  <line x1={p.x} y1={52} x2={p.x} y2={fallbackDiagram.height - 20} stroke="var(--border-strong)" strokeDasharray="4 4" />
                   <rect x={p.x - 56} y={18} width={112} height={34} rx={10} fill="var(--bg-surface)" stroke="var(--accent)" strokeWidth="1.4" />
                   <text x={p.x} y={39} textAnchor="middle" fontSize="11.5" fontWeight="600" fill="var(--fg-primary)">
                     {p.label.slice(0, 12)}
                   </text>
                 </g>
               ))}
-              {diagram.messages.map((m, i) => {
+              {fallbackDiagram.messages.map((m, i) => {
                 const midX = (m.fromX + m.toX) / 2;
                 return (
                   <g key={i}>
@@ -488,7 +536,7 @@ function MermaidDiagramPreview({ code }: { code: string }) {
                 );
               })}
             </svg>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

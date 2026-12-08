@@ -27,28 +27,75 @@ import {
   Check,
   Zap,
   Wrench,
+  Trophy,
+  Waves,
 } from "lucide-react";
 import { useAppStore, type IssueCardItem } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
 import { BoardDistributionBar, DependencyDagView } from "./Visualizations";
+import { MissionRiverView, ShadowArenaView } from "./MissionRiverAndArena";
+import { BotEmblem } from "./BotEmblem";
+
+function cleanCardPreview(raw?: string): string {
+  if (!raw) return "";
+  const cleaned = raw
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, " ")
+    .replace(/```(?:tool|json|tool_call)?[\s\S]*?(?:```|$)/gi, " ")
+    .replace(/\{"(?:path|cmd|command|offset|limit|args|tool|query|content)"[^}]*\}?/gi, " ")
+    .replace(/```+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || /^[\s{}[\]":,.-]+$/.test(cleaned)) return "";
+  return cleaned;
+}
 
 const COLUMNS: Array<{
   id: "todo" | "in_progress" | "in_review" | "done";
   title: string;
   dot: string;
+  topGlow: string;
+  countClass: string;
   emptyHint: string;
 }> = [
-  { id: "todo", title: "待办 / 阻塞", dot: "bg-slate-400", emptyHint: "暂无待办任务，可点右上角新建或从对话转单" },
-  { id: "in_progress", title: "执行中", dot: "bg-blue-500", emptyHint: "拖动卡片到此列或点「派工开干」自动启动智能体" },
-  { id: "in_review", title: "待审阅 (Review Gate)", dot: "bg-amber-500", emptyHint: "智能体完成交付后将自动流转至此等你验收" },
-  { id: "done", title: "已完成", dot: "bg-emerald-500", emptyHint: "验收通过后归档于此，并自动唤醒下游依赖任务" },
+  {
+    id: "todo",
+    title: "待办 / 阻塞",
+    dot: "bg-slate-400",
+    topGlow: "from-slate-400/55 via-slate-300/20 to-transparent",
+    countClass: "bg-slate-500/15 text-slate-300 ring-1 ring-slate-400/25",
+    emptyHint: "暂无待办任务，可点右上角新建或从对话转单",
+  },
+  {
+    id: "in_progress",
+    title: "执行中",
+    dot: "bg-sky-400 shadow-[0_0_8px_#38bdf8]",
+    topGlow: "from-sky-400/80 via-blue-500/35 to-transparent",
+    countClass: "bg-sky-500/18 text-sky-300 ring-1 ring-sky-400/35",
+    emptyHint: "拖动卡片到此列或点「派工开干」自动启动智能体",
+  },
+  {
+    id: "in_review",
+    title: "待审阅 (Review Gate)",
+    dot: "bg-amber-400 shadow-[0_0_8px_#fbbf24]",
+    topGlow: "from-amber-400/80 via-orange-500/30 to-transparent",
+    countClass: "bg-amber-500/18 text-amber-300 ring-1 ring-amber-400/35",
+    emptyHint: "智能体完成交付后将自动流转至此等你验收",
+  },
+  {
+    id: "done",
+    title: "已完成",
+    dot: "bg-emerald-400 shadow-[0_0_8px_#34d399]",
+    topGlow: "from-emerald-400/80 via-teal-500/30 to-transparent",
+    countClass: "bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-400/35",
+    emptyHint: "验收通过后归档于此，并自动唤醒下游依赖任务",
+  },
 ];
 
 const PRIORITY_BADGE: Record<string, string> = {
-  urgent: "bg-rose-500/15 text-rose-500",
-  high: "bg-amber-500/15 text-amber-500",
-  medium: "bg-[var(--bg-elevated)] text-[var(--fg-muted)]",
-  low: "bg-[var(--bg-elevated)] text-[var(--fg-muted)]",
+  urgent: "bg-rose-500/18 text-rose-300 ring-1 ring-rose-400/35",
+  high: "bg-amber-500/18 text-amber-300 ring-1 ring-amber-400/35",
+  medium: "bg-sky-500/15 text-sky-300 ring-1 ring-sky-400/30",
+  low: "bg-[var(--bg-elevated)] text-[var(--fg-muted)] ring-1 ring-[var(--border-subtle)]",
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -86,7 +133,7 @@ export function IssueBoardView() {
   const setSpace = useAppStore((s) => s.setSpace);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const [viewMode, setViewMode] = useState<"kanban" | "dag">("kanban");
+  const [viewMode, setViewMode] = useState<"kanban" | "dag" | "river" | "arena">("kanban");
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropCol, setDropCol] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -379,6 +426,26 @@ export function IssueBoardView() {
               <Network className="h-3.5 w-3.5" />
               依赖图 DAG
             </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("river")}
+              className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                viewMode === "river" ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+              }`}
+            >
+              <Waves className="h-3.5 w-3.5" />
+              使命河流
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("arena")}
+              className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                viewMode === "arena" ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+              }`}
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              影子 A/B 竞技场
+            </button>
           </div>
           <button
             type="button"
@@ -392,7 +459,7 @@ export function IssueBoardView() {
           <button
             type="button"
             onClick={() => setCreating((v) => !v)}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+            className="btn-apex-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
           >
             <Plus className="h-3.5 w-3.5" />
             新建任务单
@@ -567,9 +634,11 @@ export function IssueBoardView() {
         </form>
       )}
 
-      {/* 4 列拖放看板 / 依赖拓扑图 DAG + 详情抽屉 */}
+      {/* 4 列拖放看板 / 依赖拓扑图 DAG / 使命河流 / 影子竞技场 + 详情抽屉 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {issues.length === 0 && !creating ? (
+        {viewMode === "arena" ? (
+          <ShadowArenaView />
+        ) : issues.length === 0 && !creating ? (
           <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
             <div className="craft-card max-w-lg rounded-3xl p-7">
               <svg viewBox="0 0 360 66" className="mx-auto mb-4 h-16 w-full max-w-xs">
@@ -607,6 +676,8 @@ export function IssueBoardView() {
               </div>
             </div>
           </div>
+        ) : viewMode === "river" ? (
+          <MissionRiverView issues={filteredIssues} onSelectIssue={(iss) => setSelectedId(iss.id)} />
         ) : viewMode === "dag" ? (
           <DependencyDagView
             issues={filteredIssues}
@@ -626,7 +697,7 @@ export function IssueBoardView() {
             }}
           />
         ) : (
-          <div className="grid min-w-0 flex-1 grid-cols-1 gap-4 overflow-x-auto p-5 md:grid-cols-2 xl:grid-cols-4">
+          <div className="holo-dot-grid grid min-w-0 flex-1 grid-cols-1 gap-4 overflow-x-auto p-5 md:grid-cols-2 xl:grid-cols-4">
             {COLUMNS.map((col) => {
               const list = columnItems(col.id);
               const isOver = dropCol === col.id;
@@ -637,23 +708,29 @@ export function IssueBoardView() {
                   onDragOver={(e) => { e.preventDefault(); setDropCol(col.id); }}
                   onDragLeave={() => { if (dropCol === col.id) setDropCol(null); }}
                   onDrop={(e) => { e.preventDefault(); void handleDropToColumn(col.id); }}
-                  className={`flex min-h-0 flex-col rounded-2xl border p-3 transition-colors ${
+                  className={`relative flex min-h-0 flex-col overflow-hidden rounded-2xl border p-3 backdrop-blur-md transition-all ${
                     isOver
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)]/35 ring-2 ring-[var(--accent)]/30"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/70"
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)]/35 ring-2 ring-[var(--accent)]/35"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_12px_32px_-12px_rgba(0,0,0,0.45)]"
                   }`}
                 >
-                  <div className="mb-3 flex items-center justify-between px-1">
+                  {/* 顶部状态能量光带 */}
+                  <div className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${col.topGlow}`} />
+
+                  <div className="mb-3 flex items-center justify-between px-1 pt-0.5">
                     <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
                       <span className={`h-2 w-2 rounded-full ${col.dot} ${colHasLive ? "animate-pulse" : ""}`} />
                       <span>{col.title}</span>
                     </div>
-                    <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">{list.length}</span>
+                    <span className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${col.countClass}`}>
+                      {list.length}
+                    </span>
                   </div>
 
                   <div className="flex-1 space-y-2.5 overflow-y-auto pr-0.5">
                     {list.length === 0 ? (
-                      <div className="flex h-28 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] px-3 text-center text-[11px] leading-relaxed text-[var(--fg-muted)]/80">
+                      <div className="flex h-32 flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-4 text-center text-[11px] leading-relaxed text-[var(--fg-muted)]">
+                        <span className={`mb-2 h-1.5 w-8 rounded-full opacity-45 ${col.dot}`} />
                         {col.emptyHint}
                       </div>
                     ) : (
@@ -663,6 +740,8 @@ export function IssueBoardView() {
                         const waitingConsent = isIssueWaitingConsent(it);
                         const zombie = isIssueZombie(it);
                         const isBlocked = it.status === "blocked" || it.blockedBy.some((bid) => issues.find((x) => x.id === bid)?.status !== "done");
+                        const assignedBot = it.assigneeBotId ? bots.find((b) => b.id === it.assigneeBotId) : undefined;
+                        const cleanPreview = cleanCardPreview(liveRun?.preview);
                         return (
                           <div
                             key={it.id}
@@ -670,19 +749,19 @@ export function IssueBoardView() {
                             onDragStart={() => setDraggedId(it.id)}
                             onDragEnd={() => { setDraggedId(null); setDropCol(null); }}
                             onClick={() => setSelectedId(it.id)}
-                            className={`craft-card group cursor-grab rounded-xl p-3 text-left transition-all active:cursor-grabbing ${
+                            className={`craft-card specular-card group cursor-grab rounded-2xl p-3.5 text-left transition-all hover:-translate-y-0.5 active:cursor-grabbing ${
                               draggedId === it.id ? "opacity-50" : ""
                             } ${
                               liveRun
-                                ? "running-bar border-blue-500/45"
+                                ? "running-bar border-sky-400/55 shadow-[0_0_24px_-6px_rgba(56,189,248,0.38)]"
                                 : waitingConsent
-                                ? "takeover-glow border-amber-500/50"
+                                ? "takeover-glow border-amber-400/55"
                                 : zombie
-                                ? "border-dashed border-amber-500/55 bg-[var(--amber-soft)]/15"
+                                ? "border-dashed border-amber-400/55 bg-[var(--amber-soft)]/15"
                                 : it.status === "in_review"
-                                ? "border-amber-500/40"
+                                ? "border-amber-400/45 shadow-[0_0_20px_-8px_rgba(251,191,36,0.28)]"
                                 : isBlocked
-                                ? "border-dashed border-rose-500/40"
+                                ? "border-dashed border-rose-400/45"
                                 : ""
                             } ${
                               active ? "ring-2 ring-[var(--accent)]" : "hover:border-[var(--border-strong)]"
@@ -690,40 +769,43 @@ export function IssueBoardView() {
                           >
                             <div className="flex items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[var(--fg-muted)]">
-                                <GripVertical className="h-3 w-3 opacity-40 group-hover:opacity-90" />
+                                <GripVertical className="h-3 w-3 opacity-45 group-hover:opacity-100" />
                                 {it.id}
                               </span>
                               <div className="flex items-center gap-1">
-                                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${PRIORITY_BADGE[it.priority]}`}>
+                                <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${PRIORITY_BADGE[it.priority]}`}>
                                   {it.priority}
                                 </span>
                               </div>
                             </div>
                             <div className="mt-1.5 text-xs font-semibold leading-snug text-[var(--fg-primary)]">{it.title}</div>
                             {it.description && (
-                              <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--fg-muted)]">{it.description}</p>
+                              <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--fg-secondary)]/80">{it.description}</p>
                             )}
 
-                            {/* 真实运行态遥测区（运行中 / 等审批 / 已中断） */}
+                            {/* 真实运行态遥测 HUD（已剔除原始工具 JSON 泄露） */}
                             {liveRun && (
-                              <div className="mt-2 rounded-lg border border-blue-500/25 bg-[var(--accent-soft)]/45 px-2 py-1.5 text-[10.5px]">
-                                <div className="flex items-center justify-between gap-1 font-medium text-[var(--accent)]">
-                                  <span className="inline-flex items-center gap-1 truncate">
-                                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                                    {liveRun.currentTool ? `调 ${liveRun.currentTool}` : "实时推理中"}
+                              <div className="mt-2.5 overflow-hidden rounded-xl border border-sky-400/35 bg-gradient-to-br from-sky-500/15 via-[var(--bg-canvas)]/90 to-[var(--bg-canvas)]/95 p-2.5 text-[10.5px] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]">
+                                <div className="flex items-center justify-between gap-1 font-semibold text-sky-300">
+                                  <span className="inline-flex items-center gap-1.5 truncate">
+                                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+                                    {liveRun.currentTool ? `执行 ${liveRun.currentTool}` : "深度推理中"}
                                   </span>
-                                  <span className="shrink-0 font-mono tabular-nums">{formatDuration(nowTick - liveRun.startedAt)}</span>
+                                  <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums text-sky-200/80">
+                                    {liveRun.stepCount > 0 && <span>{liveRun.stepCount} 步</span>}
+                                    <span>{formatDuration(nowTick - liveRun.startedAt)}</span>
+                                  </div>
                                 </div>
-                                {liveRun.preview && (
-                                  <div className="mt-1 line-clamp-1 text-[10px] text-[var(--fg-secondary)]">{liveRun.preview}</div>
-                                )}
+                                <div className="mt-1.5 line-clamp-1 text-[10.5px] text-[var(--fg-secondary)]">
+                                  {cleanPreview || "正在分析上下文并调用工程工具…"}
+                                </div>
                               </div>
                             )}
 
                             {waitingConsent && (
-                              <div className="mt-2 flex items-center justify-between gap-1 rounded-lg border border-amber-500/40 bg-[var(--amber-soft)] px-2 py-1 text-[10.5px] font-medium text-amber-600 dark:text-amber-400">
+                              <div className="mt-2 flex items-center justify-between gap-1 rounded-xl border border-amber-400/45 bg-[var(--amber-soft)] px-2.5 py-1.5 text-[10.5px] font-medium text-amber-300">
                                 <span className="inline-flex items-center gap-1">
-                                  <ShieldAlert className="h-3 w-3" /> 等待你批准权限
+                                  <ShieldAlert className="h-3.5 w-3.5" /> 等待你批准权限
                                 </span>
                                 <button
                                   type="button"
@@ -732,7 +814,7 @@ export function IssueBoardView() {
                                     setSpace("chat");
                                     if (it.sessionId) await selectSession(it.sessionId);
                                   }}
-                                  className="cursor-pointer underline"
+                                  className="cursor-pointer font-semibold underline"
                                 >
                                   去审批
                                 </button>
@@ -740,7 +822,7 @@ export function IssueBoardView() {
                             )}
 
                             {zombie && (
-                              <div className="mt-2 rounded-lg border border-amber-500/35 bg-[var(--amber-soft)]/70 px-2 py-1.5 text-[10.5px] text-amber-700 dark:text-amber-300">
+                              <div className="mt-2 rounded-xl border border-amber-400/40 bg-[var(--amber-soft)]/70 px-2.5 py-1.5 text-[10.5px] text-amber-300">
                                 <div className="flex items-center gap-1 font-semibold">
                                   <AlertTriangle className="h-3 w-3 shrink-0" />
                                   <span>已中断（进程未在运行）</span>
@@ -749,26 +831,32 @@ export function IssueBoardView() {
                               </div>
                             )}
 
-                            {/* 元数据标签 */}
-                            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                            {/* 元数据标签：真实 3D Bot 徽章 + 依赖 / Worktree */}
+                            <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-medium text-[var(--fg-secondary)]">
-                                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: botColor(it.assigneeBotId) }} />
-                                  @{botName(it.assigneeBotId)}
-                                </span>
+                                {assignedBot ? (
+                                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 py-0.5 pl-1 pr-2 font-medium text-[var(--fg-primary)]">
+                                    <BotEmblem bot={assignedBot} size="xs" pulse={liveRun ? "working" : "idle"} showCrown={false} />
+                                    <span>@{assignedBot.name}</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-elevated)] px-2 py-0.5 font-medium text-[var(--fg-muted)]">
+                                    未指派
+                                  </span>
+                                )}
                                 {isBlocked && (
-                                  <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-amber-500">
+                                  <span className="inline-flex items-center gap-0.5 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-amber-400 ring-1 ring-amber-400/25">
                                     <Lock className="h-2.5 w-2.5" /> 等 {it.blockedBy.join(",")}
                                   </span>
                                 )}
                                 {it.worktreeBranch && (
-                                  <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-500/12 px-1.5 py-0.5 font-mono text-emerald-500">
+                                  <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-500/15 px-1.5 py-0.5 font-mono text-emerald-400 ring-1 ring-emerald-400/25">
                                     <GitBranch className="h-2.5 w-2.5" /> WT
                                   </span>
                                 )}
                               </div>
                               {it.comments.length > 0 && (
-                                <span className="inline-flex items-center gap-0.5 font-mono text-[var(--fg-muted)]">
+                                <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-canvas)]/70 px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]">
                                   <MessageSquare className="h-2.5 w-2.5" />
                                   {it.comments.length}
                                 </span>
@@ -776,7 +864,7 @@ export function IssueBoardView() {
                             </div>
 
                             {/* 快捷流转按钮（全状态都有明确下一步！） */}
-                            <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1 border-t border-[var(--border-subtle)] pt-2" onClick={(e) => e.stopPropagation()}>
+                            <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--border-subtle)] pt-2" onClick={(e) => e.stopPropagation()}>
                               {col.id === "todo" && !isBlocked && it.assigneeBotId && (
                                 <button
                                   type="button"
@@ -786,19 +874,33 @@ export function IssueBoardView() {
                                     else flash(`${it.id} 已派工给 @${botName(it.assigneeBotId)}`, "success");
                                     await refreshIssues();
                                   }}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white transition-colors"
+                                  className="btn-apex-primary inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
                                 >
                                   <Play className="h-3 w-3" /> 派工开干
                                 </button>
                               )}
                               {col.id === "in_progress" && liveRun && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleStopIssue(it.id)}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-500 hover:bg-rose-500/25"
-                                >
-                                  <Square className="h-2.5 w-2.5 fill-current" /> 停止
-                                </button>
+                                <>
+                                  {it.sessionId && (
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        setSpace("chat");
+                                        await selectSession(it.sessionId!);
+                                      }}
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 px-2 py-0.5 text-[11px] font-medium text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                    >
+                                      <MessageSquare className="h-3 w-3" /> 盯屏
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleStopIssue(it.id)}
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-rose-400/40 bg-rose-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                  >
+                                    <Square className="h-2.5 w-2.5 fill-current" /> 停止
+                                  </button>
+                                </>
                               )}
                               {col.id === "in_progress" && zombie && (
                                 <>

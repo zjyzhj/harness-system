@@ -21,8 +21,21 @@ if (onExternal && existsSync(stock)) {
     console.log("工程在外置盘 /Volumes → 首次拷贝 Electron 到内置盘");
     cpSync(stock, internal, { recursive: true });
     try {
-      const { execFileSync } = await import("node:child_process");
-      execFileSync("codesign", ["--force", "--deep", "--sign", "-", internal], { stdio: "ignore" });
+      const { execFileSync, spawnSync } = await import("node:child_process");
+      const dv = spawnSync("codesign", ["-dv", "--verbose=2", internal], { encoding: "utf8" });
+      const info = `${dv.stderr ?? ""}${dv.stdout ?? ""}`;
+      // 若源 Electron.app 已由 sign:electron 签上真证书（Authority=），绝不能再用 --sign - 覆盖成 adhoc（否则 UNNotification 失效）
+      if (/linker-signed/i.test(info) || !/Authority=/i.test(info)) {
+        const ents = join(root, "build/entitlements.mac.plist");
+        const args = ["--force", "--deep", "--sign", "-"];
+        if (existsSync(ents)) args.push("--entitlements", ents);
+        args.push(internal);
+        execFileSync("codesign", args, { stdio: "ignore" });
+      }
+      const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+      if (existsSync(lsregister)) {
+        execFileSync(lsregister, ["-f", internal], { stdio: "ignore" });
+      }
     } catch { /* ignore */ }
   } else {
     console.log("工程在外置盘 /Volumes → 复用已有内置盘 Electron（不重签，保住 TCC）");
