@@ -5026,7 +5026,11 @@ ipcMain.handle("codingCli:runInTerminal", async (_e, command: string) => {
 });
 ipcMain.handle("system:notify", (_e, title: string, body: string) => system.notify(title, body));
 ipcMain.handle("system:copy", (_e, text: string) => system.copy(text));
-ipcMain.handle("system:openPath", (_e, path: string) => shell.openPath(path));
+ipcMain.handle("system:openPath", (_e, target: string) => {
+  const s = String(target ?? "").trim();
+  if (/^https?:\/\//i.test(s)) return shell.openExternal(s);
+  return shell.openPath(s);
+});
 ipcMain.handle("system:reveal", (_e, path: string) => { if (existsSync(path)) shell.showItemInFolder(path); });
 const PREVIEW_MAX = 256 * 1024;
 ipcMain.handle("files:preview", (_e, path: string) => {
@@ -5646,6 +5650,7 @@ channelBridges.setOutboundScrubber((text) => dlpGuard.scrub(text).text);
 const { pipelines: eventPipelines } = registerIntegrationsAndPipelinesIpc({
   home,
   store,
+  board: issueBoard,
   secrets,
   mcp,
   allMcpServers,

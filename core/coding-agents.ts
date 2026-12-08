@@ -710,7 +710,29 @@ export async function testSingleCodingAgent(id: string): Promise<{
       ? await detectCli(b.id as CliName)
       : await detectBinVersion(b.bin);
   const latencyMs = Date.now() - t0;
+  const updateSingleCache = (nextCap: CliCapability) => {
+    if (!cache) return;
+    const disabled = Boolean(ov?.disabled);
+    const ready = isReady(nextCap, b.agent, disabled);
+    cache = {
+      at: cache.at,
+      items: cache.items.map((it) =>
+        it.id === b.id
+          ? {
+              ...it,
+              resolvedPath: located.found ? located.path : undefined,
+              installed: nextCap.installed,
+              version: nextCap.version,
+              account: nextCap.account,
+              chat: b.chat && nextCap.installed && !disabled,
+              ready,
+            }
+          : it,
+      ),
+    };
+  };
   if (!cap.installed) {
+    updateSingleCache(cap);
     return {
       ok: false,
       id: b.id,
@@ -721,6 +743,7 @@ export async function testSingleCodingAgent(id: string): Promise<{
     };
   }
   if (cap.account && /未登录|not logged in/i.test(cap.account)) {
+    updateSingleCache(cap);
     return {
       ok: false,
       id: b.id,
@@ -732,7 +755,7 @@ export async function testSingleCodingAgent(id: string): Promise<{
       detail: `已安装 ${cap.version ?? ""}，但检测到尚未登录（可执行 ${b.loginCmd || `${b.bin} login`}）`,
     };
   }
-  invalidateCodingAgentsCache();
+  updateSingleCache(cap);
   return {
     ok: true,
     id: b.id,

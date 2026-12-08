@@ -43,6 +43,8 @@ export interface EventPipelineConfig {
   steps: PipelineStepConfig[];
   /** 执行完毕后自动推送结果的外部渠道 ID（可选） */
   notifyChannelId?: string;
+  /** 执行完毕后自动将产出沉淀为任务看板单（可选） */
+  createIssueOnFinish?: boolean;
   createdAt: number;
   updatedAt: number;
   lastRunAt?: number;
@@ -183,6 +185,7 @@ export interface PipelineRunnerCallbacks {
     prompt: string;
   }) => Promise<string>;
   notifyChannel?: (channelId: string, text: string) => Promise<boolean>;
+  createIssue?: (input: { title: string; description: string; assigneeBotId?: string }) => Promise<void>;
   onChange?: () => void;
 }
 
@@ -235,6 +238,7 @@ export class EventPipelineManager {
     trigger: PipelineTriggerConfig;
     steps: PipelineStepConfig[];
     notifyChannelId?: string;
+    createIssueOnFinish?: boolean;
   }): EventPipelineConfig {
     const now = Date.now();
     const existing = input.id ? this.items.find((x) => x.id === input.id) : undefined;
@@ -266,6 +270,7 @@ export class EventPipelineManager {
       existing.trigger = trigger;
       existing.steps = cleanSteps;
       existing.notifyChannelId = input.notifyChannelId?.trim() || undefined;
+      existing.createIssueOnFinish = !!input.createIssueOnFinish;
       existing.updatedAt = now;
       this.persist();
       this.syncWatcher(existing);
@@ -281,6 +286,7 @@ export class EventPipelineManager {
       trigger,
       steps: cleanSteps,
       notifyChannelId: input.notifyChannelId?.trim() || undefined,
+      createIssueOnFinish: !!input.createIssueOnFinish,
       createdAt: now,
       updatedAt: now,
       runCount: 0,
@@ -344,8 +350,15 @@ export class EventPipelineManager {
     const rawPath = (p.trigger.watchPath || "").replace(/^~(?=\/|$)/, process.env.HOME || "");
     if (!rawPath) return;
 
-    const targetDir = p.trigger.kind === "git_change" ? join(rawPath, ".git", "refs", "heads") : rawPath;
-    if (!existsSync(targetDir)) return;
+    const gitHeadLog = join(rawPath, ".git", "logs", "HEAD");
+    const gitRefsDir = join(rawPath, ".git", "refs", "heads");
+    const targetPath =
+      p.trigger.kind === "git_change"
+        ? existsSync(gitHeadLog)
+          ? gitHeadLog
+          : gitRefsDir
+        : rawPath;
+    if (!existsSync(targetPath)) return;
 
     const allowedExts = (p.trigger.extensions || "")
       .split(",")
@@ -353,7 +366,11 @@ export class EventPipelineManager {
       .filter(Boolean);
 
     try {
-      const watcher = watch(targetDir, { persistent: false }, (eventType, filename) => {
+      const watchOpts: { persistent: boolean; recursive?: boolean } = {
+        persistent: false,
+        ...(p.trigger.kind === "git_change" && targetPath === gitRefsDir ? { recursive: true } : {}),
+      };
+      const watcher = watch(targetPath, watchOpts, (eventType, filename) => {
         const fname = filename ? String(filename) : "";
         if (p.trigger.kind === "folder_watch") {
           if (!fname || fname.startsWith(".")) return;
@@ -365,7 +382,7 @@ export class EventPipelineManager {
         const timer = setTimeout(() => {
           this.debounceTimers.delete(p.id);
           void this.triggerPipeline(p.id, {
-            payload: `${eventType}: ${fname || targetDir}`,
+            payload: `${eventType}: ${fname || targetPath}`,
             file: fname ? join(rawPath, fname) : rawPath,
             path: rawPath,
           });
@@ -456,6 +473,17 @@ export class EventPipelineManager {
       } catch {
         notifiedChannel = false;
       }
+    }
+
+    if (!overallError && p.createIssueOnFinish && this.callbacks.createIssue && prevOutput.trim()) {
+      try {
+        const lastStep = p.steps[p.steps.length - 1];
+        await this.callbacks.createIssue({
+          title: `[流水线] ${p.name} · ${new Date(startedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`,
+          description: prevOutput.slice(0, 4000),
+          assigneeBotId: lastStep?.botId || undefined,
+        });
+      } catch { /* ignore */ }
     }
 
     const finishedAt = Date.now();

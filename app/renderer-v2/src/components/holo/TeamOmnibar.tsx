@@ -39,13 +39,25 @@ export function TeamOmnibar() {
     [bots, botStatuses, consents],
   );
 
-  // 检测光标/末尾是否正在输入 @xxx
+  // 检测光标/末尾是否正在输入 @xxx（支持智能体名或部门名包含空格，如 @Diff 审阅员）
   const mentionQuery = useMemo(() => {
-    const m = value.match(/(?:^|\s)@([^\s@]*)$/);
-    if (!m) return null;
-    const q = m[1]!.toLowerCase();
+    const atIdx = value.lastIndexOf("@");
+    if (atIdx < 0) return null;
+    if (atIdx > 0 && !/\s/.test(value[atIdx - 1]!)) return null;
+    const after = value.slice(atIdx + 1);
+    // 若已经匹配上某个完整成员/部门名且后面跟了空格进入正文输入，收起候选框
+    const allTokens = [
+      "everyone",
+      ...clusters.filter((c) => !c.isDefaultUnassigned && c.bots.length > 0).map((c) => c.name),
+      ...bots.map((b) => b.name),
+    ].sort((a, b) => b.length - a.length);
+    for (const tok of allTokens) {
+      if (after.toLowerCase().startsWith(`${tok.toLowerCase()} `)) return null;
+    }
+    if (after.length > 24) return null;
+    const q = after.toLowerCase();
     return dismissedQuery === q ? null : q;
-  }, [value, dismissedQuery]);
+  }, [value, dismissedQuery, clusters, bots]);
 
   const candidates = useMemo<MentionCandidate[]>(() => {
     if (mentionQuery === null) return [];
@@ -74,7 +86,11 @@ export function TeamOmnibar() {
   }, [mentionQuery, clusters, bots]);
 
   const applyCandidate = (cand: MentionCandidate) => {
-    setValue((prev) => prev.replace(/(?:^|\s)@([^\s@]*)$/, (m) => `${m.startsWith(" ") ? " " : ""}${cand.token} `));
+    setValue((prev) => {
+      const atIdx = prev.lastIndexOf("@");
+      if (atIdx < 0) return `${cand.token} `;
+      return `${prev.slice(0, atIdx)}${cand.token} `;
+    });
     setMenuIdx(0);
     inputRef.current?.focus();
   };
@@ -90,23 +106,34 @@ export function TeamOmnibar() {
 
     setSending(true);
     try {
-      const mentionMatch = raw.match(/^@([^\s]+)\s*([\s\S]*)$/);
-      const targetName = mentionMatch?.[1]?.trim();
-      const body = (mentionMatch?.[2] || raw).trim();
-
-      // 1. 精准 @某个 Bot
-      if (targetName && targetName.toLowerCase() !== "everyone") {
-        const hitBot = bots.find((b) => b.name.toLowerCase() === targetName.toLowerCase());
+      // 最长前缀匹配 @智能体名 / @部门名（完美支持带空格的名称，如 "@Diff 审阅员 审查代码"）
+      if (raw.startsWith("@")) {
+        const afterAt = raw.slice(1);
+        const sortedBots = [...bots].sort((a, b) => b.name.length - a.name.length);
+        const hitBot = sortedBots.find((b) => {
+          const lower = afterAt.toLowerCase();
+          const bLower = b.name.toLowerCase();
+          return lower === bLower || lower.startsWith(`${bLower} `);
+        });
         if (hitBot) {
+          const body = afterAt.slice(hitBot.name.length).trim();
           setValue("");
           playSound("dispatch", soundEnabled);
           await selectBot(hitBot.id);
           if (body) await sendMessage(body);
           return;
         }
-        // 2. 精准 @某个部门
-        const hitDept = clusters.find((c) => !c.isDefaultUnassigned && c.name.toLowerCase() === targetName.toLowerCase());
+
+        const sortedDepts = [...clusters]
+          .filter((c) => !c.isDefaultUnassigned && c.bots.length > 0)
+          .sort((a, b) => b.name.length - a.name.length);
+        const hitDept = sortedDepts.find((c) => {
+          const lower = afterAt.toLowerCase();
+          const cLower = c.name.toLowerCase();
+          return lower === cLower || lower.startsWith(`${cLower} `);
+        });
         if (hitDept) {
+          const body = afterAt.slice(hitDept.name.length).trim();
           setValue("");
           playSound("dispatch", soundEnabled);
           if (hitDept.bots.length === 1) {
@@ -130,11 +157,12 @@ export function TeamOmnibar() {
       }
 
       // 3. @everyone 或无前缀 → 默认派发给全局主控
+      const cleanBody = raw.replace(/^@everyone\s*/i, "").trim() || raw;
       const master = bots.find((b) => b.isMaster) || bots[0]!;
       setValue("");
       playSound("dispatch", soundEnabled);
       await selectBot(master.id);
-      await sendMessage(raw);
+      await sendMessage(cleanBody);
     } finally {
       setSending(false);
     }

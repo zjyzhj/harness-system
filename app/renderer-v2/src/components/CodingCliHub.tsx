@@ -94,11 +94,11 @@ export function CodingCliHub() {
   const [customTagline, setCustomTagline] = useState("");
   const [addingCustom, setAddingCustom] = useState(false);
 
-  const load = async (force = false) => {
+  const load = async (force = false, opts?: { silent?: boolean }) => {
     const api = getBridge();
     if (!api?.codingCli) return;
     if (force) setProbing(true);
-    else setLoading(true);
+    else if (!opts?.silent && items.length === 0) setLoading(true);
     try {
       const res = await api.codingCli.list(force);
       setItems(res?.items ?? []);
@@ -193,12 +193,26 @@ export function CodingCliHub() {
         ...prev,
         [item.id]: { ok: r.ok, detail: r.detail, latencyMs: r.latencyMs },
       }));
+      // 原地更新当前卡片探测结果，不卸载整页卡片也不重跑其余 14 款 CLI 探测
+      setItems((prev) =>
+        prev.map((x) =>
+          x.id === item.id
+            ? {
+                ...x,
+                resolvedPath: r.resolvedPath ?? x.resolvedPath,
+                version: r.version ?? x.version,
+                account: r.account ?? x.account,
+                installed: r.ok ? true : x.installed,
+                ready: r.ok && !x.disabled && x.agent,
+              }
+            : x,
+        ),
+      );
       pushToast({
         tone: r.ok ? "success" : "warn",
         title: r.ok ? `${item.label} 连通正常（${r.latencyMs}ms）` : `${item.label} 尚未就绪`,
         detail: r.detail,
       });
-      await load(false);
     } catch (err) {
       pushToast({ tone: "error", title: `测试 ${item.label} 失败`, detail: formatError(err) });
     } finally {
@@ -212,13 +226,22 @@ export function CodingCliHub() {
     try {
       await api.codingCli.setDefault(id);
       setDefaultCli(id);
+      setItems((prev) => prev.map((x) => ({ ...x, isDefault: x.id === id })));
       pushToast({
         tone: "success",
         title: id ? `已将「${items.find((x) => x.id === id)?.label || id}」设为全队默认派工 CLI` : "已恢复自动按优先级选择就绪 CLI",
       });
-      await load(false);
     } catch (err) {
       pushToast({ tone: "error", title: "设置默认失败", detail: formatError(err) });
+    }
+  };
+
+  const handleOpenDocs = async (url: string) => {
+    const api = getBridge();
+    if (api?.browser?.openExternal) {
+      await api.browser.openExternal(url);
+    } else if (api?.system?.openPath) {
+      await api.system.openPath(url);
     }
   };
 
@@ -674,6 +697,16 @@ export function CodingCliHub() {
                             终端登录
                           </button>
                         )}
+                        {item.docsUrl && (
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenDocs(item.docsUrl!)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:border-[var(--accent)]"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            文档
+                          </button>
+                        )}
                       </>
                     ) : (
                       <>
@@ -690,7 +723,7 @@ export function CodingCliHub() {
                         {item.docsUrl && (
                           <button
                             type="button"
-                            onClick={() => void getBridge()?.system?.openPath?.(item.docsUrl!)}
+                            onClick={() => void handleOpenDocs(item.docsUrl!)}
                             className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:border-[var(--accent)]"
                           >
                             <ExternalLink className="h-3 w-3" />

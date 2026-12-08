@@ -92,7 +92,21 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
   const [renamingDept, setRenamingDept] = useState<{ from: string; value: string } | null>(null);
   const [addingDept, setAddingDept] = useState(false);
   const [newDeptName, setNewDeptName] = useState("");
-  const [customEmptyDepts, setCustomEmptyDepts] = useState<string[]>([]);
+  const [customEmptyDepts, setCustomEmptyDepts] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem("harness_empty_depts");
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string" && x.trim()) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("harness_empty_depts", JSON.stringify(customEmptyDepts));
+    } catch { /* ignore */ }
+  }, [customEmptyDepts]);
   const [showMatrix, setShowMatrix] = useState(false);
   const [highlightBotIds, setHighlightBotIds] = useState<Set<string>>(new Set());
   const [hoveredBotId, setHoveredBotId] = useState<string | null>(null);
@@ -248,15 +262,24 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
     panStartRef.current = null;
   };
 
-  /** 空间拖拽即协作：从 Finder 直接把文件扔到 Bot 卡片或部门容器立即派工 */
+  /** 空间拖拽即协作：从 Finder 直接把文件或图片扔到 Bot 卡片或部门容器立即派工（图片自动补齐 base64 dataUrl 支持视觉多模态） */
   const handleExternalFileDrop = async (files: FileList, targetBot?: BotItem, targetDept?: DepartmentCluster) => {
     if (!files || files.length === 0) return;
     const api = getBridge();
-    const list: Array<{ type: "image" | "file"; path?: string; name: string }> = [];
+    const readAsDataUrl = (file: File) =>
+      new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => resolve("");
+        reader.readAsDataURL(file);
+      });
+    const list: Array<{ type: "image" | "file"; path?: string; name: string; dataUrl?: string }> = [];
     for (let i = 0; i < Math.min(files.length, 10); i++) {
       const f = files[i]!;
       const p = api?.files?.pathOf?.(f) || (f as unknown as { path?: string }).path || undefined;
-      list.push({ type: f.type.startsWith("image/") ? "image" : "file", path: p, name: f.name });
+      const isImg = f.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f.name);
+      const dataUrl = isImg ? await readAsDataUrl(f) : undefined;
+      list.push({ type: isImg ? "image" : "file", path: p, name: f.name, ...(dataUrl ? { dataUrl } : {}) });
     }
     const names = list.map((x) => x.name).join("、");
     const prompt = `我通过空间拖拽向你投递了 ${list.length} 个文件（${names}），请立即分析内容并按你的职责展开处理。`;
@@ -463,23 +486,34 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
           </div>
         )}
 
-        {/* 成本与预算透视层 */}
-        {lens === "cost" && (
-          <div className="mt-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2 text-[10.5px]">
-            <div className="flex items-center justify-between text-[var(--fg-muted)]">
-              <span>预算水位</span>
-              <span className="font-mono text-[var(--fg-primary)]">
-                {tokensToday > 0 ? `全队 ${(tokensToday / 1000).toFixed(1)}k` : "安全区"}
-              </span>
+        {/* 成本与活跃负载透视层（基于当前在编智能体的真实看板任务 + 代码改动快照占比计算） */}
+        {lens === "cost" && (() => {
+          const activeIds = new Set(bots.map((b) => b.id));
+          const botIssueCnt = issues.filter((iss) => iss.assigneeBotId === bot.id).length;
+          const botCpCnt = checkpoints.filter((cp) => cp.botId === bot.id).length;
+          const teamIssues = issues.filter((iss) => iss.assigneeBotId && activeIds.has(iss.assigneeBotId)).length;
+          const teamCps = checkpoints.filter((cp) => cp.botId && activeIds.has(cp.botId)).length;
+          const totalWork = Math.max(1, teamIssues + teamCps);
+          const hasWork = botIssueCnt + botCpCnt > 0;
+          const botShare = hasWork ? Math.round(((botIssueCnt + botCpCnt) / totalWork) * 100) : 0;
+          const barWidth = pulse === "working" ? Math.max(35, botShare) : hasWork ? Math.max(14, botShare) : 0;
+          return (
+            <div className="mt-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2 text-[10.5px]">
+              <div className="flex items-center justify-between text-[var(--fg-muted)]">
+                <span>产出负载 ({botIssueCnt}单 · {botCpCnt}改)</span>
+                <span className="font-mono text-[var(--fg-primary)]">
+                  {botShare}%{tokensToday > 0 ? ` · 队 ${(tokensToday / 1000).toFixed(0)}k` : ""}
+                </span>
+              </div>
+              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                <div
+                  className={`h-full rounded-full transition-all ${pulse === "working" ? "bg-emerald-400" : "bg-[var(--accent)]"}`}
+                  style={{ width: `${Math.min(100, barWidth)}%` }}
+                />
+              </div>
             </div>
-            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-              <div
-                className={`h-full rounded-full ${pulse === "working" ? "bg-emerald-500" : "bg-[var(--accent)]"}`}
-                style={{ width: `${Math.min(100, pulse === "working" ? 54 : 18)}%` }}
-              />
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* 画布原地琥珀审批 / 浏览器接管胶囊 */}
         <InlineApprovalGate

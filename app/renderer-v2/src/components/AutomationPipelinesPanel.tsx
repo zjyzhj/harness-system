@@ -1,15 +1,21 @@
 import React, { useEffect, useState } from "react";
 import {
   ArrowRight,
+  ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   FolderOpen,
   GitBranch,
   History,
+  KanbanSquare,
   Loader2,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
+  Server,
   Sparkles,
   Trash2,
   Webhook,
@@ -42,6 +48,7 @@ interface PipelineItem {
   };
   steps: PipelineStep[];
   notifyChannelId?: string;
+  createIssueOnFinish?: boolean;
   lastRunAt?: number;
   lastStatus?: "ok" | "error" | "running";
   runCount: number;
@@ -65,14 +72,25 @@ interface PipelineRun {
   startedAt: number;
   finishedAt: number;
   status: "ok" | "error";
-  steps: Array<{ stepId: string; title: string; botId: string; status: "ok" | "error"; outputPreview: string; durationMs: number; error?: string }>;
+  steps: Array<{
+    stepId: string;
+    title: string;
+    botId: string;
+    status: "ok" | "error";
+    outputPreview: string;
+    durationMs: number;
+    error?: string;
+  }>;
   notifiedChannel?: boolean;
   error?: string;
 }
 
-const TRIGGER_META: Record<TriggerKind, { label: string; desc: string; Icon: React.ComponentType<{ className?: string }> }> = {
+const TRIGGER_META: Record<
+  TriggerKind,
+  { label: string; desc: string; Icon: React.ComponentType<{ className?: string }> }
+> = {
   folder_watch: { label: "目录文件监听", desc: "指定文件夹有新增或修改文件时自动触发", Icon: FolderOpen },
-  git_change: { label: "Git 提交监听", desc: "检测到本地仓库新提交或分支变动时触发", Icon: GitBranch },
+  git_change: { label: "Git 提交监听", desc: "监听 .git/logs/HEAD 与全分支提交变动", Icon: GitBranch },
   webhook_inbound: { label: "入站 Webhook", desc: "生成能力链接供 GitHub Actions / n8n / 告警调用", Icon: Webhook },
   manual: { label: "一键手动触发", desc: "随时在面板或 ⌘K 一键拉起多智能体接力", Icon: Zap },
 };
@@ -80,22 +98,29 @@ const TRIGGER_META: Record<TriggerKind, { label: string; desc: string; Icon: Rea
 export function AutomationPipelinesPanel() {
   const bots = useAppStore((s) => s.bots);
   const pushToast = useAppStore((s) => s.pushToast);
+  const setSpace = useAppStore((s) => s.setSpace);
+  const selectBot = useAppStore((s) => s.selectBot);
+  const selectSession = useAppStore((s) => s.selectSession);
 
   const [list, setList] = useState<PipelineItem[]>([]);
   const [blueprints, setBlueprints] = useState<PipelineBlueprint[]>([]);
   const [runs, setRuns] = useState<PipelineRun[]>([]);
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
   const [channels, setChannels] = useState<Array<{ id: string; name: string; kind: string }>>([]);
   const [gwPort, setGwPort] = useState(8787);
+  const [gwRunning, setGwRunning] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
 
-  // Builder state
+  // Builder / Editor state
   const [showBuilder, setShowBuilder] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
   const [triggerKind, setTriggerKind] = useState<TriggerKind>("folder_watch");
   const [watchPath, setWatchPath] = useState("");
   const [extensions, setExtensions] = useState(".md,.pdf,.txt,.ts");
   const [notifyChannelId, setNotifyChannelId] = useState("");
+  const [createIssueOnFinish, setCreateIssueOnFinish] = useState(false);
   const [steps, setSteps] = useState<PipelineStep[]>([
     {
       id: "st_1",
@@ -111,7 +136,7 @@ export function AutomationPipelinesPanel() {
     const [pList, bps, rList, chList, gw] = await Promise.all([
       api.pipelines?.list?.().catch(() => []),
       api.pipelines?.blueprints?.().catch(() => []),
-      api.pipelines?.runs?.(undefined, 15).catch(() => []),
+      api.pipelines?.runs?.(undefined, 20).catch(() => []),
       api.channels?.list?.().catch(() => []),
       api.connect?.gateway?.().catch(() => null),
     ]);
@@ -119,7 +144,10 @@ export function AutomationPipelinesPanel() {
     setBlueprints(Array.isArray(bps) ? (bps as PipelineBlueprint[]) : []);
     setRuns(Array.isArray(rList) ? (rList as PipelineRun[]) : []);
     setChannels(Array.isArray(chList) ? chList : []);
-    if (gw?.port) setGwPort(Number(gw.port) || 8787);
+    if (gw) {
+      setGwPort(Number(gw.port) || 8787);
+      setGwRunning(!!gw.running);
+    }
   };
 
   useEffect(() => {
@@ -131,7 +159,27 @@ export function AutomationPipelinesPanel() {
     return hit?.id ?? bots[0]?.id ?? "";
   };
 
+  const resetBuilder = () => {
+    setEditingId(null);
+    setName("");
+    setDesc("");
+    setTriggerKind("folder_watch");
+    setWatchPath("");
+    setExtensions(".md,.pdf,.txt,.ts");
+    setNotifyChannelId("");
+    setCreateIssueOnFinish(false);
+    setSteps([
+      {
+        id: "st_1",
+        title: "步骤 1 · 深度分析",
+        botId: bots[0]?.id ?? "",
+        promptTemplate: "收到触发事件（{{trigger.file}} / {{trigger.payload}}），请分析核心内容并给出结论。",
+      },
+    ]);
+  };
+
   const applyBlueprint = (bp: PipelineBlueprint) => {
+    setEditingId(null);
     setName(bp.name);
     setDesc(bp.description);
     setTriggerKind(bp.trigger.kind);
@@ -146,7 +194,63 @@ export function AutomationPipelinesPanel() {
       })),
     );
     setShowBuilder(true);
-    pushToast({ tone: "info", title: `已载入蓝图「${bp.name}」`, detail: "核对路径与智能体后点击保存即可生效" });
+    pushToast({ tone: "info", title: `已载入蓝图「${bp.name}」`, detail: "核对监听路径与智能体后点击保存即可启用" });
+  };
+
+  const quickDeployBlueprint = async (bp: PipelineBlueprint, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const api = getBridge();
+    if (!api?.pipelines) return;
+    try {
+      if (bp.trigger.kind === "webhook_inbound" && !gwRunning) {
+        await api.connect?.setGateway?.({ enabled: true, port: gwPort, host: "127.0.0.1" }).catch(() => {});
+      }
+      await api.pipelines.upsert({
+        name: bp.name,
+        description: bp.description,
+        enabled: true,
+        trigger: {
+          kind: bp.trigger.kind,
+          watchPath: bp.trigger.watchPath || undefined,
+          extensions: bp.trigger.extensions || undefined,
+        },
+        steps: bp.steps.map((s, idx) => ({
+          id: `st_${idx + 1}`,
+          title: s.title,
+          botId: pickBotByHint(s.roleHint),
+          promptTemplate: s.promptTemplate,
+        })),
+      });
+      await load();
+      pushToast({ tone: "success", title: `已一键部署并激活「${bp.name}」` });
+    } catch (err) {
+      pushToast({ tone: "error", title: "一键部署失败", detail: formatError(err) });
+    }
+  };
+
+  const startEditPipeline = (p: PipelineItem) => {
+    setEditingId(p.id);
+    setName(p.name);
+    setDesc(p.description || "");
+    setTriggerKind(p.trigger.kind);
+    setWatchPath(p.trigger.watchPath || "");
+    setExtensions(p.trigger.extensions || "");
+    setNotifyChannelId(p.notifyChannelId || "");
+    setCreateIssueOnFinish(!!p.createIssueOnFinish);
+    setSteps(p.steps.map((s) => ({ ...s })));
+    setShowBuilder(true);
+  };
+
+  const ensureGatewayOnline = async () => {
+    try {
+      const r = await getBridge()?.connect?.setGateway?.({ enabled: true, port: gwPort, host: "127.0.0.1" });
+      if (r?.ok) {
+        setGwRunning(true);
+        pushToast({ tone: "success", title: `本地入站网关已启动 (127.0.0.1:${gwPort})` });
+      }
+    } catch (e) {
+      pushToast({ tone: "error", title: "启动网关失败", detail: formatError(e) });
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -156,7 +260,11 @@ export function AutomationPipelinesPanel() {
       return;
     }
     try {
+      if (triggerKind === "webhook_inbound" && !gwRunning) {
+        await getBridge()?.connect?.setGateway?.({ enabled: true, port: gwPort, host: "127.0.0.1" }).catch(() => {});
+      }
       await getBridge()?.pipelines?.upsert({
+        ...(editingId ? { id: editingId } : {}),
         name: name.trim(),
         description: desc.trim() || undefined,
         enabled: true,
@@ -167,14 +275,17 @@ export function AutomationPipelinesPanel() {
         },
         steps,
         notifyChannelId: notifyChannelId || undefined,
+        createIssueOnFinish,
       });
-      pushToast({ tone: "success", title: `事件流水线「${name.trim()}」已创建并激活` });
+      pushToast({
+        tone: "success",
+        title: editingId ? `流水线「${name.trim()}」修改已保存` : `事件流水线「${name.trim()}」已创建并激活`,
+      });
       setShowBuilder(false);
-      setName("");
-      setDesc("");
+      resetBuilder();
       await load();
     } catch (err) {
-      pushToast({ tone: "error", title: "创建失败", detail: formatError(err) });
+      pushToast({ tone: "error", title: "保存失败", detail: formatError(err) });
     }
   };
 
@@ -187,12 +298,20 @@ export function AutomationPipelinesPanel() {
         title: rec?.status === "ok" ? `流水线「${p.name}」执行完成` : `流水线「${p.name}」执行异常`,
         detail: rec?.error || `共完成 ${rec?.steps?.length ?? 0} 个智能体节点`,
       });
+      if (rec?.id) setExpandedRunId(rec.id);
       await load();
     } catch (err) {
       pushToast({ tone: "error", title: "执行失败", detail: formatError(err) });
     } finally {
       setRunningId(null);
     }
+  };
+
+  const jumpToPipelineSession = async (pipelineId: string, botId: string) => {
+    if (!botId) return;
+    await selectBot(botId);
+    setSpace("chat");
+    await selectSession(`pipe-${pipelineId}-${botId}`);
   };
 
   return (
@@ -205,14 +324,21 @@ export function AutomationPipelinesPanel() {
               <Workflow className="h-5 w-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-semibold text-[var(--fg-primary)]">事件驱动多智能体流水线</h2>
                 <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--fg-secondary)]">
                   {list.filter((x) => x.enabled).length} 运行监听中
                 </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] ${
+                    gwRunning ? "bg-emerald-500/15 text-emerald-400" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
+                  }`}
+                >
+                  {gwRunning ? `Webhook 网关在线 :${gwPort}` : "入站网关按需自启"}
+                </span>
               </div>
               <p className="mt-1 text-xs text-[var(--fg-muted)]">
-                目录变动、Git 提交或外部 Webhook 自动唤醒多个智能体接力协作，并把最终报告直推飞书/钉钉/企微/Slack/Discord
+                目录变动、Git 全分支提交或外部 Webhook 自动唤醒多个智能体接力协作，支持一键沉淀看板任务单或直推飞书/钉钉/企微/Slack/Discord
               </p>
             </div>
           </div>
@@ -228,7 +354,15 @@ export function AutomationPipelinesPanel() {
             </button>
             <button
               type="button"
-              onClick={() => setShowBuilder((v) => !v)}
+              onClick={() => {
+                if (showBuilder) {
+                  setShowBuilder(false);
+                  resetBuilder();
+                } else {
+                  resetBuilder();
+                  setShowBuilder(true);
+                }
+              }}
               className="btn-apex-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -242,23 +376,44 @@ export function AutomationPipelinesPanel() {
       <div className="space-y-2">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--fg-secondary)]">
           <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-          一键场景蓝图（点击直接载入编排）
+          一键场景蓝图（点击卡片载入微调，或点右侧「一键启用」直接部署）
         </div>
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
           {blueprints.map((bp) => (
-            <button
+            <div
               key={bp.id}
-              type="button"
               onClick={() => applyBlueprint(bp)}
-              className="craft-card group cursor-pointer rounded-2xl p-3 text-left transition-all hover:border-[var(--accent)]"
+              className="craft-card group cursor-pointer rounded-2xl p-3.5 text-left transition-all hover:border-[var(--accent)]"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[var(--fg-primary)] group-hover:text-[var(--accent)]">
                   {bp.name}
                 </span>
-                <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
-                  {bp.badge}
-                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                    {bp.badge}
+                  </span>
+                  {bp.trigger.kind === "manual" || bp.trigger.kind === "webhook_inbound" || bp.trigger.watchPath ? (
+                    <button
+                      type="button"
+                      onClick={(e) => void quickDeployBlueprint(bp, e)}
+                      className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-semibold text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    >
+                      一键启用
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        applyBlueprint(bp);
+                      }}
+                      className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-semibold text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    >
+                      选仓启用
+                    </button>
+                  )}
+                </div>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--fg-muted)]">{bp.description}</p>
               <div className="mt-2 flex flex-wrap items-center gap-1 text-[10px] text-[var(--fg-secondary)]">
@@ -270,15 +425,20 @@ export function AutomationPipelinesPanel() {
                   </React.Fragment>
                 ))}
               </div>
-            </button>
+            </div>
           ))}
         </div>
       </div>
 
-      {/* 可视化多步编排器 */}
+      {/* 可视化多步编排 / 在线编辑器 */}
       {showBuilder && (
         <form onSubmit={handleSave} className="craft-card space-y-3 rounded-2xl p-4 ring-1 ring-[var(--border-strong)]">
-          <div className="text-xs font-semibold text-[var(--fg-primary)]">编排新流水线</div>
+          <div className="flex items-center justify-between text-xs font-semibold text-[var(--fg-primary)]">
+            <span>{editingId ? `编辑流水线 · ${name}` : "编排新流水线"}</span>
+            {editingId && (
+              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] text-amber-300">编辑模式</span>
+            )}
+          </div>
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
             <input
               value={name}
@@ -294,7 +454,6 @@ export function AutomationPipelinesPanel() {
             />
           </div>
 
-          {/* 触发器选择 */}
           <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
             {(Object.keys(TRIGGER_META) as TriggerKind[]).map((k) => {
               const Meta = TRIGGER_META[k];
@@ -422,32 +581,46 @@ export function AutomationPipelinesPanel() {
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
-            <div className="flex items-center gap-2 text-xs">
-              <span className="text-[var(--fg-muted)]">完成后自动推送结果至：</span>
-              <select
-                value={notifyChannelId}
-                onChange={(e) => setNotifyChannelId(e.target.value)}
-                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--fg-primary)] outline-none"
-              >
-                <option value="">不推送（仅留在对话与日志）</option>
-                {channels.map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    {ch.name}（{ch.kind}）
-                  </option>
-                ))}
-              </select>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[var(--fg-muted)]">推送渠道：</span>
+                <select
+                  value={notifyChannelId}
+                  onChange={(e) => setNotifyChannelId(e.target.value)}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--fg-primary)] outline-none"
+                >
+                  <option value="">不推送外部渠道</option>
+                  {channels.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.name}（{ch.kind}）
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--fg-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={createIssueOnFinish}
+                  onChange={(e) => setCreateIssueOnFinish(e.target.checked)}
+                />
+                <KanbanSquare className="h-3.5 w-3.5 text-[var(--accent)]" />
+                完成后自动生成任务看板单
+              </label>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setShowBuilder(false)}
+                onClick={() => {
+                  setShowBuilder(false);
+                  resetBuilder();
+                }}
                 className="cursor-pointer rounded-xl px-3 py-1.5 text-xs text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
               >
                 取消
               </button>
               <button type="submit" className="btn-apex-primary cursor-pointer rounded-xl px-4 py-1.5 text-xs font-semibold">
-                保存并启用流水线
+                {editingId ? "保存修改" : "保存并启用流水线"}
               </button>
             </div>
           </div>
@@ -458,7 +631,7 @@ export function AutomationPipelinesPanel() {
       <div className="space-y-2.5">
         {list.length === 0 ? (
           <div className="craft-card rounded-2xl p-6 text-center text-xs text-[var(--fg-muted)]">
-            还没有事件流水线——点击上方任意「一键场景蓝图」即可 5 秒装配。
+            还没有事件流水线——点击上方任意蓝图「一键启用」或载入微调即可 5 秒装配。
           </div>
         ) : (
           list.map((p) => {
@@ -475,6 +648,11 @@ export function AutomationPipelinesPanel() {
                       <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
                         {tMeta?.label}
                       </span>
+                      {p.createIssueOnFinish && (
+                        <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-400">
+                          自动建单
+                        </span>
+                      )}
                       <span className="font-mono text-[10px] text-[var(--fg-muted)]">累计 {p.runCount} 次</span>
                     </div>
                     {p.description && <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">{p.description}</p>}
@@ -491,13 +669,22 @@ export function AutomationPipelinesPanel() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => startEditPipeline(p)}
+                      title="编辑触发条件与智能体节点"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      编辑
+                    </button>
+                    <button
+                      type="button"
                       onClick={async () => {
                         await getBridge()?.pipelines?.setEnabled(p.id, !p.enabled);
                         await load();
                       }}
                       className="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] text-[var(--fg-secondary)]"
                     >
-                      {p.enabled ? "暂停监听" : "恢复监听"}
+                      {p.enabled ? "暂停" : "恢复"}
                     </button>
                     <button
                       type="button"
@@ -512,7 +699,7 @@ export function AutomationPipelinesPanel() {
                   </div>
                 </div>
 
-                {/* 节点流览 */}
+                {/* 节点流览（点击任意节点直达对应会话！） */}
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--fg-secondary)]">
                     {p.trigger.watchPath || (webhookUrl ? "POST /pipelines/..." : "手动触发")}
@@ -522,28 +709,48 @@ export function AutomationPipelinesPanel() {
                     return (
                       <React.Fragment key={s.id}>
                         <ArrowRight className="h-3 w-3 text-[var(--fg-muted)]" />
-                        <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-2 py-0.5 text-[var(--fg-primary)]">
-                          {s.title} · <span className="text-[var(--accent)]">{botName}</span>
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void jumpToPipelineSession(p.id, s.botId)}
+                          title="点击查看该节点的完整历史对话记录"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-2 py-0.5 text-[var(--fg-primary)] hover:border-[var(--accent)]"
+                        >
+                          <span>{s.title}</span>
+                          <span className="text-[var(--accent)]">@{botName}</span>
+                        </button>
                       </React.Fragment>
                     );
                   })}
                 </div>
 
                 {webhookUrl && (
-                  <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 px-2.5 py-1.5 font-mono text-[10.5px] text-[var(--fg-secondary)]">
-                    <span className="truncate">{webhookUrl}</span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await getBridge()?.system?.copy?.(`curl -X POST "${webhookUrl}" -H "Content-Type: application/json" -d '{"event":"alert","detail":"test"}'`);
-                        pushToast({ tone: "success", title: "已复制 Webhook cURL 触发命令" });
-                      }}
-                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-[var(--bg-elevated)] px-2 py-0.5 font-sans text-[10.5px] text-[var(--accent)]"
-                    >
-                      <Copy className="h-3 w-3" />
-                      复制 cURL
-                    </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 px-2.5 py-1.5 font-mono text-[10.5px] text-[var(--fg-secondary)]">
+                    <span className="min-w-0 truncate">{webhookUrl}</span>
+                    <div className="flex items-center gap-1.5 font-sans">
+                      {!gwRunning && (
+                        <button
+                          type="button"
+                          onClick={() => void ensureGatewayOnline()}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded bg-amber-500/20 px-2 py-0.5 text-[10.5px] font-medium text-amber-300 ring-1 ring-amber-400/40"
+                        >
+                          <Server className="h-3 w-3" />
+                          启动网关使链接生效
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await getBridge()?.system?.copy?.(
+                            `curl -X POST "${webhookUrl}" -H "Content-Type: application/json" -d '{"event":"alert","detail":"test"}'`,
+                          );
+                          pushToast({ tone: "success", title: "已复制 Webhook cURL 触发命令" });
+                        }}
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-[var(--bg-elevated)] px-2 py-0.5 text-[10.5px] text-[var(--accent)]"
+                      >
+                        <Copy className="h-3 w-3" />
+                        复制 cURL
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -552,34 +759,81 @@ export function AutomationPipelinesPanel() {
         )}
       </div>
 
-      {/* 最近执行追踪 */}
+      {/* 最近执行追踪（支持点击展开每步详细产出 + 直达执行会话） */}
       {runs.length > 0 && (
         <div className="craft-card rounded-2xl p-4 space-y-2.5">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--fg-primary)]">
             <History className="h-3.5 w-3.5 text-[var(--accent)]" />
-            最近流水线执行记录（{runs.length}）
+            最近流水线执行记录（点击展开分步详情 · {runs.length}）
           </div>
-          <div className="space-y-1.5">
-            {runs.slice(0, 8).map((r) => (
-              <div
-                key={r.id}
-                className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-3 py-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <CheckCircle2 className={`h-3.5 w-3.5 shrink-0 ${r.status === "ok" ? "text-emerald-400" : "text-rose-400"}`} />
-                    <span className="truncate font-medium text-[var(--fg-primary)]">{r.pipelineName}</span>
-                    <span className="text-[10.5px] text-[var(--fg-muted)]">{r.steps.length} 步</span>
-                  </div>
-                  <div className="mt-0.5 truncate text-[10.5px] text-[var(--fg-muted)]">
-                    {r.error || r.steps[r.steps.length - 1]?.outputPreview || r.triggerSummary}
-                  </div>
+          <div className="space-y-2">
+            {runs.slice(0, 10).map((r) => {
+              const expanded = expandedRunId === r.id;
+              return (
+                <div
+                  key={r.id}
+                  className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setExpandedRunId(expanded ? null : r.id)}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-elevated)]/40"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      {expanded ? (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
+                      )}
+                      <CheckCircle2
+                        className={`h-3.5 w-3.5 shrink-0 ${r.status === "ok" ? "text-emerald-400" : "text-rose-400"}`}
+                      />
+                      <span className="truncate font-medium text-[var(--fg-primary)]">{r.pipelineName}</span>
+                      <span className="text-[10.5px] text-[var(--fg-muted)]">{r.steps.length} 步</span>
+                    </div>
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--fg-muted)]">
+                      {Math.max(0.1, (r.finishedAt - r.startedAt) / 1000).toFixed(1)}s
+                    </span>
+                  </button>
+
+                  {expanded && (
+                    <div className="space-y-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/60 p-3">
+                      {r.steps.map((st, idx) => {
+                        const botName = bots.find((b) => b.id === st.botId)?.name || "主控";
+                        return (
+                          <div
+                            key={`${st.stepId}-${idx}`}
+                            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/85 p-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-[var(--fg-primary)]">
+                                #{idx + 1} {st.title} · <span className="text-[var(--accent)]">@{botName}</span>
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-[10px] text-[var(--fg-muted)]">
+                                  {(st.durationMs / 1000).toFixed(1)}s
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void jumpToPipelineSession(r.pipelineId, st.botId)}
+                                  className="inline-flex cursor-pointer items-center gap-0.5 text-[10.5px] text-[var(--accent)] hover:underline"
+                                >
+                                  完整会话
+                                  <ArrowUpRight className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                            <div className="mt-1.5 whitespace-pre-wrap text-[11px] leading-relaxed text-[var(--fg-secondary)]">
+                              {st.error || st.outputPreview || "（已完成）"}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-                <span className="shrink-0 font-mono text-[10.5px] text-[var(--fg-muted)]">
-                  {Math.max(0.1, (r.finishedAt - r.startedAt) / 1000).toFixed(1)}s
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

@@ -22,12 +22,14 @@ import { ensureBuiltinMcpServers, mcpServersForClient } from "../../core/builtin
 import type { McpClient, McpServerConfig } from "../../core/mcp-client";
 import type { SecretStore } from "../../core/secret-store";
 import type { Store } from "../../core/store";
+import type { IssueBoard } from "../../core/issue-board";
 import type { BotRuntime } from "../../core/bot-runtime";
 import type { ChannelBridgeManager } from "../../core/channel-bridge";
 
 export interface IntegrationsPipelinesDeps {
   home: string;
   store: Store;
+  board?: IssueBoard;
   secrets: SecretStore;
   mcp: McpClient;
   allMcpServers: () => McpServerConfig[];
@@ -37,7 +39,7 @@ export interface IntegrationsPipelinesDeps {
 }
 
 export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesDeps) {
-  const { home, store, secrets, mcp, allMcpServers, runtime, channelBridges, sendUi } = deps;
+  const { home, store, board, secrets, mcp, allMcpServers, runtime, channelBridges, sendUi } = deps;
 
   const readMacosFlags = (): Record<string, boolean> => {
     const cfg = store.readConfig() as Record<string, unknown>;
@@ -238,6 +240,16 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
       const r = await channelBridges.testSend(channelId, text);
       return r.ok;
     },
+    createIssue: async ({ title, description, assigneeBotId }) => {
+      if (!board) return;
+      board.create({
+        title,
+        description,
+        priority: "medium",
+        assigneeBotId,
+      });
+      sendUi("issues:changed", {});
+    },
     onChange: () => sendUi("app:changed", "pipelines"),
   });
 
@@ -261,6 +273,7 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
         trigger: PipelineTriggerConfig;
         steps: PipelineStepConfig[];
         notifyChannelId?: string;
+        createIssueOnFinish?: boolean;
       },
     ) => pipelines.upsert(input),
   );
