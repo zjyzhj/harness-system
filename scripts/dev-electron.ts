@@ -9,6 +9,10 @@ import { join } from "node:path";
 
 const root = join(import.meta.dir, "..");
 const stock = join(root, "node_modules/electron/dist/Electron.app");
+if (!existsSync(stock) && existsSync(join(root, "scripts/sign-electron-dev.ts"))) {
+  const { spawnSync } = await import("node:child_process");
+  spawnSync(process.execPath, [join(root, "scripts/sign-electron-dev.ts")], { cwd: root, stdio: "inherit", env: process.env });
+}
 const onExternal = root.startsWith("/Volumes/");
 const internal = join(homedir(), "Library/Application Support/harness-bot/runtime/Electron.app");
 

@@ -252,7 +252,10 @@ export function ChatWorkspace() {
   const [input, setInput] = useState("");
   const [thinkMode, setThinkMode] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
-  const [demoRecording, setDemoRecording] = useState(false);
+  const [demoCron, setDemoCron] = useState("");
+  const [demoTestNow, setDemoTestNow] = useState(false);
+  const [demoBarCollapsed, setDemoBarCollapsed] = useState(false);
+  const [confirmCancelDemo, setConfirmCancelDemo] = useState(false);
   const [demoSaveName, setDemoSaveName] = useState("");
   const [savingDemo, setSavingDemo] = useState(false);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -1049,21 +1052,67 @@ export function ChatWorkspace() {
     if (!activeBotId) return;
     try {
       await getBridge()?.demo.start(activeBotId, { sessionId: activeSessionId ?? undefined });
+      setDemoBarCollapsed(false);
+      setConfirmCancelDemo(false);
       await refreshDemoStatus(activeBotId);
-      flashNotice("已开启「教一遍」录制：接下来的工具与浏览器操作将被记录，完成后一键编译为永久技能。");
+      requestAnimationFrame(() => textareaRef.current?.focus());
+      flashNotice("已开启「教一遍」录制：直接发指令走一遍流程，随时可再次点击顶栏按钮收起或退出。");
     } catch (e) {
       flashNotice(formatError(e));
     }
   };
 
+  const cancelDemoRecord = async (force = false) => {
+    if (!activeBotId) return;
+    const stepsCnt = demoStatus?.stepCount ?? 0;
+    if (stepsCnt > 0 && !force) {
+      setConfirmCancelDemo(true);
+      return;
+    }
+    setConfirmCancelDemo(false);
+    setDemoBarCollapsed(false);
+    await getBridge()?.demo.cancel(activeBotId);
+    await refreshDemoStatus(activeBotId);
+    flashNotice("已退出「教一遍」录制");
+  };
+
+  const handleHeaderDemoClick = () => {
+    if (!demoStatus?.recording) {
+      void startDemoRecord();
+      return;
+    }
+    // 0 步时再次点击顶栏按钮直接干净退出（符合「点一下开、再点一下关」直觉）
+    if (demoStatus.stepCount === 0 && !demoBarCollapsed) {
+      void cancelDemoRecord(true);
+      return;
+    }
+    // 已录步骤时点击顶栏按钮收起/展开控制台，防误删已录成果
+    setDemoBarCollapsed((v) => !v);
+    setConfirmCancelDemo(false);
+  };
+
   const finishDemoRecord = async () => {
     if (!activeBotId || savingDemo) return;
+    if (!demoStatus?.stepCount) {
+      flashNotice("当前已录 0 步：请先发指令让智能体执行至少 1 个工具步骤（文件/终端/浏览器/MCP），再点完成编译。");
+      return;
+    }
     setSavingDemo(true);
     try {
-      await getBridge()?.demo.finish(activeBotId, { name: demoSaveName.trim() || undefined });
+      await getBridge()?.demo.finish(activeBotId, {
+        name: demoSaveName.trim() || undefined,
+        cron: demoCron || undefined,
+        testNow: demoTestNow || undefined,
+      });
       setDemoSaveName("");
+      setDemoCron("");
+      setDemoTestNow(false);
       await refreshDemoStatus(activeBotId);
-      flashNotice("已将演示步骤编译为可复用技能！可在「能力 → 技能管理」查看。");
+      pushToast({
+        tone: "success",
+        title: "已将演示步骤编译为永久可复用技能",
+        detail: demoCron ? "已同步挂载定时例行重跑，可在「能力 → 技能管理」查看" : "可在「能力 → 技能管理」查看或直接呼唤执行",
+      });
     } catch (e) {
       flashNotice(formatError(e));
     } finally {
@@ -1369,23 +1418,40 @@ export function ChatWorkspace() {
             </button>
           )}
 
-          {/* 教一遍：录制中始终高亮可见，非录制时在宽屏直接显示、窄屏收纳到「更多」 */}
-          <button
-            type="button"
-            onClick={() => (demoStatus?.recording ? undefined : void startDemoRecord())}
-            disabled={!activeBotId}
-            title="演示一次操作，自动编译成可复用的自动化技能"
-            className={`shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
-              demoStatus?.recording
-                ? "inline-flex bg-rose-500/15 text-rose-500"
-                : "hidden text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] @[820px]/chat:inline-flex"
-            }`}
-          >
-            <Clapperboard className="h-3.5 w-3.5 shrink-0" />
-            <span className={demoStatus?.recording ? "inline" : "hidden @[960px]/chat:inline"}>
-              {demoStatus?.recording ? "录制中" : "教一遍"}
-            </span>
-          </button>
+          {/* 教一遍：仅单聊智能体可见；0步再点直接关闭，已录步骤点击收起/展开控制台 */}
+          {!activeGroup && activeBotId && (
+            <button
+              type="button"
+              onClick={handleHeaderDemoClick}
+              title={
+                !demoStatus?.recording
+                  ? "开启「教一遍」：正常对话让智能体走一遍流程，自动记录工具轨迹并编译成永久技能"
+                  : demoStatus.stepCount === 0 && !demoBarCollapsed
+                    ? "当前 0 步，再次点击直接关闭录制"
+                    : demoBarCollapsed
+                      ? `点击展开录制控制台（已采集 ${demoStatus.stepCount} 步）`
+                      : `点击收起录制控制台（不丢弃已录的 ${demoStatus.stepCount} 步）`
+              }
+              className={`shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium transition-all ${
+                demoStatus?.recording
+                  ? "inline-flex bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/45 hover:bg-rose-500/30"
+                  : "hidden text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] @[820px]/chat:inline-flex"
+              }`}
+            >
+              {demoStatus?.recording ? (
+                <CircleDot className="h-3.5 w-3.5 shrink-0 animate-pulse text-rose-400" />
+              ) : (
+                <Clapperboard className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className={demoStatus?.recording ? "inline" : "hidden @[960px]/chat:inline"}>
+                {demoStatus?.recording
+                  ? demoBarCollapsed
+                    ? `录制中 · ${demoStatus.stepCount} 步（展开）`
+                    : `录制中 · ${demoStatus.stepCount} 步`
+                  : "教一遍"}
+              </span>
+            </button>
+          )}
 
           {/* 窄容器（如打开分屏舞台时）收纳更多操作菜单，杜绝顶栏拥挤折行 */}
           <div ref={moreWrapRef} className="relative @[820px]/chat:hidden">
@@ -1417,7 +1483,7 @@ export function ChatWorkspace() {
                     <span>智能体配置</span>
                   </button>
                 )}
-                {!demoStatus?.recording && activeBotId && (
+                {!activeGroup && !demoStatus?.recording && activeBotId && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1652,39 +1718,134 @@ export function ChatWorkspace() {
         </div>
       )}
 
-      {/* Watch & Replay 录制条 */}
-      {demoStatus?.recording && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-rose-500/30 bg-[var(--rose-soft)] px-4 py-2 text-xs">
-          <div className="flex items-center gap-2 font-medium text-rose-500">
-            <CircleDot className="h-3.5 w-3.5 animate-pulse" />
-            <span>正在录制演示技能（已采集 {demoStatus.stepCount ?? 0} 步）</span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <input
-              value={demoSaveName}
-              onChange={(e) => setDemoSaveName(e.target.value)}
-              placeholder="技能名称（可选）"
-              className="w-36 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs outline-none"
-            />
-            <button
-              type="button"
-              disabled={savingDemo}
-              onClick={() => void finishDemoRecord()}
-              className="cursor-pointer rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
-            >
-              {savingDemo ? "编译中…" : "完成并生成技能"}
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                if (activeBotId) await getBridge()?.demo.cancel(activeBotId);
-                await refreshDemoStatus(activeBotId ?? undefined);
-              }}
-              aria-label="取消录制"
-              className="cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-surface)]"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+      {/* 教一遍 · 实时工具轨迹录制控制台（支持收起、单步剔除、0步秒关、已录步骤防误删二次确认） */}
+      {!activeGroup && demoStatus?.recording && !demoBarCollapsed && (
+        <div className="shrink-0 border-b border-rose-400/35 bg-gradient-to-r from-rose-500/15 via-[var(--bg-surface)]/95 to-rose-500/10 px-5 py-2.5 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]">
+          <div className="mx-auto max-w-4xl space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-rose-300">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/25 px-2 py-0.5 text-[10.5px] ring-1 ring-rose-400/45">
+                  <CircleDot className="h-3 w-3 animate-pulse text-rose-400" />
+                  REC 教一遍录制中
+                </span>
+                <span className="font-mono text-[11px] text-[var(--fg-primary)]">
+                  已捕获 {demoStatus.stepCount} 步工具轨迹
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {confirmCancelDemo ? (
+                  <div className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 text-[11px] text-rose-200">
+                    <span>确定丢弃已录的 {demoStatus.stepCount} 步？</span>
+                    <button
+                      type="button"
+                      onClick={() => void cancelDemoRecord(true)}
+                      className="cursor-pointer rounded-md bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-500"
+                    >
+                      确认丢弃
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmCancelDemo(false)}
+                      className="cursor-pointer rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--fg-primary)] hover:opacity-90"
+                    >
+                      继续录制
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <input
+                      value={demoSaveName}
+                      onChange={(e) => setDemoSaveName(e.target.value)}
+                      placeholder="给技能起个名字（可选）"
+                      className="w-36 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--fg-primary)] outline-none placeholder:text-[var(--fg-muted)] focus:border-rose-400"
+                    />
+                    <select
+                      value={demoCron}
+                      onChange={(e) => setDemoCron(e.target.value)}
+                      title="可选：编译技能后自动挂载定时重跑"
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] outline-none"
+                    >
+                      <option value="">仅保存为技能</option>
+                      <option value="0 9 * * *">附挂：每天 09:00</option>
+                      <option value="0 * * * *">附挂：每小时</option>
+                      <option value="0 9 * * 1">附挂：每周一 09:00</option>
+                    </select>
+                    <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2 py-1 text-[11px] text-[var(--fg-secondary)]">
+                      <input
+                        type="checkbox"
+                        checked={demoTestNow}
+                        onChange={(e) => setDemoTestNow(e.target.checked)}
+                        className="accent-rose-500"
+                      />
+                      试跑
+                    </label>
+                    <button
+                      type="button"
+                      disabled={savingDemo || demoStatus.stepCount === 0}
+                      onClick={() => void finishDemoRecord()}
+                      title={demoStatus.stepCount === 0 ? "请先发指令让智能体执行至少 1 步工具调用" : "将已捕获的工具轨迹编译为永久可复用技能"}
+                      className="cursor-pointer rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white shadow-xs transition-all hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {savingDemo ? "编译中…" : `完成并编译${demoStatus.stepCount > 0 ? ` (${demoStatus.stepCount}步)` : ""}`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDemoBarCollapsed(true)}
+                      title="暂时收起面板（保持后台继续录制，点顶栏红标随时展开）"
+                      className="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                    >
+                      收起
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void cancelDemoRecord(false)}
+                      aria-label="取消录制"
+                      title={demoStatus.stepCount > 0 ? "放弃本次录制（将二次确认防误删）" : "直接退出录制"}
+                      className="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:border-rose-400/50 hover:text-rose-300"
+                    >
+                      退出录制
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 实时步骤轨迹条 / 零步操作指引（支持点击 × 单独剔除误录步骤） */}
+            {demoStatus.steps.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-rose-400/30 bg-[var(--bg-canvas)]/60 px-3 py-1.5 text-[11px] text-[var(--fg-secondary)]">
+                操作指引：现在直接发指令让智能体走一遍流程（文件 / 终端 / 浏览器 / MCP / macOS 原生工具均自动捕获并自动打码密钥）；不想录了直接点「退出录制」或再点一次顶栏「录制中」即可关闭。
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {demoStatus.steps.map((st, idx) => (
+                  <span
+                    key={`${st.tool}-${st.at}-${idx}`}
+                    title={`${st.resultSummary}\n点击 × 可剔除此误录步骤`}
+                    className={`inline-flex items-center gap-1 rounded-lg border py-0.5 pl-2 pr-1 font-mono text-[10.5px] ${
+                      st.ok
+                        ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
+                        : "border-rose-500/35 bg-rose-500/12 text-rose-300"
+                    }`}
+                  >
+                    <span className="opacity-70">{idx + 1}.</span>
+                    <span>{st.tool}</span>
+                    <button
+                      type="button"
+                      aria-label={`剔除第 ${idx + 1} 步 ${st.tool}`}
+                      onClick={async () => {
+                        if (!activeBotId) return;
+                        await getBridge()?.demo?.removeStep?.(activeBotId, idx);
+                        await refreshDemoStatus(activeBotId);
+                      }}
+                      className="ml-0.5 cursor-pointer rounded p-0.5 opacity-60 hover:bg-black/25 hover:text-rose-300 hover:opacity-100"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2337,38 +2498,6 @@ export function ChatWorkspace() {
                 {voiceBusy ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" /> : <Mic className="h-3.5 w-3.5 shrink-0" />}
                 <span>语音转写</span>
               </button>
-              {bot && !activeGroup && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const api = getBridge();
-                    if (!api?.demo) return;
-                    try {
-                      if (!demoRecording) {
-                        await api.demo.start(bot.id, { title: `${bot.name} 演示技能`, sessionId: activeSessionId || undefined });
-                        setDemoRecording(true);
-                        flashNotice(`已开始录制演示：接下来你对 ${bot.name} 下达的步骤将沉淀为可复用技能`);
-                      } else {
-                        const r = (await api.demo.finish(bot.id, { name: `${bot.name} 演示流程` })) as any;
-                        setDemoRecording(false);
-                        flashNotice(r?.ok !== false ? "演示已沉淀为可复用技能，可在「能力中心 → 技能管理」查看" : "演示录制已结束");
-                      }
-                    } catch (e) {
-                      setDemoRecording(false);
-                      flashNotice(`演示录制异常：${formatError(e)}`);
-                    }
-                  }}
-                  title={demoRecording ? "点击结束录制并沉淀为可复用技能" : "手把手演示一遍操作，自动沉淀成可复用技能（Show-Don't-Tell）"}
-                  className={`inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium transition-colors ${
-                    demoRecording
-                      ? "bg-rose-500/15 text-rose-400 ring-1 ring-rose-500/35"
-                      : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
-                  }`}
-                >
-                  <CircleDot className={`h-3.5 w-3.5 shrink-0 ${demoRecording ? "animate-pulse text-rose-400" : ""}`} />
-                  <span>{demoRecording ? "结束沉淀技能" : "演示学技能"}</span>
-                </button>
-              )}
               <span className="ml-1 hidden truncate whitespace-nowrap text-[10.5px] text-[var(--fg-muted)]/75 @[580px]/chat:inline">
                 Enter 发送 · Shift+Enter 换行
               </span>

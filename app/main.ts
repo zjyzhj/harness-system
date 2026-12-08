@@ -963,6 +963,9 @@ const petHost: PetHost = {
   };
 
 const demoSkills = new DemoSkillEngine();
+demoSkills.onChange = () => {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("app:changed", "demo");
+};
 const hostLock = new HostLock();
 const resourceLock = hostLock.resourceLock;
 /** G12 P2 API；mcpManage.add 在 register 前也可能被调用，故提前占位 */
@@ -5364,7 +5367,15 @@ registerConnectIpc({
   rotateGatewayMsgToken,
 });
 
-ipcMain.handle("demo:status", (_e, botId: string) => demoSkills.status(botId));
+ipcMain.handle("demo:status", (_e, botId: string) => {
+  const s = demoSkills.status(botId);
+  if (!s) return null;
+  return {
+    ...s,
+    recording: true,
+    stepCount: s.steps.length,
+  };
+});
 ipcMain.handle("demo:start", (_e, botId: string, opts?: { title?: string; sessionId?: string }) => {
   if (!store.getBot(botId)) throw new Error("bot 不存在");
   const s = demoSkills.start(botId, opts);
@@ -5375,6 +5386,11 @@ ipcMain.handle("demo:cancel", (_e, botId: string) => {
   const s = demoSkills.cancel(botId);
   if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("app:changed", "demo");
   return s;
+});
+ipcMain.handle("demo:removeStep", (_e, botId: string, index: number) => {
+  const s = demoSkills.removeStep(String(botId || ""), Number(index));
+  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("app:changed", "demo");
+  return s ? { ...s, recording: true, stepCount: s.steps.length } : null;
 });
 ipcMain.handle("demo:finish", async (_e, botId: string, opts?: {
   name?: string; description?: string; cron?: string; in?: string | number; at?: string; keep?: boolean; testNow?: boolean; webhook?: boolean; prompt?: string; taskName?: string; sessionId?: string;

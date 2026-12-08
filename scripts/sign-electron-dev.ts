@@ -10,7 +10,33 @@ import { join } from "node:path";
 
 const root = process.cwd();
 const electronApp = join(root, "node_modules", "electron", "dist", "Electron.app");
+const electronInstaller = join(root, "node_modules", "electron", "install.js");
 const internalElectronApp = join(homedir(), "Library", "Application Support", "harness-bot", "runtime", "Electron.app");
+const CN_ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/";
+
+/**
+ * Electron 42+ 移除了自身的 npm postinstall 自动下载脚本，改为按需执行 electron/install.js。
+ * 全新 clone 跑 bun install 时 dist/Electron.app 尚未下载，这里自动拉起 install.js，默认源失败自动切国内镜像重试。
+ */
+function ensureElectronDownloaded(): boolean {
+  if (existsSync(electronApp)) return true;
+  if (!existsSync(electronInstaller)) return false;
+
+  const runInstaller = (extraEnv?: Record<string, string>) =>
+    spawnSync(process.execPath, [electronInstaller], {
+      cwd: root,
+      stdio: "inherit",
+      env: { ...process.env, ...extraEnv },
+    });
+
+  console.log("[sign:electron] 未检测到 Electron.app，正在下载 Electron 运行时二进制…");
+  let res = runInstaller();
+  if ((res.status !== 0 || !existsSync(electronApp)) && !process.env.ELECTRON_MIRROR) {
+    console.warn(`[sign:electron] 默认源下载失败，自动切换镜像重试（${CN_ELECTRON_MIRROR}）…`);
+    res = runInstaller({ ELECTRON_MIRROR: CN_ELECTRON_MIRROR });
+  }
+  return res.status === 0 && existsSync(electronApp);
+}
 
 function codesignDv(app: string): string {
   const r = spawnSync("codesign", ["-dv", "--verbose=2", app], { encoding: "utf8" });
@@ -102,10 +128,10 @@ function main() {
     console.log("[sign:electron] 非 macOS，跳过");
     return;
   }
-  if (!existsSync(electronApp)) {
-    console.error("[sign:electron] 未找到 Electron.app（node_modules/electron/dist/）。");
-    console.error("  先重新安装依赖；国内网络可加镜像：");
-    console.error("  ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ bun install");
+  if (!ensureElectronDownloaded()) {
+    console.error("[sign:electron] 未找到且无法自动下载 Electron.app（node_modules/electron/dist/）。");
+    console.error("  请检查网络或手动执行：");
+    console.error("  ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ bun node_modules/electron/install.js && bun run sign:electron");
     process.exit(1);
   }
 

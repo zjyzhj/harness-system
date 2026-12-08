@@ -592,6 +592,7 @@ const api = {
     status: (botId: string) => ipcRenderer.invoke("demo:status", botId),
     start: (botId: string, opts?: { title?: string; sessionId?: string }) => ipcRenderer.invoke("demo:start", botId, opts),
     cancel: (botId: string) => ipcRenderer.invoke("demo:cancel", botId),
+    removeStep: (botId: string, index: number) => ipcRenderer.invoke("demo:removeStep", botId, index),
     finish: (botId: string, opts?: { name?: string; description?: string; cron?: string; in?: string | number; testNow?: boolean; webhook?: boolean }) =>
       ipcRenderer.invoke("demo:finish", botId, opts),
   },

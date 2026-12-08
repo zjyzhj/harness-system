@@ -251,7 +251,14 @@ interface AppState {
   queuedBySession: Record<string, Array<{ id: string; text: string; createdAt: number }>>;
   inbox: { needs: any[]; info: any[]; done: any[] };
   notifyStatus: NotifyStatusSnapshot | null;
-  demoStatus: { recording: boolean; title?: string; stepCount?: number } | null;
+  demoStatus: {
+    recording: boolean;
+    id?: string;
+    title?: string;
+    startedAt?: number;
+    stepCount: number;
+    steps: Array<{ tool: string; resultSummary: string; ok: boolean; at: number }>;
+  } | null;
   contextStats: { ratio?: number; liveTokens?: number; summaryTokens?: number; budgetTokens?: number; totalMessages?: number; canCompact?: boolean } | null;
 
   init: () => Promise<void>;
@@ -870,8 +877,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     const id = botId ?? get().activeBotId;
     if (!api || !id) return;
     try {
-      const st = await api.demo.status(id);
-      set({ demoStatus: st ?? null });
+      const st = (await api.demo.status(id)) as any;
+      if (!st) {
+        set({ demoStatus: null });
+        return;
+      }
+      const steps = Array.isArray(st.steps) ? st.steps : [];
+      set({
+        demoStatus: {
+          recording: st.recording !== false,
+          id: st.id,
+          title: st.title,
+          startedAt: st.startedAt,
+          stepCount: typeof st.stepCount === "number" ? st.stepCount : steps.length,
+          steps,
+        },
+      });
     } catch { /* ignore */ }
   },
 

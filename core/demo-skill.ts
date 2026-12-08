@@ -37,6 +37,7 @@ const SECRET_KEYS = /^(api[_-]?key|token|password|secret|authorization|auth|cook
 
 export class DemoSkillEngine {
   private active = new Map<string, DemoSession>();
+  onChange?: (botId: string) => void;
 
   start(botId: string, opts?: { sessionId?: string; title?: string }): DemoSession {
     const prev = this.active.get(botId);
@@ -50,6 +51,7 @@ export class DemoSkillEngine {
       steps: [],
     };
     this.active.set(botId, session);
+    this.onChange?.(botId);
     return session;
   }
 
@@ -63,7 +65,19 @@ export class DemoSkillEngine {
 
   cancel(botId: string): DemoSession | null {
     const s = this.active.get(botId) ?? null;
-    if (s) this.active.delete(botId);
+    if (s) {
+      this.active.delete(botId);
+      this.onChange?.(botId);
+    }
+    return s;
+  }
+
+  /** 剔除误录的单一步骤（无需整套重录） */
+  removeStep(botId: string, index: number): DemoSession | null {
+    const s = this.active.get(botId) ?? null;
+    if (!s || index < 0 || index >= s.steps.length) return s;
+    s.steps.splice(index, 1);
+    this.onChange?.(botId);
     return s;
   }
 
@@ -88,6 +102,7 @@ export class DemoSkillEngine {
       at: Date.now(),
       ok,
     });
+    this.onChange?.(botId);
     return true;
   }
 
@@ -108,6 +123,7 @@ export class DemoSkillEngine {
     const body = buildBody(session, name);
     // 先停录；落盘失败可用 reopen 恢复
     this.active.delete(botId);
+    this.onChange?.(botId);
     return {
       ok: true,
       session,
