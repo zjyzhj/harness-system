@@ -99,8 +99,10 @@ export interface BotItem {
   name: string;
   role: string;
   persona: string;
+  systemPrompt?: string;
   providerId?: string;
   model?: string;
+  reasoning?: "auto" | "always" | "off";
   agentCwd?: string;
   agentCli?: string;
   agentResume?: "auto" | "always" | "once";
@@ -262,7 +264,7 @@ interface AppState {
   streaming: Record<string, StreamDraft>;
   groupProgress: Record<string, GroupProgressState>;
   b2bRelays: Record<string, Record<string, B2bRelayEntry>>;
-  botStatuses: Record<string, { state: string; currentTask?: string }>;
+  botStatuses: Record<string, { state: string; currentTask?: string; lastRunAt?: number }>;
   consents: ConsentPrompt[];
   planBySession: Record<string, PlanState>;
   queuedBySession: Record<
@@ -454,6 +456,8 @@ export function extractLatestArtifact(messages: ChatMsg[]): ArtifactItem | null 
 }
 
 let appStoreInitPromise: Promise<void> | null = null;
+let inboxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let inboxRefreshInflight: Promise<void> | null = null;
 
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
@@ -565,7 +569,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
     api.onStatus?.((st) => {
       set((s) => {
-        const nextStatuses = { ...s.botStatuses, [st.botId]: { state: st.state, currentTask: st.currentTask } };
+        const prev = s.botStatuses[st.botId];
+        const incomingLastRunAt = typeof (st as any).lastRunAt === "number" ? (st as any).lastRunAt : undefined;
+        const nextStatuses = {
+          ...s.botStatuses,
+          [st.botId]: {
+            state: st.state,
+            currentTask: st.currentTask,
+            lastRunAt: incomingLastRunAt ?? (st.state === "running" ? Date.now() : prev?.lastRunAt),
+          },
+        };
         // 若某个后台运行的智能体已回到 idle/error，清理其残留流式草稿；
         // 但正在由 sendMessage 管理的会话交由其 finally 原子切换，避免出现空白闪烁
         if (st.state === "idle" || st.state === "error") {
@@ -954,10 +967,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   refreshInbox: async () => {
     const api = getBridge();
     if (!api) return;
-    try {
-      const res = await api.inbox.list();
-      if (res) set({ inbox: res });
-    } catch { /* ignore */ }
+    if (inboxRefreshInflight) return inboxRefreshInflight;
+    // 合并 180ms 内的并发收件箱刷新（如 @everyone 触发多路授权请求时避免连续扫 SQLite 卡住主进程）
+    if (inboxRefreshTimer) return;
+    inboxRefreshTimer = setTimeout(() => {
+      inboxRefreshTimer = null;
+      inboxRefreshInflight = (async () => {
+        try {
+          const res = await api.inbox.list();
+          if (res) set({ inbox: res });
+        } catch { /* ignore */ }
+        finally {
+          inboxRefreshInflight = null;
+        }
+      })();
+    }, 150);
   },
 
   refreshNotifyStatus: async () => {
@@ -1491,40 +1515,26 @@ export const useAppStore = create<AppState>((set, get) => ({
     const uniqueBotIds = [...new Set(botIds.filter(Boolean))];
     if (!api || !trimmed || uniqueBotIds.length === 0) return [];
 
-    // 为每位目标智能体挑选干净的 s-* 普通对话线程（绝不误写入 issue-* 看板线程或 sched-* 例行线程）
-    const targets = await Promise.all(
-      uniqueBotIds.map(async (botId) => {
-        try {
-          const listRes = await api.threads.list(botId);
-          const cleanThread = (listRes?.threads ?? []).find((t) => t.id.startsWith("s-"));
-          if (cleanThread) return { botId, sessionId: cleanThread.id };
-          const created = (await api.threads.create(botId, { title: trimmed.slice(0, 28) })) as { id: string };
-          return { botId, sessionId: created.id };
-        } catch {
-          return { botId, sessionId: `s-${Date.now()}-${botId.slice(0, 5)}` };
-        }
-      }),
-    );
-
     const batchId = `md-${Date.now().toString(36)}`;
     const now = Date.now();
-    for (const t of targets) activeSendSessions.add(t.sessionId);
+    const initialTargets = uniqueBotIds.map((botId) => ({
+      botId,
+      sessionId: `pending-${batchId}-${botId}`,
+    }));
 
+    // 1) 零延迟乐观更新 UI：不等待 8 路 threads.list IPC，瞬间点亮总控卡片与回执条，彻底消除点击卡顿
     set((s) => {
       const nextStatuses = { ...s.botStatuses };
-      const nextStreaming = { ...s.streaming };
-      for (const t of targets) {
-        nextStatuses[t.botId] = { state: "running", currentTask: trimmed.slice(0, 48) };
-        nextStreaming[t.sessionId] = createEmptyStreamDraft(t.sessionId, t.botId);
+      for (const t of initialTargets) {
+        nextStatuses[t.botId] = { state: "running", currentTask: trimmed.slice(0, 48), lastRunAt: Date.now() };
       }
       return {
         botStatuses: nextStatuses,
-        streaming: nextStreaming,
         errorBanner: null,
         missionDispatch: {
           id: batchId,
           prompt: trimmed,
-          items: targets.map((t) => ({
+          items: initialTargets.map((t) => ({
             botId: t.botId,
             sessionId: t.sessionId,
             status: "running" as const,
@@ -1534,74 +1544,115 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     });
 
-    // 后台全并发派发（使用 sendWhenIdle 避免打断正在执行其他任务的智能体），不阻塞总控屏墙实时监控
-    for (const { botId, sessionId } of targets) {
-      void (async () => {
-        let finalStatus: "done" | "error" = "done";
-        let preview = "";
-        try {
-          const sendFn = api.chat.sendWhenIdle ?? api.chat.sendStream;
-          await sendFn(botId, trimmed, sessionId);
-          const msgs = (await api.messages.list(sessionId).catch(() => [])) as ChatMsg[];
-          const lastAssistant = [...(msgs ?? [])]
-            .reverse()
-            .find((m) => m.role === "assistant" && m.kind !== "event" && !m.meta?.partial);
-          if (lastAssistant) {
-            const rawText =
-              typeof lastAssistant.content === "string"
-                ? lastAssistant.content
-                : Array.isArray(lastAssistant.content)
-                ? lastAssistant.content
-                    .filter((b: any) => b?.type === "text" && b.text)
-                    .map((b: any) => String(b.text))
-                    .join(" ")
-                : "";
-            preview = rawText.replace(/\s+/g, " ").trim().slice(0, 120);
-          }
-        } catch (e) {
-          finalStatus = "error";
-          preview = formatError(e).slice(0, 120);
-        } finally {
-          rafPending.delete(sessionId);
+    // 2) 后台微错峰（65ms/个）解析会话并并发派发，让 Electron 主进程在每个 Bot 构建 Prompt 之间让出事件循环，UI 全程丝滑不卡顿
+    void (async () => {
+      for (let i = 0; i < initialTargets.length; i++) {
+        const { botId, sessionId: placeholderSid } = initialTargets[i]!;
+        if (i > 0) await new Promise((r) => setTimeout(r, 65));
+
+        void (async () => {
+          let resolvedSid = placeholderSid;
+          let finalStatus: "done" | "error" = "done";
+          let preview = "";
           try {
-            if (get().activeSessionId === sessionId) {
-              await get().refreshActiveMessages(sessionId, { clearStreaming: true });
+            try {
+              const listRes = await api.threads.list(botId);
+              const cleanThread = (listRes?.threads ?? []).find((t) => t.id.startsWith("s-"));
+              if (cleanThread) {
+                resolvedSid = cleanThread.id;
+              } else {
+                const created = (await api.threads.create(botId, { title: trimmed.slice(0, 28) })) as { id: string };
+                resolvedSid = created.id;
+              }
+            } catch {
+              resolvedSid = `s-${Date.now()}-${botId.slice(0, 5)}`;
             }
-          } finally {
-            activeSendSessions.delete(sessionId);
+
+            activeSendSessions.add(resolvedSid);
             set((s) => {
-              const nextStreaming = { ...s.streaming };
-              delete nextStreaming[sessionId];
               const curBatch = s.missionDispatch;
               const nextBatch =
                 curBatch && curBatch.id === batchId
                   ? {
                       ...curBatch,
                       items: curBatch.items.map((it) =>
-                        it.sessionId === sessionId
-                          ? {
-                              ...it,
-                              status: finalStatus,
-                              preview: preview || (finalStatus === "done" ? "已完成响应" : "执行失败"),
-                              finishedAt: Date.now(),
-                            }
-                          : it,
+                        it.botId === botId && it.sessionId === placeholderSid ? { ...it, sessionId: resolvedSid } : it,
                       ),
                     }
                   : curBatch;
               return {
-                streaming: nextStreaming,
+                streaming: {
+                  ...s.streaming,
+                  [resolvedSid]: createEmptyStreamDraft(resolvedSid, botId),
+                },
                 missionDispatch: nextBatch,
               };
             });
-          }
-          if (get().activeBotId === botId) void get().refreshThreads(botId);
-          void get().refreshInbox();
-        }
-      })();
-    }
 
-    return targets;
+            const sendFn = api.chat.sendWhenIdle ?? api.chat.sendStream;
+            await sendFn(botId, trimmed, resolvedSid);
+            const msgs = (await api.messages.list(resolvedSid).catch(() => [])) as ChatMsg[];
+            const lastAssistant = [...(msgs ?? [])]
+              .reverse()
+              .find((m) => m.role === "assistant" && m.kind !== "event" && !m.meta?.partial);
+            if (lastAssistant) {
+              const rawText =
+                typeof lastAssistant.content === "string"
+                  ? lastAssistant.content
+                  : Array.isArray(lastAssistant.content)
+                  ? lastAssistant.content
+                      .filter((b: any) => b?.type === "text" && b.text)
+                      .map((b: any) => String(b.text))
+                      .join(" ")
+                  : "";
+              preview = rawText.replace(/\s+/g, " ").trim().slice(0, 120);
+            }
+          } catch (e) {
+            finalStatus = "error";
+            preview = formatError(e).slice(0, 120);
+          } finally {
+            rafPending.delete(resolvedSid);
+            try {
+              if (get().activeSessionId === resolvedSid) {
+                await get().refreshActiveMessages(resolvedSid, { clearStreaming: true });
+              }
+            } finally {
+              activeSendSessions.delete(resolvedSid);
+              set((s) => {
+                const nextStreaming = { ...s.streaming };
+                delete nextStreaming[resolvedSid];
+                const curBatch = s.missionDispatch;
+                const nextBatch =
+                  curBatch && curBatch.id === batchId
+                    ? {
+                        ...curBatch,
+                        items: curBatch.items.map((it) =>
+                          it.botId === botId
+                            ? {
+                                ...it,
+                                sessionId: resolvedSid,
+                                status: finalStatus,
+                                preview: preview || (finalStatus === "done" ? "已完成响应" : "执行失败"),
+                                finishedAt: Date.now(),
+                              }
+                            : it,
+                        ),
+                      }
+                    : curBatch;
+                return {
+                  streaming: nextStreaming,
+                  missionDispatch: nextBatch,
+                };
+              });
+            }
+            if (get().activeBotId === botId) void get().refreshThreads(botId);
+            void get().refreshInbox();
+          }
+        })();
+      }
+    })();
+
+    return initialTargets;
   },
 
   steerActiveSession: async (text) => {

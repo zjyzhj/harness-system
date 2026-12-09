@@ -1,16 +1,22 @@
 import React, { useMemo, useState } from "react";
-import { Building2, Cpu, Radio, Monitor, Upload, Sparkles, Activity } from "lucide-react";
-import { useAppStore } from "../../store/appStore";
+import { Building2, Cpu, Radio, Monitor, Upload, Sparkles, Activity, AtSign } from "lucide-react";
+import { useAppStore, type CheckpointItem } from "../../store/appStore";
 import { BotEmblem } from "../BotEmblem";
 import { InlineApprovalGate } from "./InlineApprovalGate";
 import { HoloMiniScreen } from "./HoloMiniScreen";
-import { buildDepartmentClusters, resolveLivingPulse } from "../../lib/orgTopology";
+import { buildDepartmentClusters, resolveLivingPulse, type LivingPulseState } from "../../lib/orgTopology";
+import { computeEngineeringOverlays } from "../../lib/fleetTelemetry";
 import { useLiveFleetScreens } from "../../lib/useLiveFleetScreens";
+import { triggerOmnibarMention, useProviderModels } from "../../lib/useProviderModels";
 import { getBridge } from "../../lib/bridge";
 import { playSound } from "../../lib/soundscape";
 
 interface IsometricGlassStudioProps {
   externalNodes: Array<{ id: string; kind: "env" | "channel"; label: string; sub?: string; color?: string }>;
+  tokensToday?: number;
+  callsToday?: number;
+  sparkValues?: number[];
+  fleetCheckpoints?: CheckpointItem[];
 }
 
 const ROOM_ACCENTS = [
@@ -21,12 +27,29 @@ const ROOM_ACCENTS = [
   { border: "border-pink-400/35", glow: "from-pink-500/20 via-rose-500/8 to-transparent", neon: "#f472b6" },
 ];
 
+const PULSE_DOT: Record<LivingPulseState, string> = {
+  idle: "bg-slate-400/65",
+  thinking: "bg-sky-400 shadow-[0_0_6px_#38bdf8] animate-pulse",
+  working: "bg-emerald-400 shadow-[0_0_6px_#34d399] animate-pulse",
+  delegating: "bg-violet-400 shadow-[0_0_6px_#a78bfa] animate-pulse",
+  waiting: "bg-amber-400 shadow-[0_0_6px_#fbbf24] animate-pulse",
+};
+
 /**
  * 视图 ③：2.5D 赛博厚玻璃数字总部（Spatial Cyber-Glass Campus）
- * 厚石英玻璃实验室地台 + 地板发光光纤总线 + 全息动态工位微屏 + 算力核心反应堆与全渠道神经网关。
+ * 厚石英玻璃实验室地台 + 精准对齐的发光光纤总线 + 全息动态工位微屏 + 真实负载驱动的算力核心机房与全渠道神经网关。
  */
-export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProps) {
+export function IsometricGlassStudio({
+  externalNodes,
+  tokensToday = 0,
+  callsToday = 0,
+  sparkValues = [],
+  fleetCheckpoints,
+}: IsometricGlassStudioProps) {
   const bots = useAppStore((s) => s.bots);
+  const issues = useAppStore((s) => s.issues);
+  const sessionCheckpoints = useAppStore((s) => s.checkpoints);
+  const checkpoints = fleetCheckpoints && fleetCheckpoints.length > 0 ? fleetCheckpoints : sessionCheckpoints;
   const botStatuses = useAppStore((s) => s.botStatuses);
   const consents = useAppStore((s) => s.consents);
   const b2bRelays = useAppStore((s) => s.b2bRelays);
@@ -42,24 +65,60 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
   const [dropRoomId, setDropRoomId] = useState<string | null>(null);
 
   const fleetScreens = useLiveFleetScreens(showScreens);
+  const { resolveBotModel } = useProviderModels();
   const clusters = useMemo(
     () => buildDepartmentClusters(bots, botStatuses, consents),
     [bots, botStatuses, consents],
   );
+  const engOverlays = useMemo(
+    () => computeEngineeringOverlays(bots.map((b) => b.id), issues, checkpoints),
+    [bots, issues, checkpoints],
+  );
 
   const envNodes = externalNodes.filter((n) => n.kind === "env");
   const channelNodes = externalNodes.filter((n) => n.kind === "channel");
+  const activeTotal = bots.filter((b) => botStatuses[b.id]?.state === "running").length;
+
+  // 真实数据驱动的 8 通道神经算力矩阵条（结合近 24h 活跃脉冲 + 当前并发运行态）
+  const reactorBars = useMemo(() => {
+    const src = sparkValues.length > 0 ? sparkValues : [0, 0, 0, 0, 0, 0, 0];
+    // 将 7 桶历史活跃 + 第 8 桶实时并发槽位组成 8 通道
+    const raw = [...src.slice(-7)];
+    while (raw.length < 7) raw.unshift(0);
+    const liveSlot = Math.max(activeTotal * 2, consents.length);
+    raw.push(liveSlot);
+    const peak = Math.max(1, ...raw);
+    return raw.map((val, idx) => {
+      const isLiveSlot = idx === 7;
+      const pct = val > 0 ? Math.max(22, Math.min(96, Math.round((val / peak) * 88) + (isLiveSlot ? 8 : 0))) : 14;
+      return {
+        val,
+        pct,
+        active: val > 0,
+        label: isLiveSlot ? `实时并发：${activeTotal} 运行` : `近 ${(7 - idx) * 4}h 活动：${val} 次`,
+      };
+    });
+  }, [sparkValues, activeTotal, consents.length]);
 
   const handleRoomDrop = async (e: React.DragEvent, roomName: string, leadBotId?: string) => {
     e.preventDefault();
     setDropRoomId(null);
     if (!e.dataTransfer.files?.length || !leadBotId) return;
     const api = getBridge();
-    const atts: Array<{ type: "image" | "file"; path?: string; name: string }> = [];
+    const readAsDataUrl = (file: File) =>
+      new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => resolve("");
+        reader.readAsDataURL(file);
+      });
+    const atts: Array<{ type: "image" | "file"; path?: string; name: string; dataUrl?: string }> = [];
     for (let i = 0; i < Math.min(e.dataTransfer.files.length, 10); i++) {
       const f = e.dataTransfer.files[i]!;
       const p = api?.files?.pathOf?.(f) || (f as unknown as { path?: string }).path || undefined;
-      atts.push({ type: f.type.startsWith("image/") ? "image" : "file", path: p, name: f.name });
+      const isImg = f.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f.name);
+      const dataUrl = isImg ? await readAsDataUrl(f) : undefined;
+      atts.push({ type: isImg ? "image" : "file", path: p, name: f.name, ...(dataUrl ? { dataUrl } : {}) });
     }
     playSound("dispatch", soundEnabled);
     await selectBot(leadBotId);
@@ -87,6 +146,11 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
               <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px] text-[var(--accent)]">
                 SPATIAL HQ
               </span>
+              {activeTotal > 0 && (
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                  {activeTotal} 运行中
+                </span>
+              )}
             </div>
             <div className="text-[11px] text-[var(--fg-muted)]">厚玻璃实验室地台 · 拖入文件到任意舱室即可触发协同派工</div>
           </div>
@@ -122,63 +186,21 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
         </div>
       </div>
 
-      {/* 2.5D 建筑空间舞台（扁平透视合成，避免 preserve-3d + backdrop-blur 导致的 3D 命中测试失效） */}
+      {/* 2.5D 建筑空间舞台（items-start 避免短舱室被强行拉出大片空洞） */}
       <div className="relative mx-auto max-w-6xl px-8 pt-6" style={{ perspective: "2000px" }}>
         <div
-          className="relative grid grid-cols-1 gap-7 transition-transform duration-500 ease-out lg:grid-cols-12"
+          className="relative grid grid-cols-1 items-start gap-7 transition-transform duration-500 ease-out lg:grid-cols-12"
           style={{
             transform: tilt ? "rotateX(4deg) rotateY(-1.5deg)" : "none",
             transformOrigin: "50% 0%",
           }}
         >
-          {/* 地板发光 PCB 光纤总线（把左侧玻璃实验室与右侧算力反应堆/全渠道网关连通） */}
-          <svg
-            viewBox="0 0 1100 420"
-            className="pointer-events-none absolute inset-0 -z-10 hidden h-full w-full overflow-visible lg:block"
+          {/* 左侧 9 列：各部门厚玻璃实验室舱室（按自身工位数自适应高度，拒绝死空） */}
+          <div
+            className={`grid grid-cols-1 items-start gap-6 lg:col-span-9 ${
+              clusters.length === 1 ? "md:grid-cols-1" : "md:grid-cols-2"
+            }`}
           >
-            <defs>
-              <linearGradient id="hq-bus-cyan" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.12" />
-                <stop offset="60%" stopColor="#38bdf8" stopOpacity="0.58" />
-                <stop offset="100%" stopColor="#34d399" stopOpacity="0.72" />
-              </linearGradient>
-              <linearGradient id="hq-bus-violet" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.12" />
-                <stop offset="60%" stopColor="#a78bfa" stopOpacity="0.58" />
-                <stop offset="100%" stopColor="#c084fc" stopOpacity="0.72" />
-              </linearGradient>
-            </defs>
-            {/* 通往算力机房总线 */}
-            <path
-              id="bus-compute"
-              d="M 680 120 L 785 120 L 810 95 L 860 95"
-              fill="none"
-              stroke="url(#hq-bus-cyan)"
-              strokeWidth="2.2"
-              strokeDasharray="6 6"
-              className="holo-flow-stroke"
-            />
-            <circle r="3.6" fill="#38bdf8">
-              <animateMotion dur="2.6s" repeatCount="indefinite" path="M 680 120 L 785 120 L 810 95 L 860 95" />
-            </circle>
-
-            {/* 通往全渠道网关总线 */}
-            <path
-              id="bus-channel"
-              d="M 680 275 L 785 275 L 815 305 L 860 305"
-              fill="none"
-              stroke="url(#hq-bus-violet)"
-              strokeWidth="2.2"
-              strokeDasharray="6 6"
-              className="holo-flow-stroke"
-            />
-            <circle r="3.6" fill="#a78bfa">
-              <animateMotion dur="3.1s" repeatCount="indefinite" path="M 680 275 L 785 275 L 815 305 L 860 305" />
-            </circle>
-          </svg>
-
-          {/* 左侧 9 列：各部门厚玻璃实验室舱室 */}
-          <div className={`grid grid-cols-1 gap-6 lg:col-span-9 ${clusters.length === 1 ? "md:grid-cols-1" : "md:grid-cols-2"}`}>
             {clusters.map((room, rIdx) => {
               const accent = ROOM_ACCENTS[rIdx % ROOM_ACCENTS.length]!;
               const leadId = room.leadBotId || room.bots[0]?.id;
@@ -218,10 +240,10 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
                   />
 
                   {/* 舱室铭牌与状态反应堆灯 */}
-                  <div className="relative z-10 mb-4 flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
+                  <div className="relative z-10 mb-4 flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
                       <span
-                        className={`h-2.5 w-2.5 rounded-full ${
+                        className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                           room.waitingCount > 0
                             ? "bg-amber-400 pulse-waiting"
                             : room.activeCount > 0
@@ -229,11 +251,26 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
                               : "bg-sky-400 shadow-[0_0_8px_#38bdf8]"
                         }`}
                       />
-                      <h3 className="text-sm font-semibold tracking-tight text-[var(--fg-primary)]">{room.name}</h3>
+                      <h3 className="truncate text-sm font-semibold tracking-tight text-[var(--fg-primary)]">{room.name}</h3>
                     </div>
-                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-popover)] px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--accent)]">
-                      {room.activeCount > 0 ? `${room.activeCount}/${room.bots.length} ACTIVE` : `${room.bots.length} PODS`}
-                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {!room.isDefaultUnassigned && room.bots.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playSound("tick", soundEnabled);
+                            triggerOmnibarMention(room.name);
+                          }}
+                          title={`在下方指挥舱 @${room.name}`}
+                          className="cursor-pointer rounded-full border border-[var(--border-subtle)] bg-[var(--bg-popover)] p-1 text-[var(--fg-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        >
+                          <AtSign className="h-3 w-3" />
+                        </button>
+                      )}
+                      <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-popover)] px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--accent)]">
+                        {room.activeCount > 0 ? `${room.activeCount}/${room.bots.length} ACTIVE` : `${room.bots.length} PODS`}
+                      </span>
+                    </div>
                   </div>
 
                   {isDrop && (
@@ -253,6 +290,9 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
                       const pulse = resolveLivingPulse(bot.id, botStatuses, consents, b2bRelays);
                       const screen = fleetScreens[bot.id];
                       const botConsent = consents.find((c) => c.botId === bot.id);
+                      const status = botStatuses[bot.id];
+                      const eng = engOverlays[bot.id];
+                      const modelLabel = resolveBotModel(bot, { compact: true });
                       const hasIntervention = Boolean(botConsent || screen?.takeover);
                       return (
                         <div
@@ -270,17 +310,46 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
                           <div className="flex items-center gap-2.5">
                             <BotEmblem bot={bot} size="sm" pulse={pulse} />
                             <div className="min-w-0 flex-1">
-                              <div className="truncate text-xs font-semibold text-[var(--fg-primary)]">{bot.name}</div>
+                              <div className="flex items-center justify-between gap-1">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${PULSE_DOT[pulse]}`} />
+                                  <span className="truncate text-xs font-semibold text-[var(--fg-primary)]">{bot.name}</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  data-canvas-interactive="true"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    playSound("tick", soundEnabled);
+                                    triggerOmnibarMention(bot.name);
+                                  }}
+                                  title={`@${bot.name} 填入下方指挥舱`}
+                                  className="shrink-0 cursor-pointer rounded-md p-0.5 text-[var(--fg-muted)] opacity-0 transition-opacity hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] group-hover:opacity-100"
+                                >
+                                  <AtSign className="h-3 w-3" />
+                                </button>
+                              </div>
                               <div className="truncate text-[10.5px] text-[var(--fg-muted)]">
-                                {botStatuses[bot.id]?.currentTask || bot.role || "智能工位"}
+                                {status?.currentTask || bot.role || modelLabel}
                               </div>
                             </div>
                           </div>
 
-                          {/* 专属全息活体显示器（零死黑框） */}
+                          {/* 专属全息活体显示器（唯一频谱指纹 + 真实遥测） */}
                           {showScreens && (
                             <div className="mt-2.5">
-                              <HoloMiniScreen bot={bot} screen={screen} pulse={pulse} size="xs" />
+                              <HoloMiniScreen
+                                bot={bot}
+                                screen={screen}
+                                pulse={pulse}
+                                size="xs"
+                                modelLabel={modelLabel}
+                                lastRunAt={status?.lastRunAt}
+                                currentTask={status?.currentTask}
+                                branch={eng?.branch}
+                                diffAdded={eng?.added}
+                                diffRemoved={eng?.removed}
+                              />
                             </div>
                           )}
 
@@ -299,33 +368,70 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
             })}
           </div>
 
-          {/* 右侧 3 列：算力核心反应堆 + 全渠道神经网关 */}
+          {/* 右侧 3 列：真实数据驱动的算力核心机房 + 全渠道神经网关（精准侧边光纤对接） */}
           <div className="flex flex-col gap-6 lg:col-span-3">
             {/* 算力核心反应堆 */}
-            <div className="iso-glass-slab specular-card rounded-[28px] p-4">
+            <div className="iso-glass-slab specular-card relative rounded-[28px] p-4">
+              {/* 精准对齐的侧边光纤总线（连接左侧玻璃实验室与算力机房） */}
+              <svg
+                viewBox="0 0 28 24"
+                className="pointer-events-none absolute -left-7 top-12 hidden h-6 w-7 overflow-visible lg:block"
+              >
+                <path
+                  d="M 0 12 L 28 12"
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeOpacity="0.65"
+                  strokeWidth="2"
+                  strokeDasharray="4 4"
+                  className={activeTotal > 0 ? "holo-flow-stroke" : ""}
+                />
+                <circle cx="2" cy="12" r="2.5" fill="#38bdf8" opacity="0.7" />
+                <circle cx="26" cy="12" r="2.5" fill="#34d399" opacity="0.9" />
+                {activeTotal > 0 && (
+                  <circle r="3" fill="#38bdf8">
+                    <animateMotion dur="1.6s" repeatCount="indefinite" path="M 0 12 L 28 12" />
+                  </circle>
+                )}
+              </svg>
+
               <div className="mb-3 flex items-center justify-between">
                 <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
                   <Cpu className="h-4 w-4 text-sky-400" />
                   算力核心机房
                 </span>
                 <span className="inline-flex items-center gap-1 font-mono text-[9.5px] text-emerald-400">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400 pulse-working" />
-                  ONLINE
+                  <span className={`h-2 w-2 rounded-full bg-emerald-400 ${activeTotal > 0 ? "pulse-working" : ""}`} />
+                  {activeTotal > 0 ? `${activeTotal} BUSY` : "ONLINE"}
                 </span>
               </div>
 
-              {/* 8 通道神经算力核心负载矩阵条 */}
+              {/* 8 通道真实神经算力负载矩阵（7 个近期活跃窗口 + 1 个实时并发槽） */}
               <div className="mb-3 rounded-xl border border-sky-400/20 bg-[#050813] p-2.5">
-                <div className="mb-1.5 flex items-center justify-between font-mono text-[9px] text-sky-300/80">
-                  <span>ANE · GPU · UNIFIED BUS</span>
-                  <span>0.3ms</span>
+                <div className="mb-1.5 flex items-center justify-between font-mono text-[9px] text-sky-300/85">
+                  <span>ACTIVE {activeTotal}/{bots.length}</span>
+                  <span>
+                    {tokensToday > 0
+                      ? `${(tokensToday / 1000).toFixed(1)}k TOK`
+                      : `${callsToday} CALLS`}
+                  </span>
                 </div>
                 <div className="grid grid-cols-8 gap-1">
-                  {[62, 78, 48, 86, 54, 70, 92, 64].map((pct, idx) => (
-                    <div key={idx} className="flex h-8 items-end rounded bg-white/5 p-0.5">
+                  {reactorBars.map((bar, idx) => (
+                    <div
+                      key={idx}
+                      title={bar.label}
+                      className="flex h-8 items-end rounded bg-white/5 p-0.5"
+                    >
                       <div
-                        className="w-full rounded-xs bg-gradient-to-t from-sky-500 to-emerald-300"
-                        style={{ height: `${pct}%` }}
+                        className={`w-full rounded-xs transition-all duration-500 ${
+                          idx === 7 && activeTotal > 0
+                            ? "bg-gradient-to-t from-emerald-500 to-cyan-300 shadow-[0_0_8px_rgba(52,211,153,0.65)]"
+                            : bar.active
+                              ? "bg-gradient-to-t from-sky-500 to-emerald-300"
+                              : "bg-sky-500/30"
+                        }`}
+                        style={{ height: `${bar.pct}%` }}
                       />
                     </div>
                   ))}
@@ -335,7 +441,7 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
               <div className="space-y-2">
                 {(envNodes.length
                   ? envNodes
-                  : [{ id: "local", kind: "env" as const, label: "这台电脑", sub: "Apple Silicon 本机", color: "#0ea5e9" }]
+                  : [{ id: "local", kind: "env" as const, label: "这台电脑", sub: `本地算力 · 今日 ${callsToday} 次调用`, color: "#0ea5e9" }]
                 ).map((env) => (
                   <button
                     key={env.id}
@@ -354,7 +460,30 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
             </div>
 
             {/* 全渠道神经网关 */}
-            <div className="iso-glass-slab specular-card rounded-[28px] p-4">
+            <div className="iso-glass-slab specular-card relative rounded-[28px] p-4">
+              {/* 精准对齐的侧边紫光总线 */}
+              <svg
+                viewBox="0 0 28 24"
+                className="pointer-events-none absolute -left-7 top-10 hidden h-6 w-7 overflow-visible lg:block"
+              >
+                <path
+                  d="M 0 12 L 28 12"
+                  fill="none"
+                  stroke="#a78bfa"
+                  strokeOpacity="0.65"
+                  strokeWidth="2"
+                  strokeDasharray="4 4"
+                  className={activeTotal > 0 ? "holo-flow-stroke" : ""}
+                />
+                <circle cx="2" cy="12" r="2.5" fill="#38bdf8" opacity="0.65" />
+                <circle cx="26" cy="12" r="2.5" fill="#c084fc" opacity="0.9" />
+                {activeTotal > 0 && (
+                  <circle r="3" fill="#a78bfa">
+                    <animateMotion dur="2.0s" repeatCount="indefinite" path="M 0 12 L 28 12" />
+                  </circle>
+                )}
+              </svg>
+
               <div className="mb-3 flex items-center justify-between">
                 <span className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
                   <Radio className="h-4 w-4 text-violet-400" />
@@ -366,8 +495,7 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
                 {(channelNodes.length
                   ? channelNodes
                   : [
-                      { id: "ch-1", kind: "channel" as const, label: "MCP / 应用坞", sub: "外部工具直连", color: "#8b5cf6" },
-                      { id: "ch-2", kind: "channel" as const, label: "飞书 / Discord / Slack", sub: "双向神经桥接", color: "#6366f1" },
+                      { id: "ch-1", kind: "channel" as const, label: "MCP / 应用坞", sub: "点击接入外部工具", color: "#8b5cf6" },
                     ]
                 ).map((ch) => (
                   <button

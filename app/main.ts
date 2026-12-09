@@ -85,6 +85,7 @@ import {
   DesktopRouter,
   HostDesktopBackend,
   LocalLinuxDesktopBackend,
+  detectContainerEngine,
   normalizeComputerPlacement,
   type ComputerPlacement,
 } from "../core/desktop-backend";
@@ -691,6 +692,7 @@ const semantic = createSemanticRecall({
   groupsOf: (botId) => groups.list(botId).map((g) => g.id),
   log: (msg) => logger.write("info", "[recall]", msg),
 });
+knowledgeBase.setEmbedderProvider(() => semantic.getEmbedder());
 function mcpIdFromName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `mcp-${Date.now().toString(36)}`;
 }
@@ -1377,6 +1379,39 @@ ipcMain.handle("desktop:setPlacement", (_e, botId: string, placement: ComputerPl
   store.saveBot(next);
   sendUi("app:changed", "bots");
   return next;
+});
+ipcMain.handle("desktop:engineStatus", async () => {
+  const containerEngine = await detectContainerEngine().catch(() => ({ engine: "none" as const, error: "检测失败" }));
+  const { holder } = hostLock.status();
+  const hostLockView = holder
+    ? {
+        kind: holder.kind,
+        botId: holder.kind === "bot" ? holder.botId : undefined,
+        label: holder.kind === "bot" ? (store.getBot(holder.botId)?.name ?? holder.botId) : "你（用户接管）",
+        since: holder.since,
+      }
+    : null;
+  const localStatuses: Record<string, { phase: string; containerId?: string; reason?: string }> = {};
+  for (const b of store.listBots()) {
+    if (b.computer === "desktop-local") {
+      const st = await localDesktop.status(b.id).catch(() => null);
+      if (st) localStatuses[b.id] = { phase: st.phase, containerId: st.desktopId, reason: st.reason };
+    }
+  }
+  return {
+    containerEngine,
+    hostLock: hostLockView,
+    localStatuses,
+  };
+});
+ipcMain.handle("host:forceRelease", () => {
+  const { holder } = hostLock.status();
+  if (holder) {
+    if (holder.kind === "user") hostLock.release({ user: true });
+    else hostLock.release({ botId: holder.botId });
+  }
+  sendUi("host:changed", {});
+  return { ok: true };
 });
 ipcMain.handle("call:summary", (_e, input: {
   sessionId: string;
@@ -3193,6 +3228,13 @@ app.whenReady().then(() => {
         rememberPath: req.rememberPath, reasons: req.reasons ?? [], suggestAllowRule: req.suggestAllowRule,
         sessionId,
       });
+      // 将待审批请求同步推送到已启用的手机/IM 双向渠道，支持回复「允许/拒绝」远程拍板
+      void channelBridgesRef?.broadcastApproval({
+        id,
+        botName: name,
+        capLabel,
+        description: String(req.description || req.command || ""),
+      }).catch(() => {});
       refreshInboxBadge();
       if (!mainWin || mainWin.isDestroyed() || !mainWin.isFocused()) {
         attention();
@@ -3777,7 +3819,8 @@ ipcMain.handle("bots:previews", () => {
 });
 ipcMain.handle("bots:draft", async (_e, text: string) => registry.draftFromText(text));
 ipcMain.handle("bots:create", async (_e, text: string, opts?: { name?: string; role?: string; persona?: string; systemPrompt?: string; avatar?: Bot["avatar"] }) => {
-  let bot = await registry.createBotFromText(text, { defaultProviderId: providers.getDefault()?.id });
+  const skipLlmParse = Boolean(opts?.name?.trim() && opts?.role?.trim());
+  let bot = await registry.createBotFromText(text, { defaultProviderId: providers.getDefault()?.id, skipLlmParse });
   const taken = new Set(store.listBots().filter((b) => b.id !== bot.id).map((b) => b.name));
   let name = opts?.name?.trim() || bot.name;
   for (let i = 2; taken.has(name); i++) name = `${(opts?.name?.trim() || bot.name)} ${i}`;
@@ -3827,7 +3870,7 @@ ipcMain.handle("bots:create", async (_e, text: string, opts?: { name?: string; r
   return { ...bot, welcomeSessionId };
 });
 ipcMain.handle("bots:update", (_e, id: string, patch: {
-  name?: string; role?: string; persona?: string; providerId?: string; model?: string | null; isMaster?: boolean; order?: number;
+  name?: string; role?: string; persona?: string; systemPrompt?: string | null; providerId?: string; model?: string | null; isMaster?: boolean; order?: number;
   pinned?: boolean; hidden?: boolean; section?: string | null; disabledSkills?: string[] | null;
   avatar?: Bot["avatar"]; reasoning?: Bot["reasoning"]; agentCwd?: string | null; dropAgentCwd?: string | null;
   agentCli?: Bot["agentCli"] | null; agentResume?: Bot["agentResume"] | null;
@@ -3855,6 +3898,10 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
   }
   if (patch.role !== undefined) next.role = patch.role.trim();
   if (patch.persona !== undefined) next.persona = patch.persona.trim();
+  if (patch.systemPrompt !== undefined) {
+    const sp = typeof patch.systemPrompt === "string" ? patch.systemPrompt.trim() : "";
+    next.systemPrompt = sp || buildSystemPrompt({ name: next.name, role: next.role, persona: next.persona });
+  }
   if (patch.providerId !== undefined) next.providerId = patch.providerId;
   if (patch.model !== undefined) {
     if (patch.model) next.model = patch.model;
@@ -4075,6 +4122,15 @@ ipcMain.handle("bots:pickTemplate", async () => {
 ipcMain.handle("bots:importTemplate", (_e, raw: unknown) => createFromTemplate(normalizeTemplate(raw), undefined, { onboard: true, untrusted: true }));
 
 ipcMain.handle("bots:delete", (_e, id: string) => {
+  // 级联清理群成员、例行任务、运行态与活体浏览器槽位，避免留下孤儿引用
+  for (const g of groups.list(id)) {
+    try { groups.leave(g.id, id); } catch { /* ignore */ }
+  }
+  for (const t of scheduler.list().filter((x) => x.botId === id)) {
+    try { scheduler.delete(t.id); } catch { /* ignore */ }
+  }
+  statuses.delete(id);
+  void browserPresence.stop(id).catch(() => {});
   registry.deleteBot(id);
   bus.unregister(id);
   petWins.get(id)?.close();
@@ -5765,6 +5821,7 @@ const extremeCtx = registerExtremeIpc({
   dlp: dlpGuard,
   dryRunStage,
   getRuntime: () => runtime,
+  getPipelines: () => eventPipelinesRef,
   dispatchIssue,
   getInspectorEvents: (sid) => runInspector.list(sid),
   getUsageSummary: () => usage.summary(),
@@ -5788,6 +5845,26 @@ channelBridgesRef = channelBridges;
 // 出站消息渠道桥 & 云端 LLM Prompt 全部走主链路 DLP 脱敏
 channelBridges.setOutboundScrubber((text) => dlpGuard.scrub(text).text);
 providers.setOutboundScrubber((text) => dlpGuard.scrub(text).text);
+// 手机端渠道远程审批闭环：在 Telegram/Slack/Discord/飞书/钉钉 回复「允许/拒绝」直接放行待拍板审批
+channelBridges.setRemoteConsentHandler((decision, shortId) => {
+  const metas = [...pendingConsentMeta.values()].sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+  if (metas.length === 0) return { ok: false, message: "当前没有待处理的审批请求" };
+  const target = shortId
+    ? metas.find((m) => m.id.toLowerCase().startsWith(shortId.toLowerCase()))
+    : metas[0];
+  if (!target) return { ok: true, message: `未找到编号为 ${shortId} 的待审批项（当前有 ${metas.length} 条待审批）` };
+  const fn = pendingConsent.get(target.id);
+  if (!fn) return { ok: true, message: "该审批项已处理或已过期" };
+  fn(decision);
+  sendUi("consent:resolved", { id: target.id, decision });
+  return {
+    ok: true,
+    message:
+      decision === "allow"
+        ? `✅ 已远程批准「${target.botName}」的 ${target.capLabel}，智能体继续执行！`
+        : `🛑 已远程拒绝「${target.botName}」的 ${target.capLabel}。`,
+  };
+});
 
 const { pipelines: eventPipelines } = registerIntegrationsAndPipelinesIpc({
   home,
@@ -5799,6 +5876,7 @@ const { pipelines: eventPipelines } = registerIntegrationsAndPipelinesIpc({
   runtime,
   channelBridges,
   sendUi,
+  notifyDesktop: async ({ title, body }) => { await deliverNotification({ title, body }); },
 });
 eventPipelinesRef = eventPipelines;
 

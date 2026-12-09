@@ -422,35 +422,69 @@ export function ExtremeGovernancePanel() {
 
 export function LocalMcpServerCard() {
   const pushToast = useAppStore((s) => s.pushToast);
-  const [st, setSt] = useState<{ running: boolean; enabled: boolean; port: number; endpoint: string; token: string; clientSnippet: string } | null>(null);
+  const [st, setSt] = useState<{
+    running: boolean;
+    enabled: boolean;
+    port: number;
+    endpoint: string;
+    token: string;
+    clientSnippet: string;
+    clientSnippets?: { cursor: string; claudeCode: string; antigravity: string; curl: string };
+    tools?: Array<{ name: string; description: string }>;
+    recentCalls?: Array<{ id: string; at: number; tool: string; ok: boolean; durationMs: number; summary: string; error?: string }>;
+  } | null>(null);
+  const [portInput, setPortInput] = useState("19742");
+  const [clientTab, setClientTab] = useState<"cursor" | "claudeCode" | "antigravity" | "curl">("cursor");
+  const [showCalls, setShowCalls] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const load = async () => {
     const r = await getBridge()?.extreme.localMcpStatus().catch(() => null);
-    if (r) setSt(r);
+    if (r) {
+      setSt(r);
+      setPortInput(String(r.port || 19742));
+    }
   };
   useEffect(() => {
     void load();
+    const unsub = getBridge()?.onAppChanged?.((what) => {
+      if (what === "localMcp") void load();
+    });
+    return () => { unsub?.(); };
   }, []);
 
   if (!st) return null;
 
+  const activeSnippet =
+    st.clientSnippets?.[clientTab] ?? st.clientSnippet;
+
   return (
     <div className="craft-card space-y-3 rounded-2xl p-4 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <div className="flex items-center gap-2 font-semibold text-[var(--fg-primary)]">
+          <div className="flex flex-wrap items-center gap-2 font-semibold text-[var(--fg-primary)]">
             <Plug className="h-4 w-4 text-[var(--accent)]" />
             <span>反向开放：Harness Bot 本地 MCP Server</span>
-            <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${st.running ? "bg-emerald-500/15 text-emerald-500" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
+            <span className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ${st.running ? "bg-emerald-500/15 text-emerald-400" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
               {st.running ? `运行中 · 127.0.0.1:${st.port}` : "未启动"}
             </span>
+            {st.tools?.length ? (
+              <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] text-[var(--fg-secondary)]">
+                {st.tools.length} 个开放工具
+              </span>
+            ) : null}
           </div>
-          <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
-            开启后，Cursor / Claude Code / Antigravity / Raycast 可通过标准 MCP 协议直接查看板、建任务单、向你的 Harness 编队派工（仅限本机回环 + Bearer Token 鉴权）。
+          <p className="mt-1 text-[11px] text-[var(--fg-muted)]">
+            开启后，Cursor / Claude Code / Antigravity / Codex 可通过标准 MCP (2025-03-26) 直接查看板、改状态、检索长期记忆、触发流水线与向编队派工（仅本机回环 + Bearer Token）。
           </p>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <input
+            value={portInput}
+            onChange={(e) => setPortInput(e.target.value.replace(/[^\d]/g, "").slice(0, 5))}
+            title="监听端口（1024-65535）"
+            className="w-20 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-[11px] outline-none focus:border-[var(--accent)]"
+          />
           <button
             type="button"
             onClick={async () => {
@@ -468,9 +502,11 @@ export function LocalMcpServerCard() {
           <button
             type="button"
             onClick={async () => {
-              const next = await getBridge()?.extreme.localMcpSetEnabled(!st.running);
+              const p = Number(portInput) || st.port || 19742;
+              const next = await getBridge()?.extreme.localMcpSetEnabled(!st.running, p);
               if (next) {
                 setSt(next);
+                setPortInput(String(next.port));
                 pushToast({
                   tone: "success",
                   title: next.running ? `本地 MCP Server 已启动（端口 ${next.port}）` : "本地 MCP Server 已停止",
@@ -478,7 +514,7 @@ export function LocalMcpServerCard() {
               }
             }}
             className={`cursor-pointer rounded-lg px-3 py-1 font-medium ${
-              st.running ? "bg-rose-600/15 text-rose-500 hover:bg-rose-600/25" : "bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)]"
+              st.running ? "bg-rose-600/15 text-rose-400 hover:bg-rose-600/25" : "btn-apex-primary"
             }`}
           >
             {st.running ? "停止服务" : "启动 MCP Server"}
@@ -486,25 +522,90 @@ export function LocalMcpServerCard() {
         </div>
       </div>
 
+      {/* 已开放工具一览 */}
+      {st.tools && st.tools.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {st.tools.map((t) => (
+            <span
+              key={t.name}
+              title={t.description}
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2 py-0.5 font-mono text-[10px] text-[var(--fg-secondary)]"
+            >
+              {t.name}
+            </span>
+          ))}
+        </div>
+      )}
+
       {st.running && (
-        <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-          <div className="flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
-            <span>客户端接入配置（粘贴到 Cursor / Claude Code MCP 设置）</span>
+        <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[10.5px]">
+              {([
+                ["cursor", "Cursor"],
+                ["claudeCode", "Claude Code CLI"],
+                ["antigravity", "Antigravity"],
+                ["curl", "cURL 实测"],
+              ] as const).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setClientTab(id)}
+                  className={`cursor-pointer rounded-md px-2 py-0.5 font-medium ${
+                    clientTab === id ? "bg-[var(--accent)] text-white" : "text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={async () => {
-                await getBridge()?.system.copy(st.clientSnippet);
+                await getBridge()?.system.copy(activeSnippet);
                 setCopied(true);
-                pushToast({ tone: "success", title: "已复制 MCP 客户端接入配置" });
+                pushToast({ tone: "success", title: "已复制接入配置" });
                 setTimeout(() => setCopied(false), 1600);
               }}
               className="inline-flex cursor-pointer items-center gap-1 rounded bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)]"
             >
               {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-              {copied ? "已复制" : "复制 JSON"}
+              {copied ? "已复制" : "一键复制"}
             </button>
           </div>
-          <pre className="max-h-36 overflow-auto font-mono text-[10.5px] text-[var(--fg-secondary)]">{st.clientSnippet}</pre>
+          <pre className="max-h-36 overflow-auto font-mono text-[10.5px] text-[var(--fg-secondary)]">{activeSnippet}</pre>
+        </div>
+      )}
+
+      {/* 最近外部 MCP 调用日志 */}
+      {(st.recentCalls?.length ?? 0) > 0 && (
+        <div className="border-t border-[var(--border-subtle)] pt-2">
+          <button
+            type="button"
+            onClick={() => setShowCalls((v) => !v)}
+            className="cursor-pointer text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--accent)]"
+          >
+            {showCalls ? "收起" : "查看"}最近外部调用日志（{st.recentCalls!.length} 条）
+          </button>
+          {showCalls && (
+            <div className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+              {st.recentCalls!.map((c) => (
+                <div
+                  key={c.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2.5 py-1 text-[10.5px]"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${c.ok ? "bg-emerald-400" : "bg-rose-400"}`} />
+                    <span className="font-mono font-medium text-[var(--fg-primary)]">{c.tool}</span>
+                    <span className="truncate text-[var(--fg-muted)]">{c.error || c.summary}</span>
+                  </div>
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">
+                    {c.durationMs}ms · {new Date(c.at).toLocaleTimeString()}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

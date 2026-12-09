@@ -5,6 +5,7 @@ import {
   computeConstellationLayout,
   resolveEmblemSpec,
   resolveLivingPulse,
+  resolveMasterBot,
   type OrgBotInput,
 } from "../app/renderer-v2/src/lib/orgTopology";
 
@@ -135,5 +136,20 @@ describe("orgTopology (Harness OS v5 M1)", () => {
         }
       }
     }
+  });
+
+  test("resolveMasterBot prefers architect/lead role over arbitrary first bot when isMaster is unset", () => {
+    const team: OrgBotInput[] = [
+      { id: "b1", name: "测", role: "通用助手", persona: "日常辅助" },
+      { id: "b2", name: "群", role: "通用助手", persona: "群聊辅助" },
+      { id: "b3", name: "架构主控", role: "技术负责人", persona: "架构统筹" },
+    ];
+    expect(resolveMasterBot(team)?.id).toBe("b3");
+    const clusters = buildDepartmentClusters(team, {}, []);
+    const layout = computeConstellationLayout(team, clusters, {}, [], {}, []);
+    const center = layout.nodes.find((n) => n.ring === 0);
+    expect(center?.id).toBe("b3");
+    // 外环协作池计数应与实际落在该扇区的外环成员数一致（2 名而非包含中枢的 3 名）
+    expect(layout.deptArcs[0]?.count).toBe(2);
   });
 });

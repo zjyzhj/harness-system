@@ -16,7 +16,7 @@ const api = {
     create: (text: string, opts?: { name?: string; role?: string; persona?: string; systemPrompt?: string; avatar?: { shape: string; color: string } }) => ipcRenderer.invoke("bots:create", text, opts),
     remove: (id: string) => ipcRenderer.invoke("bots:delete", id),
     update: (id: string, patch: {
-      name?: string; role?: string; persona?: string; providerId?: string; model?: string; isMaster?: boolean; order?: number;
+      name?: string; role?: string; persona?: string; systemPrompt?: string | null; providerId?: string; model?: string | null; isMaster?: boolean; order?: number;
       pinned?: boolean; hidden?: boolean; section?: string | null; disabledSkills?: string[] | null;
       avatar?: { shape: string; color: string }; reasoning?: string; agentCwd?: string | null; dropAgentCwd?: string | null;
       agentCli?: string | null; agentResume?: "auto" | "always" | "once" | null;
@@ -362,7 +362,11 @@ const api = {
     }>,
     add: (input: { name: string; kind: "profile" | "remote"; path?: string; url?: string; token?: string; color?: string }) =>
       ipcRenderer.invoke("places:add", input),
+    update: (id: string, patch: { name?: string; color?: string; url?: string; token?: string; path?: string }) =>
+      ipcRenderer.invoke("places:update", id, patch),
     remove: (id: string) => ipcRenderer.invoke("places:remove", id),
+    probe: (id: string) => ipcRenderer.invoke("places:probe", id) as Promise<{ ok: boolean; status?: number; latencyMs: number; detail?: string; error?: string }>,
+    pickDir: () => ipcRenderer.invoke("places:pickDir") as Promise<string | null>,
     switch: (id: string) => ipcRenderer.invoke("places:switch", id) as Promise<{
       ok: boolean; kind: string; message?: string; needsRelaunch?: boolean; path?: string | null; openUrl?: string | null;
     }>,
@@ -467,7 +471,15 @@ const api = {
   memory: {
     list: (botId: string) => ipcRenderer.invoke("memory:list", botId),
     add: (botId: string, entry: any) => ipcRenderer.invoke("memory:add", botId, entry),
+    update: (nsOrBotId: string, id: string, content: string, kind?: string) => ipcRenderer.invoke("memory:update", nsOrBotId, id, content, kind),
     remove: (botId: string, id: string) => ipcRenderer.invoke("memory:delete", botId, id),
+    autoDream: (nsOrBotId: string, opts?: { removeIds?: string[]; rewriteMemo?: boolean }) =>
+      ipcRenderer.invoke("memory:autoDream", nsOrBotId, opts) as Promise<{
+        merged: number;
+        conflicts: Array<{ aId: string; aContent: string; bId: string; bContent: string; reason: string }>;
+        remaining: number;
+        memoUpdated: boolean;
+      }>,
     import: (botId: string, payload: string | Array<{ kind?: string; content: string }>, opts?: { namespace?: string }) =>
       ipcRenderer.invoke("memory:import", botId, payload, opts),
     search: (botId: string, q: string) => ipcRenderer.invoke("memory:search", botId, q),
@@ -488,6 +500,7 @@ const api = {
     remove: (key: string) => ipcRenderer.invoke("skills:delete", key),
     forBot: (botId: string) => ipcRenderer.invoke("skills:forBot", botId),
     save: (input: any) => ipcRenderer.invoke("skills:save", input),
+    importFile: (rawMarkdown?: string, suggestedKey?: string) => ipcRenderer.invoke("skills:importFile", rawMarkdown, suggestedKey),
     templates: () => ipcRenderer.invoke("skills:templates"),
     installTemplate: (key: string, botId?: string) => ipcRenderer.invoke("skills:installTemplate", key, botId),
   },
@@ -540,6 +553,7 @@ const api = {
     frame: (botId?: string) => ipcRenderer.invoke("host:frame", botId) as Promise<{ ok: boolean; dataUrl?: string; label?: string; error?: string }>,
     takeover: (botId?: string) => ipcRenderer.invoke("host:takeover", botId),
     release: (opts?: { botId?: string; user?: boolean }) => ipcRenderer.invoke("host:release", opts),
+    forceRelease: () => ipcRenderer.invoke("host:forceRelease") as Promise<{ ok: boolean }>,
   },
   desktop: {
     status: (botId: string) => ipcRenderer.invoke("desktop:status", botId),
@@ -547,6 +561,11 @@ const api = {
     stop: (botId: string) => ipcRenderer.invoke("desktop:stop", botId),
     setPlacement: (botId: string, placement: "off" | "host" | "desktop-local" | "desktop-cloud") =>
       ipcRenderer.invoke("desktop:setPlacement", botId, placement),
+    engineStatus: () => ipcRenderer.invoke("desktop:engineStatus") as Promise<{
+      containerEngine: { engine: "docker" | "podman" | "none"; version?: string; error?: string };
+      hostLock: { kind: "bot" | "user"; botId?: string; label: string; since?: number } | null;
+      localStatuses: Record<string, { phase: string; containerId?: string; reason?: string }>;
+    }>,
   },
   call: {
     summary: (input: {
@@ -665,10 +684,14 @@ const api = {
       webhookUrl?: string;
       signSecret?: string;
       targetEmail?: string;
+      remoteApproval?: boolean;
     }) => ipcRenderer.invoke("channels:upsert", input),
     setEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke("channels:setEnabled", id, enabled),
     remove: (id: string) => ipcRenderer.invoke("channels:remove", id),
     test: (id: string, text?: string) => ipcRenderer.invoke("channels:test", id, text) as Promise<{ ok: boolean; error?: string }>,
+    startPairing: (id: string) => ipcRenderer.invoke("channels:startPairing", id) as Promise<{ active: boolean; expiresAt?: number; captured?: { chatId: string; senderName?: string; text?: string; at: number } }>,
+    stopPairing: (id: string) => ipcRenderer.invoke("channels:stopPairing", id),
+    pairingState: (id: string) => ipcRenderer.invoke("channels:pairingState", id) as Promise<{ active: boolean; expiresAt?: number; captured?: { chatId: string; senderName?: string; text?: string; at: number } }>,
   },
   integrations: {
     list: () =>
@@ -693,6 +716,7 @@ const api = {
             command: string;
             args: string[];
             pathArgIndex?: number;
+            pathArgKind?: "dir" | "file";
             pathArgLabel?: string;
             pathArgPlaceholder?: string;
           };
@@ -707,12 +731,13 @@ const api = {
           installed: boolean;
           enabled: boolean;
           ready: boolean;
-          status: "ready" | "needs_secret" | "disabled" | "not_installed" | "unsupported";
+          status: "ready" | "needs_secret" | "error" | "disabled" | "not_installed" | "unsupported";
           missingSecrets: string[];
           configuredSecrets: string[];
           mcpServerId?: string;
           mcpConnected?: boolean;
           mcpToolCount?: number;
+          mcpError?: string;
           currentPathArg?: string;
         }>;
         readyCount: number;
@@ -723,8 +748,8 @@ const api = {
     uninstall: (id: string) => ipcRenderer.invoke("integrations:uninstall", id) as Promise<{ ok: boolean; error?: string }>,
     toggleMacos: (moduleId: string, enabled: boolean) =>
       ipcRenderer.invoke("integrations:toggleMacos", moduleId, enabled) as Promise<{ ok: boolean; enabled: boolean }>,
-    saveSecrets: (id: string, kv: Record<string, string>) =>
-      ipcRenderer.invoke("integrations:saveSecrets", id, kv) as Promise<{ ok: boolean; error?: string }>,
+    saveSecrets: (id: string, kv: Record<string, string>, opts?: { pathArg?: string }) =>
+      ipcRenderer.invoke("integrations:saveSecrets", id, kv, opts) as Promise<{ ok: boolean; connected?: boolean; tools?: number; error?: string }>,
     test: (id: string) =>
       ipcRenderer.invoke("integrations:test", id) as Promise<{ ok: boolean; detail: string; latencyMs: number }>,
     runMacos: (moduleId: string, action: string, args?: Record<string, unknown>) =>
@@ -770,16 +795,25 @@ const api = {
     upsert: (input: any) => ipcRenderer.invoke("pipelines:upsert", input),
     setEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke("pipelines:setEnabled", id, enabled),
     remove: (id: string) => ipcRenderer.invoke("pipelines:remove", id),
-    runNow: (id: string, payload?: string) => ipcRenderer.invoke("pipelines:runNow", id, payload),
+    cancel: (id: string) => ipcRenderer.invoke("pipelines:cancel", id) as Promise<boolean>,
+    generateDraft: (prompt: string) => ipcRenderer.invoke("pipelines:generateDraft", prompt),
+    runNow: (id: string, payloadOrOpts?: string | { payload?: string; file?: string }) =>
+      ipcRenderer.invoke("pipelines:runNow", id, payloadOrOpts),
     pickDir: () => ipcRenderer.invoke("pipelines:pickDir") as Promise<string | null>,
+    pickFile: () => ipcRenderer.invoke("pipelines:pickFile") as Promise<string | null>,
   },
   kb: {
     list: (projectId?: string) => ipcRenderer.invoke("kb:list", projectId),
+    status: () => ipcRenderer.invoke("kb:status") as Promise<{ enabled: boolean; embedderId: string | null; vectorizedChunks: number; totalChunks: number }>,
     addFolder: (folderPath: string, opts?: { name?: string; projectId?: string }) => ipcRenderer.invoke("kb:addFolder", folderPath, opts),
+    addFile: (filePath: string, opts?: { name?: string; projectId?: string }) => ipcRenderer.invoke("kb:addFile", filePath, opts),
+    updateFolder: (id: string, patch: { name?: string; projectId?: string | null }) => ipcRenderer.invoke("kb:updateFolder", id, patch),
     removeFolder: (id: string) => ipcRenderer.invoke("kb:removeFolder", id),
     reindex: (id?: string) => ipcRenderer.invoke("kb:reindex", id),
     search: (query: string, opts?: { limit?: number; folderId?: string; projectId?: string }) => ipcRenderer.invoke("kb:search", query, opts),
     pickFolder: () => ipcRenderer.invoke("kb:pickFolder") as Promise<string | null>,
+    pickFiles: () => ipcRenderer.invoke("kb:pickFiles") as Promise<string[]>,
+    openFile: (filePath: string, revealOnly?: boolean) => ipcRenderer.invoke("kb:openFile", filePath, revealOnly) as Promise<boolean>,
   },
   issues: {
     list: (filter?: { status?: string; assigneeBotId?: string; parentId?: string }) => ipcRenderer.invoke("issues:list", filter),
@@ -835,7 +869,17 @@ const api = {
     evolvePromote: (id: string) => ipcRenderer.invoke("extreme:evolvePromote", id),
     evolveDismiss: (id: string) => ipcRenderer.invoke("extreme:evolveDismiss", id),
     exportTimeCapsule: (sessionId: string) => ipcRenderer.invoke("extreme:exportTimeCapsule", sessionId) as Promise<{ ok: boolean; path?: string; redactedSecretsCount?: number; error?: string }>,
-    localMcpStatus: () => ipcRenderer.invoke("extreme:localMcpStatus") as Promise<{ running: boolean; enabled: boolean; port: number; endpoint: string; token: string; clientSnippet: string }>,
+    localMcpStatus: () => ipcRenderer.invoke("extreme:localMcpStatus") as Promise<{
+      running: boolean;
+      enabled: boolean;
+      port: number;
+      endpoint: string;
+      token: string;
+      clientSnippet: string;
+      clientSnippets?: { cursor: string; claudeCode: string; antigravity: string; curl: string };
+      tools?: Array<{ name: string; description: string }>;
+      recentCalls?: Array<{ id: string; at: number; tool: string; ok: boolean; durationMs: number; summary: string; error?: string }>;
+    }>,
     localMcpSetEnabled: (enabled: boolean, port?: number) => ipcRenderer.invoke("extreme:localMcpSetEnabled", enabled, port),
     localMcpRotateToken: () => ipcRenderer.invoke("extreme:localMcpRotateToken"),
   },

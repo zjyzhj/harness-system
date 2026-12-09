@@ -211,25 +211,45 @@ export function MissionControl() {
         cachedTokensToday: todayCached,
       });
 
-      // 加载外部算力环境与连接应用节点，供神经星图外环可视化
+      // 加载外部算力环境、MCP 服务与渠道实时连接态，供神经星图外环可视化
       const extList: Array<{ id: string; kind: "env" | "channel"; label: string; sub?: string; color?: string }> = [];
-      const placesRes = await api.places?.list?.().catch(() => null);
+      const [placesRes, mcpServersRes, channelsRes, compRes] = await Promise.all([
+        api.places?.list?.().catch(() => null),
+        api.mcp?.serversAll?.().catch(() => []) as Promise<any[]>,
+        api.channels?.list?.().catch(() => []) as Promise<any[]>,
+        api.composio?.status?.().catch(() => null) as Promise<{ accounts?: Array<{ toolkit?: string; label?: string }> } | null>,
+      ]);
+      const connectedMcp = Array.isArray(mcpServersRes)
+        ? mcpServersRes.filter((s: any) => s?.connected || s?.enabled).length
+        : 0;
+      const totalMcp = Array.isArray(mcpServersRes) ? mcpServersRes.length : 0;
+      const enabledChannels = Array.isArray(channelsRes)
+        ? channelsRes.filter((c: any) => c?.enabled !== false).length
+        : 0;
       if (placesRes?.places?.length) {
         for (const p of placesRes.places.slice(0, 3)) {
+          const isRemote = p.kind === "remote";
           extList.push({
             id: `place-${p.id}`,
             kind: "env",
             label: p.name || "这台电脑",
-            sub: p.kind === "remote" ? "远程算力节点" : "本机环境",
+            sub: isRemote
+              ? `远程算力 · ${p.active === false ? "待机" : "在线"}`
+              : `本地算力 · 今日 ${todayCalls} 次调用`,
             color: p.color || "#0ea5e9",
           });
         }
       } else {
-        extList.push({ id: "env-mac", kind: "env", label: "这台电脑", sub: "Apple Silicon 本机", color: "#0ea5e9" });
+        extList.push({
+          id: "env-mac",
+          kind: "env",
+          label: "这台电脑",
+          sub: `本地算力 · 今日 ${todayCalls} 次调用`,
+          color: "#0ea5e9",
+        });
       }
-      const compRes = (await api.composio?.status?.().catch(() => null)) as { accounts?: Array<{ toolkit?: string; label?: string }> } | null;
       if (compRes?.accounts?.length) {
-        for (const acc of compRes.accounts.slice(0, 3)) {
+        for (const acc of compRes.accounts.slice(0, 2)) {
           extList.push({
             id: `comp-${acc.toolkit || acc.label}`,
             kind: "channel",
@@ -238,9 +258,18 @@ export function MissionControl() {
             color: "#8b5cf6",
           });
         }
-      } else {
-        extList.push({ id: "ch-mcp", kind: "channel", label: "MCP / 渠道", sub: "连接外部应用与群聊", color: "#8b5cf6" });
       }
+      const mcpChannelSummary = [
+        totalMcp > 0 ? `${connectedMcp}/${totalMcp} MCP` : "0 MCP",
+        `${enabledChannels} 渠道`,
+      ].join(" · ");
+      extList.push({
+        id: "ch-mcp",
+        kind: "channel",
+        label: "MCP / 渠道",
+        sub: totalMcp > 0 || enabledChannels > 0 ? mcpChannelSummary : "未配置 · 点击接入",
+        color: "#8b5cf6",
+      });
       setExternalNodes(extList);
     } catch { /* ignore */ }
   };
@@ -579,7 +608,13 @@ export function MissionControl() {
         </div>
       ) : activeTab === "studio" ? (
         <div className="relative flex min-h-0 flex-1 flex-col">
-          <IsometricGlassStudio externalNodes={externalNodes} />
+          <IsometricGlassStudio
+            externalNodes={externalNodes}
+            tokensToday={metrics.tokensToday}
+            callsToday={metrics.callsToday}
+            sparkValues={sparkValues}
+            fleetCheckpoints={fleetCheckpoints}
+          />
           <TeamOmnibar />
         </div>
       ) : activeTab === "fleet" ? (

@@ -53,6 +53,7 @@ interface IntegrationItem {
     command: string;
     args: string[];
     pathArgIndex?: number;
+    pathArgKind?: "dir" | "file";
     pathArgLabel?: string;
     pathArgPlaceholder?: string;
   };
@@ -66,12 +67,13 @@ interface IntegrationItem {
   installed: boolean;
   enabled: boolean;
   ready: boolean;
-  status: "ready" | "needs_secret" | "disabled" | "not_installed" | "unsupported";
+  status: "ready" | "needs_secret" | "error" | "disabled" | "not_installed" | "unsupported";
   missingSecrets: string[];
   configuredSecrets: string[];
   mcpServerId?: string;
   mcpConnected?: boolean;
   mcpToolCount?: number;
+  mcpError?: string;
   currentPathArg?: string;
 }
 
@@ -162,6 +164,7 @@ export function IntegrationsHub() {
   }, []);
 
   const readyCount = useMemo(() => items.filter((i) => i.ready).length, [items]);
+  const errorCount = useMemo(() => items.filter((i) => i.status === "error").length, [items]);
   const macosCount = useMemo(() => items.filter((i) => i.category === "macos_native" && i.ready).length, [items]);
 
   const filtered = useMemo(() => {
@@ -271,17 +274,27 @@ export function IntegrationsHub() {
     setBusyId(it.id);
     try {
       const kv = secretDrafts[it.id] || {};
+      const nextPath = pathDrafts[it.id] ?? it.currentPathArg;
       if (!it.installed && it.kind === "mcp") {
-        await api.integrations.install(it.id, { secrets: kv, pathArg: pathDrafts[it.id] ?? it.currentPathArg });
+        const res = await api.integrations.install(it.id, { secrets: kv, pathArg: nextPath });
+        pushToast({
+          tone: res?.connected ? "success" : res?.ok ? "warn" : "error",
+          title: res?.connected ? `${it.name} 已连通（${res.tools ?? 0} 个工具）` : `${it.name} 配置已写入`,
+          detail: res?.error,
+        });
       } else {
-        await api.integrations.saveSecrets(it.id, kv);
+        const res = await api.integrations.saveSecrets(it.id, kv, { pathArg: nextPath });
+        pushToast({
+          tone: res?.error ? "warn" : "success",
+          title: res?.error ? `${it.name} 已保存，但连接异常` : `${it.name} 密钥与路径已生效并热重载`,
+          detail: res?.error || (res?.tools !== undefined ? `在线工具 ${res.tools} 个` : undefined),
+        });
       }
-      pushToast({ tone: "success", title: `${it.name} 密钥已加密写入本机保险库并热重载` });
       setSecretDrafts((prev) => ({ ...prev, [it.id]: {} }));
       setExpandedId(null);
       await loadAll();
     } catch (e) {
-      pushToast({ tone: "error", title: "保存密钥失败", detail: formatError(e) });
+      pushToast({ tone: "error", title: "保存配置失败", detail: formatError(e) });
     } finally {
       setBusyId(null);
     }
@@ -380,6 +393,11 @@ export function IntegrationsHub() {
                 <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-500 dark:text-emerald-400">
                   {readyCount} 已就绪
                 </span>
+                {errorCount > 0 && (
+                  <span className="rounded-full bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] font-medium text-rose-400">
+                    {errorCount} 连接异常
+                  </span>
+                )}
                 <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--fg-secondary)]">
                   内置 {items.length} 款精选集成 · macOS 原生 {macosCount} 项可用
                 </span>
@@ -478,7 +496,11 @@ export function IntegrationsHub() {
                 <div
                   key={it.id}
                   className={`craft-card rounded-2xl p-3.5 transition-all ${
-                    it.ready ? "ring-1 ring-emerald-500/30" : ""
+                    it.ready
+                      ? "ring-1 ring-emerald-500/30"
+                      : it.status === "error"
+                        ? "ring-1 ring-rose-500/35"
+                        : ""
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -509,22 +531,26 @@ export function IntegrationsHub() {
                       className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                         it.status === "ready"
                           ? "bg-emerald-500/15 text-emerald-500 dark:text-emerald-400"
-                          : it.status === "needs_secret"
-                            ? "bg-amber-500/15 text-amber-500 dark:text-amber-400"
-                            : it.status === "disabled"
-                              ? "bg-slate-500/15 text-[var(--fg-muted)]"
-                              : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
+                          : it.status === "error"
+                            ? "bg-rose-500/15 text-rose-400"
+                            : it.status === "needs_secret"
+                              ? "bg-amber-500/15 text-amber-500 dark:text-amber-400"
+                              : it.status === "disabled"
+                                ? "bg-slate-500/15 text-[var(--fg-muted)]"
+                                : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
                       }`}
                     >
                       {it.status === "ready"
                         ? it.mcpConnected && it.mcpToolCount
                           ? `已连通 · ${it.mcpToolCount} 工具`
                           : "已就绪"
-                        : it.status === "needs_secret"
-                          ? `缺 ${it.missingSecrets.length} 个密钥`
-                          : it.status === "disabled"
-                            ? "已停用"
-                            : "未安装"}
+                        : it.status === "error"
+                          ? "连接异常"
+                          : it.status === "needs_secret"
+                            ? `缺 ${it.missingSecrets.length} 个密钥`
+                            : it.status === "disabled"
+                              ? "已停用"
+                              : "未安装"}
                     </span>
                   </div>
 
@@ -539,6 +565,13 @@ export function IntegrationsHub() {
                       </span>
                     ))}
                   </div>
+
+                  {/* MCP 连接异常实时诊断条 */}
+                  {it.status === "error" && it.mcpError && !testRes && (
+                    <div className="mt-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+                      <div className="line-clamp-2 whitespace-pre-wrap font-mono text-[10.5px]">{it.mcpError}</div>
+                    </div>
+                  )}
 
                   {/* 实测反馈条 */}
                   {testRes && (
@@ -571,13 +604,16 @@ export function IntegrationsHub() {
                             <button
                               type="button"
                               onClick={async () => {
-                                const dir = await getBridge()?.pipelines?.pickDir?.();
-                                if (dir) setPathDrafts((p) => ({ ...p, [it.id]: dir }));
+                                const isFile = it.mcp?.pathArgKind === "file" || it.id === "mcp-sqlite";
+                                const picked = isFile
+                                  ? await getBridge()?.pipelines?.pickFile?.()
+                                  : await getBridge()?.pipelines?.pickDir?.();
+                                if (picked) setPathDrafts((p) => ({ ...p, [it.id]: picked }));
                               }}
                               className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] text-[var(--fg-primary)]"
                             >
                               <FolderOpen className="h-3.5 w-3.5" />
-                              选目录
+                              {it.mcp?.pathArgKind === "file" || it.id === "mcp-sqlite" ? "选文件" : "选目录"}
                             </button>
                           </div>
                         </div>
@@ -688,6 +724,16 @@ export function IntegrationsHub() {
                         >
                           {isBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
                           实测连通
+                        </button>
+                      )}
+                      {it.installed && it.kind === "mcp" && (
+                        <button
+                          type="button"
+                          onClick={() => setSpace("capabilities", "mcp")}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2 py-1 text-[11px] text-[var(--fg-muted)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        >
+                          <Plug className="h-3 w-3" />
+                          调试工具
                         </button>
                       )}
                     </div>

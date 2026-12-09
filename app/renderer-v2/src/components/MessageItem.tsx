@@ -1238,6 +1238,319 @@ export function MessageBlocksView({
   );
 }
 
+type DelegatePhase = "sent" | "replied" | "failed" | "cancelled";
+
+export function isDelegateEventMsg(msg: ChatMsg): boolean {
+  if (msg.meta?.delegate && typeof msg.meta.delegate === "object") return true;
+  if (msg.role === "system" || msg.kind === "event" || msg.from === "system") {
+    const raw = Array.isArray(msg.content)
+      ? msg.content.filter((b: any) => b?.type === "text").map((b: any) => String(b.text ?? "")).join("\n")
+      : String(msg.content ?? "");
+    if (/^已(?:直接)?交给\s+\S+/.test(raw.trim())) return true;
+  }
+  return false;
+}
+
+function extractMsgPlainText(msg: ChatMsg): string {
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((b: any) => b?.type === "text")
+      .map((b: any) => String(b.text ?? ""))
+      .join("\n")
+      .trim();
+  }
+  return String(msg.content ?? "").trim();
+}
+
+function parseDelegateRow(msg: ChatMsg): {
+  to: string;
+  phase: DelegatePhase;
+  duration: string;
+  detail: string;
+  outOfGroup: boolean;
+  timeLabel: string;
+} {
+  const raw = extractMsgPlainText(msg);
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const d = msg.meta?.delegate as
+    | { to?: string; phase?: DelegatePhase; stages?: Array<{ phase?: DelegatePhase; text?: string; at?: number }> }
+    | undefined;
+
+  let to = String(d?.to || "").trim();
+  if (!to && lines[0]) {
+    const m = lines[0].match(/^已(?:直接)?交给\s+([^\s：:]+)/);
+    if (m) to = m[1];
+  }
+  if (!to) to = "智能体";
+
+  const lastStage = d?.stages?.length ? d.stages[d.stages.length - 1] : undefined;
+  const lastLine = String(lastStage?.text || lines[lines.length - 1] || "").trim();
+  const outOfGroup = raw.includes("不在这个群里");
+
+  let phase: DelegatePhase = d?.phase || "sent";
+  if (!d?.phase) {
+    if (/失败|超时/.test(lastLine)) phase = "failed";
+    else if (/已取消/.test(lastLine)) phase = "cancelled";
+    else if (/回复了/.test(lastLine)) phase = "replied";
+  }
+
+  const durMatch = lastLine.match(/[（(](\d+(?:\.\d+)?(?:ms|s|m))[）)]/);
+  const duration = durMatch ? durMatch[1] : "";
+
+  let detail = "";
+  if (phase === "failed") {
+    const stripped = lastLine
+      .replace(new RegExp(`^${to.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*`), "")
+      .replace(/^失败[：:]\s*/, "")
+      .trim();
+    detail = stripped || "调用失败";
+  } else if (phase === "cancelled") {
+    detail = "已取消";
+  }
+
+  return {
+    to,
+    phase,
+    duration,
+    detail,
+    outOfGroup,
+    timeLabel: formatMsgTime(msg.createdAt),
+  };
+}
+
+export interface DelegateTrailItemEntry {
+  idx: number;
+  msg: ChatMsg;
+  searchState: "none" | "match" | "active";
+  highlightQuery?: string;
+}
+
+export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
+  items,
+  botColorByName,
+}: {
+  items: DelegateTrailItemEntry[];
+  botColorByName?: Map<string, string>;
+}) {
+  const pushToast = useAppStore((s) => s.pushToast);
+  const parsed = useMemo(() => items.map((it) => ({ ...it, info: parseDelegateRow(it.msg) })), [items]);
+  const hasSearchMatch = parsed.some((x) => x.searchState !== "none");
+  const hasRunning = parsed.some((x) => x.info.phase === "sent");
+  const [collapsed, setCollapsed] = useState(false);
+  const [expandedErrIdx, setExpandedErrIdx] = useState<Record<number, boolean>>({});
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+
+  const isExpanded = !collapsed || hasSearchMatch || hasRunning;
+
+  const counts = useMemo(() => {
+    let ok = 0;
+    let failed = 0;
+    let running = 0;
+    let cancelled = 0;
+    for (const x of parsed) {
+      if (x.info.phase === "replied") ok++;
+      else if (x.info.phase === "failed") failed++;
+      else if (x.info.phase === "cancelled") cancelled++;
+      else running++;
+    }
+    return { ok, failed, running, cancelled };
+  }, [parsed]);
+
+  const firstTime = parsed[0]?.info.timeLabel || "";
+  const lastTime = parsed[parsed.length - 1]?.info.timeLabel || "";
+  const timeRange = firstTime && lastTime && firstTime !== lastTime ? `${firstTime}–${lastTime}` : firstTime;
+
+  const copyErr = async (idx: number, text: string) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch {
+      await getBridge()?.system.copy(text);
+    }
+    setCopiedIdx(idx);
+    pushToast({ tone: "success", title: "已复制错误详情" });
+    setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1500);
+  };
+
+  const renderRow = (entry: (typeof parsed)[number], standalone: boolean) => {
+    const { idx, info, searchState, highlightQuery } = entry;
+    const isFailed = info.phase === "failed";
+    const isErrOpen = Boolean(expandedErrIdx[idx]) || (isFailed && searchState !== "none");
+    const ring =
+      searchState === "active"
+        ? "msg-search-active"
+        : searchState === "match"
+        ? "ring-1 ring-inset ring-[var(--accent)]/60"
+        : "";
+    const botColor = botColorByName?.get(info.to);
+
+    const statusIcon =
+      info.phase === "replied" ? (
+        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />
+      ) : info.phase === "failed" ? (
+        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500 dark:text-rose-400" />
+      ) : info.phase === "cancelled" ? (
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
+      ) : (
+        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+      );
+
+    const statusText =
+      info.phase === "replied"
+        ? "已回复"
+        : info.phase === "failed"
+        ? "失败"
+        : info.phase === "cancelled"
+        ? "已取消"
+        : "处理中…";
+
+    return (
+      <div
+        key={entry.msg.id ?? idx}
+        id={`chat-msg-${idx}`}
+        className={`${standalone ? "px-3.5 py-2" : "px-3.5 py-2"} transition-colors ${
+          isFailed ? "bg-rose-500/[0.04]" : ""
+        } ${ring}`}
+      >
+        <div
+          onClick={isFailed && info.detail ? () => setExpandedErrIdx((p) => ({ ...p, [idx]: !p[idx] })) : undefined}
+          className={`flex items-center gap-2.5 text-xs ${isFailed && info.detail ? "cursor-pointer select-none" : ""}`}
+        >
+          {statusIcon}
+          {standalone && (
+            <span className="shrink-0 text-[11px] text-[var(--fg-muted)]">委派</span>
+          )}
+          <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-[var(--fg-primary)]">
+            {botColor && (
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: botColor }}
+              />
+            )}
+            <HighlightedPlainText text={info.to} query={highlightQuery} />
+          </span>
+          {info.outOfGroup && (
+            <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--fg-muted)]">
+              群外
+            </span>
+          )}
+          <span
+            className={`shrink-0 text-[11px] ${
+              isFailed
+                ? "font-medium text-rose-600 dark:text-rose-400"
+                : info.phase === "cancelled"
+                ? "text-amber-600 dark:text-amber-400"
+                : info.phase === "sent"
+                ? "text-[var(--accent)]"
+                : "text-[var(--fg-muted)]"
+            }`}
+          >
+            {statusText}
+          </span>
+          {isFailed && info.detail && (
+            <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-rose-600/85 dark:text-rose-300/85">
+              <HighlightedPlainText text={info.detail} query={highlightQuery} />
+            </span>
+          )}
+          <div className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[10.5px] tabular-nums">
+            {info.duration && (
+              <span className="rounded-md bg-[var(--bg-elevated)]/85 px-1.5 py-0.5 text-[var(--fg-secondary)]">
+                {info.duration}
+              </span>
+            )}
+            {isFailed && info.detail && (
+              <span className="inline-flex items-center text-[var(--fg-muted)]">
+                {isErrOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+              </span>
+            )}
+            {info.timeLabel && <span className="text-[var(--fg-muted)]/75">{info.timeLabel}</span>}
+          </div>
+        </div>
+
+        {isFailed && info.detail && isErrOpen && (
+          <div className="mt-2 flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/[0.06] px-2.5 py-2">
+            <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-rose-700 dark:text-rose-300">
+              <HighlightedPlainText text={info.detail} query={highlightQuery} />
+            </pre>
+            <button
+              type="button"
+              onClick={() => void copyErr(idx, info.detail)}
+              title="复制错误详情"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-rose-500/25 bg-[var(--bg-surface)] px-1.5 py-1 text-[10px] text-rose-600 transition-colors hover:bg-rose-500/15 dark:text-rose-300"
+            >
+              {copiedIdx === idx ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+              <span>{copiedIdx === idx ? "已复制" : "复制"}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  if (parsed.length === 1) {
+    const single = parsed[0];
+    const isFailed = single.info.phase === "failed";
+    return (
+      <div className="flex justify-center py-0.5">
+        <div
+          className={`w-full max-w-2xl overflow-hidden rounded-xl border bg-[var(--bg-surface)]/85 ${
+            isFailed ? "border-rose-500/30" : "border-[var(--border-subtle)]"
+          }`}
+        >
+          {renderRow(single, true)}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex justify-center py-1">
+      <div className="w-full max-w-2xl overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80">
+        <button
+          type="button"
+          onClick={() => setCollapsed((v) => !v)}
+          className="flex w-full cursor-pointer items-center justify-between gap-2 bg-[var(--bg-elevated)]/45 px-3.5 py-2 text-left text-xs transition-colors hover:bg-[var(--bg-elevated)]/70"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+            <span className="font-medium text-[var(--fg-primary)]">协作委派</span>
+            <span className="font-mono text-[10.5px] text-[var(--fg-muted)] tabular-nums">{parsed.length} 项</span>
+            {counts.ok > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                {counts.ok} 完成
+              </span>
+            )}
+            {counts.failed > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/12 px-2 py-0.5 text-[10.5px] font-medium text-rose-600 dark:text-rose-400">
+                {counts.failed} 失败
+              </span>
+            )}
+            {counts.running > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent)]">
+                {counts.running} 进行中
+              </span>
+            )}
+            {counts.cancelled > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 text-[10.5px] font-medium text-amber-600 dark:text-amber-400">
+                {counts.cancelled} 取消
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-2 text-[var(--fg-muted)]">
+            {timeRange && <span className="font-mono text-[10.5px] opacity-75 tabular-nums">{timeRange}</span>}
+            {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          </div>
+        </button>
+
+        {isExpanded && (
+          <div className="divide-y divide-[var(--border-subtle)]/55 border-t border-[var(--border-subtle)]/70">
+            {parsed.map((entry) => renderRow(entry, false))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
 export const MessageItem = React.memo(function MessageItem({
   msg,
   onAppRef,
@@ -1319,36 +1632,64 @@ export const MessageItem = React.memo(function MessageItem({
       ? "ring-1 ring-[var(--accent)]/60"
       : "";
 
-  // 系统事件消息（role === "system" / kind === "event" / from === "system"）统一居中轻量通知条
+  // 系统事件消息（role === "system" / kind === "event" / from === "system"）统一居中轻量卡片
   if (isSystem) {
+    if (isDelegateEventMsg(msg)) {
+      const idxMatch = domId?.match(/(\d+)$/);
+      const parsedIdx = idxMatch ? Number(idxMatch[1]) : 0;
+      return (
+        <DelegateTrailGroup
+          items={[{ idx: parsedIdx, msg, searchState, highlightQuery }]}
+        />
+      );
+    }
+    const textBody = joinedText || "系统通知";
+    const isMultiline = textBody.includes("\n") || textBody.length > 64;
+    const isErrorTone = /失败|错误|异常|超时|Error:/i.test(textBody);
     return (
       <div id={domId} className="flex justify-center py-1">
         <div
-          className={`inline-flex max-w-[90%] flex-wrap items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs text-[var(--fg-muted)] ${searchRingClass}`}
+          className={`flex max-w-2xl gap-2.5 rounded-xl border px-3.5 py-2 text-xs ${
+            isMultiline ? "w-full items-start" : "inline-flex items-center"
+          } ${
+            isErrorTone
+              ? "border-rose-500/30 bg-rose-500/[0.06] text-rose-700 dark:text-rose-300"
+              : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 text-[var(--fg-secondary)]"
+          } ${searchRingClass}`}
         >
-          <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-          <span className="whitespace-pre-wrap break-words leading-relaxed">
-            <HighlightedPlainText text={joinedText || "系统通知"} query={highlightQuery} />
+          {isErrorTone ? (
+            <AlertCircle className={`h-3.5 w-3.5 shrink-0 text-rose-500 dark:text-rose-400 ${isMultiline ? "mt-0.5" : ""}`} />
+          ) : (
+            <Info className={`h-3.5 w-3.5 shrink-0 text-[var(--accent)] ${isMultiline ? "mt-0.5" : ""}`} />
+          )}
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-words leading-relaxed">
+            <HighlightedPlainText text={textBody} query={highlightQuery} />
           </span>
-          {msg.meta?.runSessionId && (
-            <button
-              type="button"
-              onClick={() => void selectSession(String(msg.meta!.runSessionId))}
-              className="cursor-pointer font-medium text-[var(--accent)] hover:underline"
-            >
-              查看运行
-            </button>
-          )}
-          {msg.meta?.returnTo && (
-            <button
-              type="button"
-              onClick={() => void selectSession(String(msg.meta!.returnTo))}
-              className="cursor-pointer font-medium text-[var(--accent)] hover:underline"
-            >
-              回到结果
-            </button>
-          )}
-          {timeLabel && <span className="shrink-0 font-mono text-[10px] opacity-70 tabular-nums">{timeLabel}</span>}
+          <div className={`flex shrink-0 items-center gap-2 ${isMultiline ? "mt-0.5" : ""}`}>
+            {msg.meta?.runSessionId && (
+              <button
+                type="button"
+                onClick={() => void selectSession(String(msg.meta!.runSessionId))}
+                className="cursor-pointer whitespace-nowrap font-medium text-[var(--accent)] hover:underline"
+              >
+                查看运行
+              </button>
+            )}
+            {msg.meta?.returnTo && (
+              <button
+                type="button"
+                onClick={() => void selectSession(String(msg.meta!.returnTo))}
+                className="cursor-pointer whitespace-nowrap font-medium text-[var(--accent)] hover:underline"
+              >
+                回到结果
+              </button>
+            )}
+            {timeLabel && (
+              <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)] opacity-75 tabular-nums">
+                {timeLabel}
+              </span>
+            )}
+          </div>
         </div>
       </div>
     );

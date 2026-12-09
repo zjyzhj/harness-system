@@ -2,7 +2,7 @@
  * 外部消息渠道桥接 + 文件改动快照 + 任务进度面板 + 上下文压缩 + 本地知识库 IPC
  * 从 app/main.ts 拆出，独立维护。
  */
-import { app, dialog, ipcMain, type BrowserWindow } from "electron";
+import { app, dialog, ipcMain, shell, type BrowserWindow } from "electron";
 import { realpathSync } from "node:fs";
 import { ChannelBridgeManager, type ChannelKind } from "../../core/channel-bridge";
 import type { FileCheckpointStore } from "../../core/file-checkpoint";
@@ -88,12 +88,20 @@ export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
         webhookUrl?: string;
         signSecret?: string;
         targetEmail?: string;
+        remoteApproval?: boolean;
       },
     ) => channelBridges.upsert(input),
   );
   ipcMain.handle("channels:setEnabled", (_e, id: string, enabled: boolean) => channelBridges.setEnabled(String(id || ""), !!enabled));
   ipcMain.handle("channels:remove", (_e, id: string) => channelBridges.remove(String(id || "")));
   ipcMain.handle("channels:test", (_e, id: string, text?: string) => channelBridges.testSend(String(id || ""), text));
+  ipcMain.handle("channels:startPairing", (_e, id: string) => channelBridges.startPairing(String(id || "")));
+  ipcMain.handle("channels:stopPairing", (_e, id: string) => {
+    channelBridges.stopPairing(String(id || ""));
+    return { ok: true };
+  });
+  ipcMain.handle("channels:pairingState", (_e, id: string) => channelBridges.getPairingState(String(id || "")));
+  channelBridges.setOnStateChange(() => sendUi("app:changed", "channels"));
 
   // ---- 上下文占用统计 & /compact 一键压缩 ----
   ipcMain.handle("sessions:contextStats", (_e, sessionId: string) => {
@@ -132,24 +140,54 @@ export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
     return r;
   });
 
-  // ---- 本地文件夹知识库 RAG（支持自动监听文件变更并增量重索引） ----
+  // ---- 本地知识库 RAG v2（支持文件夹 + 单文件、PDFKit 提取、项目绑定与 BM25+语义混合检索） ----
   knowledgeBase.startWatching(() => sendUi("app:changed", "kb"));
   app.on("before-quit", () => knowledgeBase.dispose());
   ipcMain.handle("kb:list", (_e, projectId?: string) => knowledgeBase.listFolders(projectId ? String(projectId) : undefined));
+  ipcMain.handle("kb:status", () => knowledgeBase.semanticStatus());
   ipcMain.handle("kb:addFolder", (_e, folderPath: string, opts?: { name?: string; projectId?: string }) => {
     const folder = knowledgeBase.addFolder(String(folderPath || ""), opts);
     knowledgeBase.watchFolder(folder.id, () => sendUi("app:changed", "kb"));
     return folder;
   });
+  ipcMain.handle("kb:addFile", (_e, filePath: string, opts?: { name?: string; projectId?: string }) => {
+    const item = knowledgeBase.addFile(String(filePath || ""), opts);
+    knowledgeBase.watchFolder(item.id, () => sendUi("app:changed", "kb"));
+    return item;
+  });
+  ipcMain.handle("kb:updateFolder", (_e, id: string, patch: { name?: string; projectId?: string | null }) =>
+    knowledgeBase.updateFolder(String(id || ""), patch || {}));
   ipcMain.handle("kb:removeFolder", (_e, id: string) => knowledgeBase.removeFolder(String(id || "")));
   ipcMain.handle("kb:reindex", (_e, id?: string) => (id ? knowledgeBase.reindexFolder(String(id)) : knowledgeBase.reindexAll()));
   ipcMain.handle("kb:search", (_e, query: string, opts?: { limit?: number; folderId?: string; projectId?: string }) =>
-    knowledgeBase.search(String(query || ""), opts));
+    knowledgeBase.searchHybrid(String(query || ""), opts));
   ipcMain.handle("kb:pickFolder", async () => {
     const mainWin = getMainWin();
     const r = await dialog.showOpenDialog(mainWin!, { title: "选择要索引的本地知识库文件夹", properties: ["openDirectory"] });
     if (r.canceled || !r.filePaths[0]) return null;
     try { return realpathSync(r.filePaths[0]); } catch { return r.filePaths[0]; }
+  });
+  ipcMain.handle("kb:pickFiles", async () => {
+    const mainWin = getMainWin();
+    const r = await dialog.showOpenDialog(mainWin!, {
+      title: "选择要加入知识库的文档或代码文件",
+      properties: ["openFile", "multiSelections"],
+      filters: [
+        { name: "文档与代码", extensions: ["pdf", "docx", "doc", "rtf", "odt", "md", "markdown", "txt", "csv", "json", "yaml", "yml", "ts", "tsx", "js", "py", "go", "rs", "java", "swift", "sql", "html"] },
+      ],
+    });
+    if (r.canceled || !r.filePaths.length) return [];
+    return r.filePaths.map((p) => { try { return realpathSync(p); } catch { return p; } });
+  });
+  ipcMain.handle("kb:openFile", async (_e, filePath: string, revealOnly?: boolean) => {
+    const p = String(filePath || "").trim();
+    if (!p) return false;
+    if (revealOnly) {
+      shell.showItemInFolder(p);
+      return true;
+    }
+    const err = await shell.openPath(p);
+    return !err;
   });
 
   return { channelBridges };

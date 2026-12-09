@@ -20,6 +20,7 @@ import {
   Wallet,
   Layers,
   Upload,
+  AtSign,
 } from "lucide-react";
 import { useAppStore, type BotItem, type CheckpointItem } from "../../store/appStore";
 import { BotEmblem } from "../BotEmblem";
@@ -35,6 +36,7 @@ import {
 } from "../../lib/orgTopology";
 import { computeEngineeringOverlays } from "../../lib/fleetTelemetry";
 import { useLiveFleetScreens } from "../../lib/useLiveFleetScreens";
+import { triggerOmnibarMention, useProviderModels } from "../../lib/useProviderModels";
 import { getBridge } from "../../lib/bridge";
 import { playSound } from "../../lib/soundscape";
 
@@ -113,6 +115,7 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
   const [cardAnchors, setCardAnchors] = useState<Record<string, { x: number; y: number }>>({});
 
   const fleetScreens = useLiveFleetScreens(showScreens);
+  const { resolveBotModel } = useProviderModels();
 
   const clusters = useMemo(() => {
     const base = buildDepartmentClusters(bots, botStatuses, consents);
@@ -348,17 +351,19 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
     playSound("dispatch", soundEnabled);
   };
 
-  const renderBotCard = (bot: BotItem) => {
+  const renderBotCard = (bot: BotItem, isDeptLead = false) => {
     const pulse = resolveLivingPulse(bot.id, botStatuses, consents, b2bRelays);
     const spec = resolveEmblemSpec(bot);
     const meta = PULSE_META[pulse];
     const isHighlighted = highlightBotIds.size > 0 && highlightBotIds.has(bot.id);
     const isDimmed = highlightBotIds.size > 0 && !highlightBotIds.has(bot.id);
-    const modelLabel = bot.model?.trim() || "默认路由模型";
+    const modelLabel = resolveBotModel(bot, { compact: true });
     const screen = fleetScreens[bot.id];
     const botConsent = consents.find((c) => c.botId === bot.id);
     const eng = engOverlays[bot.id];
     const isFileHover = fileDropTargetId === bot.id;
+    const status = botStatuses[bot.id];
+    const botIssueCount = issues.filter((iss) => iss.assigneeBotId === bot.id).length;
 
     return (
       <div
@@ -424,18 +429,40 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
           <BotEmblem bot={bot} size="md" pulse={pulse} />
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1">
-              <span className="truncate text-[13.5px] font-semibold text-[var(--fg-primary)]">{bot.name}</span>
-              <button
-                type="button"
-                aria-label={`配置 ${bot.name}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setEditingBotId(bot.id);
-                }}
-                className="cursor-pointer rounded-md p-1 text-[var(--fg-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] group-hover:opacity-100"
-              >
-                <Settings2 className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-[13.5px] font-semibold text-[var(--fg-primary)]">{bot.name}</span>
+                {isDeptLead && (
+                  <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[9.5px] font-semibold text-[var(--accent)]">
+                    主管
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                <button
+                  type="button"
+                  aria-label={`@${bot.name} 填入指挥舱`}
+                  title={`@${bot.name} 填入下方指挥舱`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    playSound("tick", soundEnabled);
+                    triggerOmnibarMention(bot.name);
+                  }}
+                  className="cursor-pointer rounded-md p-1 text-[var(--fg-muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                >
+                  <AtSign className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`配置 ${bot.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setEditingBotId(bot.id);
+                  }}
+                  className="cursor-pointer rounded-md p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
             <p className="mt-0.5 line-clamp-1 text-[11.5px] text-[var(--fg-muted)]">
               {bot.role || bot.persona || "通用协作智能体"}
@@ -454,7 +481,19 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
             }}
             className="mt-2.5 text-left"
           >
-            <HoloMiniScreen bot={bot} screen={screen} pulse={pulse} size="sm" />
+            <HoloMiniScreen
+              bot={bot}
+              screen={screen}
+              pulse={pulse}
+              size="sm"
+              modelLabel={modelLabel}
+              lastRunAt={status?.lastRunAt}
+              currentTask={status?.currentTask}
+              branch={eng?.branch}
+              diffAdded={eng?.added}
+              diffRemoved={eng?.removed}
+              issueCount={botIssueCount}
+            />
           </div>
         )}
 
@@ -711,19 +750,21 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
                     d={d}
                     fill="none"
                     stroke="url(#org-fiber-grad)"
-                    strokeOpacity={isFocus ? 0.85 : 0.34}
+                    strokeOpacity={isFocus ? 0.88 : 0.36}
                     strokeWidth={isFocus ? 2.2 : 1.35}
                     strokeDasharray={isFocus ? "6 6" : "4 7"}
                     className={isFocus ? "holo-flow-stroke" : ""}
                   />
-                  <circle r={isFocus ? "3.4" : "2.2"} fill={ed.live ? "#a78bfa" : "#38bdf8"} opacity={isFocus ? 0.95 : 0.72}>
-                    <animateMotion
-                      dur={ed.live ? "1.5s" : isFocus ? "2.2s" : `${4.5 + (idx % 4) * 0.7}s`}
-                      begin={`${(idx * 0.45).toFixed(2)}s`}
-                      repeatCount="indefinite"
-                      path={d}
-                    />
-                  </circle>
+                  {isFocus && (
+                    <circle r="3.4" fill={ed.live ? "#a78bfa" : "#38bdf8"} opacity="0.95">
+                      <animateMotion
+                        dur={ed.live ? "1.5s" : `${2.2 + (idx % 3) * 0.4}s`}
+                        begin={`${(idx * 0.35).toFixed(2)}s`}
+                        repeatCount="indefinite"
+                        path={d}
+                      />
+                    </circle>
+                  )}
                 </g>
               );
             })}
@@ -750,8 +791,15 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
         ) : (
           <div className="flex flex-wrap items-start justify-center gap-6">
             {clusters.map((dept) => {
-              const lead = dept.leadBotId ? dept.bots.find((b) => b.id === dept.leadBotId) : undefined;
-              const subordinates = lead ? dept.bots.filter((b) => b.id !== lead.id) : dept.bots;
+              const rawLead = dept.leadBotId ? dept.bots.find((b) => b.id === dept.leadBotId) : undefined;
+              const explicitLead =
+                rawLead &&
+                (rawLead.isMaster ||
+                  rawLead.chiefOfStaff ||
+                  /总控|主控|架构|主管|总监|负责人|lead|chief/i.test(`${rawLead.name} ${rawLead.role}`))
+                  ? rawLead
+                  : undefined;
+              const subordinates = explicitLead ? dept.bots.filter((b) => b.id !== explicitLead.id) : dept.bots;
               const isDropTarget = dropDeptId === dept.id;
               const isRenaming = renamingDept?.from === dept.name;
 
@@ -827,6 +875,19 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
                     </div>
 
                     <div data-dept-menu="true" className="relative flex items-center gap-1">
+                      {!dept.isDefaultUnassigned && dept.bots.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playSound("tick", soundEnabled);
+                            triggerOmnibarMention(dept.name);
+                          }}
+                          title={`在下方指挥舱 @${dept.name} 派发部门任务`}
+                          className="cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                        >
+                          <AtSign className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onQuickCreateBot(dept.isDefaultUnassigned ? undefined : dept.name)}
@@ -902,9 +963,9 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
                     >
                       {dept.bots.map((m) => renderBotCard(m))}
                     </div>
-                  ) : lead && subordinates.length > 0 ? (
+                  ) : explicitLead && subordinates.length > 0 ? (
                     <div className="flex items-start gap-4">
-                      <div className="shrink-0">{renderBotCard(lead)}</div>
+                      <div className="shrink-0">{renderBotCard(explicitLead, true)}</div>
                       <div className="flex flex-col items-center justify-center pt-10 text-[var(--fg-muted)]/60">
                         <div className="h-px w-6 bg-gradient-to-r from-[var(--border-strong)] to-[var(--accent)]" />
                         <ArrowRight className="-mt-[7px] ml-4 h-3.5 w-3.5 text-[var(--accent)]" />
@@ -914,7 +975,15 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
                       </div>
                     </div>
                   ) : (
-                    <div className={dept.bots.length >= 3 ? "grid grid-cols-2 gap-3" : "flex flex-col gap-3"}>
+                    <div
+                      className={`grid gap-3 ${
+                        dept.bots.length >= 5
+                          ? "grid-cols-3"
+                          : dept.bots.length >= 2
+                            ? "grid-cols-2"
+                            : "grid-cols-1"
+                      }`}
+                    >
                       {dept.bots.map((m) => renderBotCard(m))}
                     </div>
                   )}

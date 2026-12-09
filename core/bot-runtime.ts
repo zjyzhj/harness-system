@@ -208,7 +208,9 @@ export class BotRuntime {
     }
     const bound = this.deps.providers.get(bot.providerId);
     let provider = bound || this.deps.providers.getDefault();
-    let baseModel = bound ? bot.model : undefined;
+    // 仅当 bot 绑定的 providerId 已失效并被迫回退其他供应商时才丢弃旧 bot.model；
+    // 若用户显式选择「跟随默认供应商」（providerId 为空）并单独指定了 model，则保留 bot.model 覆盖生效
+    let baseModel = bound || (!bot.providerId && provider) ? bot.model : undefined;
     // 隐私飞行模式（Air-Gap）：强制仅允许路由到本机模型供应商，杜绝外发云端 API
     if (this.deps.governor && govCfg?.airGapMode) {
       const routed = this.deps.governor.routeProvider("chat", this.deps.providers.list(), bot.providerId);
@@ -254,7 +256,14 @@ export class BotRuntime {
       const kbFolders = this.deps.knowledgeBase.listFolders();
       if (kbFolders.length) {
         const sessProject = sessionId ? this.deps.store.getSession(sessionId)?.projectId : undefined;
-        const kbHits = this.deps.knowledgeBase.search(text, { limit: 3, projectId: sessProject ?? undefined }).filter((h) => h.score >= 0.65);
+        const kb = this.deps.knowledgeBase;
+        const rawHits = await Promise.race([
+          kb.searchHybrid(text, { limit: 4, projectId: sessProject ?? undefined }).catch(() => []),
+          new Promise<ReturnType<typeof kb.search>>((r) =>
+            setTimeout(() => r(kb.search(text, { limit: 4, projectId: sessProject ?? undefined })), 1600),
+          ),
+        ]);
+        const kbHits = rawHits.filter((h) => h.score >= 0.65).slice(0, 3);
         if (kbHits.length) {
           kbNote = `\n\n【本地知识库命中片段（可附带链接直接引用）】\n${this.deps.knowledgeBase.formatHitsForPrompt(kbHits)}`;
         }
@@ -1390,7 +1399,7 @@ export class BotRuntime {
       builtin("webhook.post", "把 JSON 结果 POST 到已登记的出站 Webhook。参数: to（名称或 id）, body?（对象，默认 {}）");
     }
     if (process.platform === "darwin" && this.deps.executor) {
-      builtin("macos.notes", "读写 macOS 备忘录（Apple Notes）。参数: action(list|search|create), query?, title?, body?, folder?");
+      builtin("macos.notes", "读写 macOS 备忘录（Apple Notes）。参数: action(list|search|read|create), query?, title?, body?, folder?");
       builtin("macos.reminders", "读写 macOS 提醒事项（Reminders）。参数: action(list|create|complete), title?, list?, due?");
       builtin("macos.calendar", "读写 macOS 日历（Calendar）。参数: action(list|create), days?, title?, start?, end?, calendar?");
       builtin("macos.shortcuts", "列出或运行 macOS 快捷指令（Shortcuts）。参数: action(list|run), name?, input?");
@@ -2459,8 +2468,47 @@ export class BotRuntime {
       if (t.tool.startsWith("macos.")) {
         const modId = t.tool.replace(".", "_");
         const enabledMods = (this.deps.store.readConfig() as Record<string, unknown> | undefined)?.macosNativeModules;
-        if (Array.isArray(enabledMods) && !enabledMods.includes(modId)) {
-          return { output: `❌ 原生能力 ${t.tool} 当前已停用，请在「能力中心 → macOS 原生集成」中启用后再试。` };
+        const isDisabled = Array.isArray(enabledMods)
+          ? !enabledMods.includes(modId)
+          : enabledMods && typeof enabledMods === "object"
+            ? (enabledMods as Record<string, unknown>)[modId] === false
+            : false;
+        if (isDisabled) {
+          return { output: `❌ 原生能力 ${t.tool} 当前已停用，请在「能力中心 → 全域应用集成」中启用后再试。` };
+        }
+        const macAction = String(args.action || "list").trim().toLowerCase();
+        const isMutatingMacAction =
+          (t.tool === "macos.shortcuts" && macAction === "run") ||
+          ["create", "complete", "draft"].includes(macAction);
+        if (isMutatingMacAction && this.deps.consent) {
+          if (this.deps.consent.commandRule(bot.id, t.tool) === "deny") {
+            this.deps.audit?.append({ botId: bot.id, cap: "apple", action: `${t.tool}:${macAction}`, args: JSON.stringify(args).slice(0, 240), granted: false, ok: false, detail: "权限规则禁止" });
+            return { output: `❌ ${t.tool} 已被权限规则禁止` };
+          }
+          const isShortcutRun = t.tool === "macos.shortcuts" && macAction === "run";
+          const targetDesc = String(args.name || args.title || args.to || macAction).slice(0, 120);
+          const gate = await this.deps.consent.request(
+            bot.id,
+            "apple",
+            `调用 macOS 原生应用 ${t.tool}（${macAction}）：${targetDesc}`,
+            {
+              unattended: !!turn?.unattended,
+              tool: t.tool,
+              args,
+              ...(isShortcutRun
+                ? { onceOnly: true, requiresStrongConsent: true, reasons: ["快捷指令可执行任意本地自动化流程，请确认名称与输入"] }
+                : {}),
+            },
+          );
+          this.deps.audit?.append({
+            botId: bot.id,
+            cap: "apple",
+            action: `${t.tool}:${macAction}`,
+            args: JSON.stringify(args).slice(0, 240),
+            granted: gate.granted,
+            ok: gate.granted,
+          });
+          if (!gate.granted) return { output: `❌ 用户拒绝执行 ${t.tool}（${macAction}）` };
         }
       }
       if (t.tool === "notify" && this.deps.consent) {
@@ -2581,7 +2629,7 @@ export class BotRuntime {
       if (!q) return { output: "❌ kb.search 需要 query" };
       const lim = Math.min(Math.max(Number(args.limit ?? 6) || 6, 1), 12);
       const sessProject = sessionId ? this.deps.store.getSession(sessionId)?.projectId : undefined;
-      const hits = this.deps.knowledgeBase.search(q, { limit: lim, projectId: sessProject });
+      const hits = await this.deps.knowledgeBase.searchHybrid(q, { limit: lim, projectId: sessProject });
       return { output: this.deps.knowledgeBase.formatHitsForPrompt(hits) };
     }
     if (t.tool === "recall" || t.tool === "memory.search") {

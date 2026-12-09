@@ -52,6 +52,7 @@ export interface IntegrationSpec {
     args: string[];
     /** 非密钥参数提示（如 Obsidian 路径或数据库路径） */
     pathArgIndex?: number;
+    pathArgKind?: "dir" | "file";
     pathArgLabel?: string;
     pathArgPlaceholder?: string;
   };
@@ -63,12 +64,13 @@ export interface IntegrationStatusItem extends IntegrationSpec {
   installed: boolean;
   enabled: boolean;
   ready: boolean;
-  status: "ready" | "needs_secret" | "disabled" | "not_installed" | "unsupported";
+  status: "ready" | "needs_secret" | "error" | "disabled" | "not_installed" | "unsupported";
   missingSecrets: string[];
   configuredSecrets: string[];
   mcpServerId?: string;
   mcpConnected?: boolean;
   mcpToolCount?: number;
+  mcpError?: string;
   currentPathArg?: string;
 }
 
@@ -83,7 +85,7 @@ export const INTEGRATION_CATALOG: IntegrationSpec[] = [
     badgeText: "Notes",
     badgeColor: "#f59e0b",
     tagline: "免 OAuth 直连本机备忘录，智能体可检索灵感笔记、自动沉淀会议与项目备忘",
-    capabilities: ["检索备忘录", "自动写笔记", "零密钥即开即用"],
+    capabilities: ["检索与读正文", "自动写笔记", "零密钥即开即用"],
     popular: true,
     macosModule: "macos_notes",
   },
@@ -96,7 +98,7 @@ export const INTEGRATION_CATALOG: IntegrationSpec[] = [
     badgeText: "Rem",
     badgeColor: "#ef4444",
     tagline: "读写 iCloud 同步提醒事项，对话中一句话把待办写入手机与 Mac 提醒列表",
-    capabilities: ["读取未完成待办", "一键建提醒", "同步 iPhone"],
+    capabilities: ["查未完成待办", "带截止建提醒", "一键勾选完成"],
     popular: true,
     macosModule: "macos_reminders",
   },
@@ -109,7 +111,7 @@ export const INTEGRATION_CATALOG: IntegrationSpec[] = [
     badgeText: "Cal",
     badgeColor: "#ec4899",
     tagline: "读取本机日历源并一键创建会议与里程碑排期，自动同步系统日程",
-    capabilities: ["查看日历源", "自动排期建日程", "零配置直连"],
+    capabilities: ["查未来日程", "指定时间建日程", "零配置直连"],
     popular: true,
     macosModule: "macos_calendar",
   },
@@ -134,8 +136,8 @@ export const INTEGRATION_CATALOG: IntegrationSpec[] = [
     kind: "macos_native",
     badgeText: "Mail",
     badgeColor: "#0ea5e9",
-    tagline: "快速感知本机 Apple Mail 收件箱未读动态，辅助邮件分诊与跟进提醒",
-    capabilities: ["未读邮件感知", "免 IMAP 配置", "本地安全运行"],
+    tagline: "读写本机 Apple Mail 收件箱：查未读动态、检索历史邮件并一键草拟待发邮件（绝不擅自发出）",
+    capabilities: ["未读与收件箱摘要", "邮件关键词检索", "一键建草稿"],
     macosModule: "macos_mail",
   },
   {
@@ -591,6 +593,7 @@ export const INTEGRATION_CATALOG: IntegrationSpec[] = [
       command: "uvx",
       args: ["mcp-server-sqlite", "--db-path", "~/data.db"],
       pathArgIndex: 2,
+      pathArgKind: "file",
       pathArgLabel: "SQLite 数据库文件路径",
       pathArgPlaceholder: "~/data.db",
     },
@@ -672,7 +675,7 @@ export function resolveIntegrationStatuses(input: {
   isMacos: boolean;
   macosEnabledMap: Record<string, boolean>;
   mcpServers: McpServerConfig[];
-  mcpLiveStatus: Array<{ id: string; connected?: boolean; tools?: number }>;
+  mcpLiveStatus: Array<{ id: string; connected?: boolean; tools?: number; error?: string }>;
   existingSecretKeys: Set<string>;
 }): IntegrationStatusItem[] {
   const mcpById = new Map(input.mcpServers.map((s) => [s.id, s]));
@@ -727,6 +730,7 @@ export function resolveIntegrationStatuses(input: {
     let status: IntegrationStatusItem["status"] = "not_installed";
     if (installed && !enabled) status = "disabled";
     else if (installed && missingSecrets.length > 0) status = "needs_secret";
+    else if (installed && enabled && live?.error) status = "error";
     else if (installed && enabled) status = "ready";
 
     return {
@@ -740,6 +744,7 @@ export function resolveIntegrationStatuses(input: {
       mcpServerId: serverId,
       mcpConnected: !!live?.connected,
       mcpToolCount: live?.tools ?? 0,
+      mcpError: live?.error,
       currentPathArg,
     };
   });

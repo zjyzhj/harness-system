@@ -62,6 +62,7 @@ export function CinematicOnboardingModal() {
           name: m.name,
           role: m.role,
           persona: m.persona,
+          ...(m.systemPrompt ? { systemPrompt: m.systemPrompt } : {}),
         });
         if (created?.id) {
           byName.set(m.name, created.id);
@@ -70,6 +71,9 @@ export function CinematicOnboardingModal() {
             ...(m.isMaster ? { isMaster: true } : {}),
             ...(m.chiefOfStaff ? { chiefOfStaff: true } : {}),
             ...(m.managedSections?.length ? { managedSections: m.managedSections } : {}),
+            ...(m.modelHint ? { model: m.modelHint } : {}),
+            ...(m.computer ? { computer: m.computer } : {}),
+            ...(m.reasoning ? { reasoning: m.reasoning } : {}),
           });
         }
       }

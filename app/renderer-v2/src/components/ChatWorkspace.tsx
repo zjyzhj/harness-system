@@ -40,7 +40,16 @@ import {
 } from "lucide-react";
 import { startMicRecording, type ActiveMicRecording } from "../lib/voiceRecorder";
 import { useAppStore, type BotItem, type ChatMsg, type StreamDraft } from "../store/appStore";
-import { handleRichContentClick, MessageBlocksView, MessageItem, resolveImageBlock, summarizeToolArgs } from "./MessageItem";
+import {
+  DelegateTrailGroup,
+  handleRichContentClick,
+  isDelegateEventMsg,
+  MessageBlocksView,
+  MessageItem,
+  resolveImageBlock,
+  summarizeToolArgs,
+  type DelegateTrailItemEntry,
+} from "./MessageItem";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 import { ContextXRayModal } from "./ContextXRayModal";
 import { ExplainableTrustCard } from "./ExplainableTrustCard";
@@ -268,6 +277,26 @@ export function ChatWorkspace() {
   }, [micRecording]);
 
   useEffect(() => {
+    const consumePrefill = (text?: string | null) => {
+      const val = (text ?? "").trim();
+      if (!val) return;
+      setInput((prev) => (prev.trim() ? `${prev}\n\n${val}` : val));
+      try { sessionStorage.removeItem("harness_prefill_prompt"); } catch {}
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    };
+    try {
+      const pending = sessionStorage.getItem("harness_prefill_prompt");
+      if (pending) consumePrefill(pending);
+    } catch {}
+    const onPrefill = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail;
+      consumePrefill(detail);
+    };
+    window.addEventListener("harness:prefill-composer", onPrefill);
+    return () => window.removeEventListener("harness:prefill-composer", onPrefill);
+  }, []);
+
+  useEffect(() => {
     return () => {
       activeMicRef.current?.cancel();
       activeMicRef.current = null;
@@ -431,6 +460,13 @@ export function ChatWorkspace() {
   const bot = bots.find((b) => b.id === activeBotId);
   const activeThread = useMemo(() => threads.find((t) => t.id === activeSessionId) ?? null, [threads, activeSessionId]);
   const botMap = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
+  const botColorByName = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of bots) {
+      if (b.avatar?.color) map.set(b.name, b.avatar.color);
+    }
+    return map;
+  }, [bots]);
   const live = activeSessionId ? streaming[activeSessionId] : undefined;
   const gp = activeSessionId ? groupProgress[activeSessionId] : undefined;
   const relays = activeSessionId ? Object.values(b2bRelays[activeSessionId] ?? {}) : [];
@@ -1208,6 +1244,53 @@ export function ChatWorkspace() {
   }, [messages, live]);
   const sliceStart = Math.max(0, displayMessages.length - visibleMsgLimit);
   const visibleMessages = useMemo(() => displayMessages.slice(sliceStart), [displayMessages, sliceStart]);
+  const renderSegments = useMemo(() => {
+    type Segment =
+      | {
+          kind: "delegate-group";
+          key: string;
+          showDivider: boolean;
+          createdAt: number;
+          entries: Array<{ idx: number; msg: ChatMsg }>;
+        }
+      | {
+          kind: "message";
+          key: string;
+          showDivider: boolean;
+          idx: number;
+          msg: ChatMsg;
+        };
+    const out: Segment[] = [];
+    for (let sliceIdx = 0; sliceIdx < visibleMessages.length; sliceIdx++) {
+      const m = visibleMessages[sliceIdx];
+      const idx = sliceStart + sliceIdx;
+      const prevMsg = sliceIdx > 0 ? visibleMessages[sliceIdx - 1] : undefined;
+      const showDivider = shouldShowDivider(prevMsg, m);
+      if (isDelegateEventMsg(m)) {
+        const last = out[out.length - 1];
+        if (!showDivider && last && last.kind === "delegate-group") {
+          last.entries.push({ idx, msg: m });
+          continue;
+        }
+        out.push({
+          kind: "delegate-group",
+          key: `del-${m.id ?? `${m.createdAt}-${idx}`}`,
+          showDivider,
+          createdAt: m.createdAt,
+          entries: [{ idx, msg: m }],
+        });
+      } else {
+        out.push({
+          kind: "message",
+          key: String(m.id ?? `${m.createdAt}-${idx}`),
+          showDivider,
+          idx,
+          msg: m,
+        });
+      }
+    }
+    return out;
+  }, [visibleMessages, sliceStart]);
 
   // 收集当前会话（含实时流式输出）的全部图片，供 Lightbox 上下张切换与底部缩略图条浏览
   const sessionImages = useMemo(() => {
@@ -2157,10 +2240,43 @@ export function ChatWorkspace() {
                 </div>
               )}
 
-              {visibleMessages.map((m, sliceIdx) => {
-                const idx = sliceStart + sliceIdx;
-                const prevMsg = sliceIdx > 0 ? visibleMessages[sliceIdx - 1] : undefined;
-                const showDivider = shouldShowDivider(prevMsg, m);
+              {renderSegments.map((seg) => {
+                const dividerEl = seg.showDivider ? (
+                  <div className="flex items-center gap-3 py-1">
+                    <div className="h-px flex-1 bg-[var(--border-subtle)]" />
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--fg-muted)] tabular-nums">
+                      {formatDayDivider(seg.kind === "delegate-group" ? seg.createdAt : seg.msg.createdAt)}
+                    </span>
+                    <div className="h-px flex-1 bg-[var(--border-subtle)]" />
+                  </div>
+                ) : null;
+
+                if (seg.kind === "delegate-group") {
+                  const groupItems: DelegateTrailItemEntry[] = seg.entries.map(({ idx, msg }) => {
+                    const searchState: "none" | "match" | "active" =
+                      findOpen && findQuery.trim()
+                        ? idx === activeSearchMsgIdx
+                          ? "active"
+                          : searchMatchSet.has(idx)
+                          ? "match"
+                          : "none"
+                        : "none";
+                    return {
+                      idx,
+                      msg,
+                      searchState,
+                      highlightQuery: searchState !== "none" ? findQuery : undefined,
+                    };
+                  });
+                  return (
+                    <React.Fragment key={seg.key}>
+                      {dividerEl}
+                      <DelegateTrailGroup items={groupItems} botColorByName={botColorByName} />
+                    </React.Fragment>
+                  );
+                }
+
+                const { idx, msg: m } = seg;
                 const senderBot = m.role !== "user" ? botMap.get(m.from) ?? null : null;
                 const prevUserText = prevUserTextByIndex.get(idx);
                 const isLatest = idx === displayMessages.length - 1 && !live;
@@ -2174,16 +2290,8 @@ export function ChatWorkspace() {
                     : "none";
 
                 return (
-                  <React.Fragment key={m.id ?? `${m.createdAt}-${idx}`}>
-                    {showDivider && (
-                      <div className="flex items-center gap-3 py-1">
-                        <div className="h-px flex-1 bg-[var(--border-subtle)]" />
-                        <span className="shrink-0 font-mono text-[10.5px] text-[var(--fg-muted)] tabular-nums">
-                          {formatDayDivider(m.createdAt)}
-                        </span>
-                        <div className="h-px flex-1 bg-[var(--border-subtle)]" />
-                      </div>
-                    )}
+                  <React.Fragment key={seg.key}>
+                    {dividerEl}
                     <MessageItem
                       domId={`chat-msg-${idx}`}
                       msg={m}
@@ -2318,7 +2426,7 @@ export function ChatWorkspace() {
             dragOver
               ? "border-[var(--accent)] bg-[var(--accent-soft)]/40 shadow-[0_0_24px_-4px_var(--accent-glow)]"
               : isBusy
-              ? "border-amber-400/60 bg-[var(--amber-soft)]/30 shadow-[0_1px_0_rgba(255,255,255,0.14)_inset]"
+              ? "border-[var(--accent)]/55 bg-[var(--bg-surface)] shadow-[0_1px_0_var(--specular-edge)_inset,0_0_0_1px_var(--accent-soft),0_12px_30px_-10px_rgba(0,0,0,0.4)] focus-within:border-[var(--accent)]"
               : "border-[var(--border-strong)]/80 bg-[var(--bg-surface)] shadow-[0_1px_0_var(--specular-edge)_inset,0_14px_34px_-10px_rgba(0,0,0,0.42)] focus-within:border-[var(--holo-cyan)] focus-within:shadow-[0_1px_0_var(--specular-edge)_inset,0_0_0_2px_rgba(56,189,248,0.22),0_14px_34px_-8px_rgba(56,189,248,0.24)]"
           }`}
         >
@@ -2366,22 +2474,22 @@ export function ChatWorkspace() {
           {/* M4：进行中的独立子 Bot 委派光束胶囊（可看屏 / 单独取消，互不误杀） */}
           {activeDelegations.length > 0 && (
             <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] pb-2">
-              <span className="text-[10.5px] font-medium text-violet-600 dark:text-violet-400">后台协作子任务：</span>
+              <span className="text-[11px] font-medium text-[var(--fg-muted)]">后台协作子任务：</span>
               {activeDelegations.map((del) => (
                 <div
                   key={del.runId}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/35 bg-violet-500/10 px-2.5 py-0.5 text-[11px] text-violet-700 dark:text-violet-300"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 px-2.5 py-0.5 text-[11px] text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent)]/45"
                 >
-                  <span className="h-1.5 w-1.5 rounded-full bg-violet-400 animate-pulse" />
-                  <span className="font-semibold">{del.toBotName}</span>
-                  <span className="max-w-[140px] truncate opacity-80">{del.preview}</span>
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] animate-pulse" />
+                  <span className="font-semibold text-[var(--fg-primary)]">{del.toBotName}</span>
+                  <span className="max-w-[160px] truncate text-[var(--fg-muted)]">{del.preview}</span>
                   <button
                     type="button"
                     onClick={() => {
                       void selectBot(del.toBotId).then(() => openStage("browser"));
                     }}
                     title={`查看 ${del.toBotName} 的实时屏幕`}
-                    className="cursor-pointer rounded p-0.5 hover:bg-violet-500/20"
+                    className="cursor-pointer rounded-full p-0.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                   >
                     <Monitor className="h-3 w-3" />
                   </button>
@@ -2393,7 +2501,7 @@ export function ChatWorkspace() {
                       flashNotice(`已单独取消 ${del.toBotName} 的子任务，主控与其他协作者不受影响`);
                     }}
                     title={`仅取消 ${del.toBotName} 的子任务`}
-                    className="cursor-pointer rounded p-0.5 text-rose-500 hover:bg-rose-500/15"
+                    className="cursor-pointer rounded-full p-0.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--rose-soft)] hover:text-rose-500 dark:hover:text-rose-400"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -2635,7 +2743,7 @@ export function ChatWorkspace() {
                   disabled={!input.trim()}
                   onClick={() => void handleSteerNow()}
                   title="仅向主控注入软纠偏，绝不打断已委派的子 Bot（⌘Enter）"
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-40"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-amber-500/40 bg-[var(--amber-soft)] px-2.5 py-1.5 text-xs font-semibold text-amber-700 hover:bg-amber-500/25 disabled:opacity-40 dark:text-amber-300"
                 >
                   <Compass className="h-3.5 w-3.5 shrink-0" />
                   仅纠偏主控

@@ -35,6 +35,7 @@ export function BotConfigModal() {
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
   const [persona, setPersona] = useState("");
+  const [systemPrompt, setSystemPrompt] = useState("");
   const [providerId, setProviderId] = useState("");
   const [modelOverride, setModelOverride] = useState("");
   const [agentCwd, setAgentCwd] = useState("");
@@ -52,6 +53,7 @@ export function BotConfigModal() {
     setName(bot.name || "");
     setRole(bot.role || "");
     setPersona(bot.persona || "");
+    setSystemPrompt(bot.systemPrompt || "");
     setProviderId(bot.providerId || "");
     setModelOverride(bot.model || "");
     setAgentCwd(bot.agentCwd || "");
@@ -89,6 +91,7 @@ export function BotConfigModal() {
         name: name.trim(),
         role: role.trim(),
         persona: persona.trim(),
+        systemPrompt: systemPrompt.trim() || null,
         providerId: providerId || "",
         model: modelOverride.trim(),
         agentCwd: agentCwd.trim() || null,
@@ -305,13 +308,26 @@ export function BotConfigModal() {
           </div>
 
           <div>
-            <label className="mb-1 block font-medium text-[var(--fg-secondary)]">人设与行为指令（Persona）</label>
+            <label className="mb-1 block font-medium text-[var(--fg-secondary)]">人设简述（Persona）</label>
             <textarea
-              rows={4}
+              rows={2}
               value={persona}
               onChange={(e) => setPersona(e.target.value)}
-              placeholder="描述该智能体的专业背景、工作原则、汇报风格与约束…"
+              placeholder="一句概括该智能体的风格与核心特质…"
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs leading-relaxed outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block font-medium text-[var(--fg-secondary)]">
+              系统提示词（System Prompt · 留空将按角色与人设自动生成）
+            </label>
+            <textarea
+              rows={4}
+              value={systemPrompt}
+              onChange={(e) => setSystemPrompt(e.target.value)}
+              placeholder="详细定义该智能体的专业职责、边界规范、输出格式与验收标准…"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-[11.5px] leading-relaxed outline-none focus:border-[var(--accent)]"
             />
           </div>
 

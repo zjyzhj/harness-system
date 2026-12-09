@@ -34,8 +34,8 @@ export class AgentRegistry {
     return (this.parser && (await this.parser.parseCreate(text).catch(() => null))) || ruleParse(text);
   }
 
-  async createBotFromText(text: string, opts?: { defaultProviderId?: string; petEnabled?: boolean }): Promise<Bot> {
-    const parsed = await this.draftFromText(text);
+  async createBotFromText(text: string, opts?: { defaultProviderId?: string; petEnabled?: boolean; skipLlmParse?: boolean }): Promise<Bot> {
+    const parsed = opts?.skipLlmParse ? ruleParse(text) : await this.draftFromText(text);
     const providerId = parsed.providerId || opts?.defaultProviderId || this.store.getDefaultProvider()?.id || "default";
     const id = randomUUID();
     const fallbackAvatar = defaultAvatar(id);

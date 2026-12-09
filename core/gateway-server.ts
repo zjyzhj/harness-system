@@ -158,6 +158,12 @@ export class GatewayServer {
             return;
           }
           const channelId = channelMatch[1]!;
+          const ip = this.clientIp(req);
+          if (!this.routineLimiter.allow(`chan:${channelId}`, 40, 60_000) || !this.routineLimiter.allow(`ip:${ip}`, 90, 60_000)) {
+            res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "60" });
+            res.end(JSON.stringify({ error: "rate limited" }));
+            return;
+          }
           let body = "";
           req.on("data", (c) => { if (body.length <= 256 * 1024) body += c; });
           req.on("end", () => {

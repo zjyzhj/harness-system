@@ -1,111 +1,138 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getBridge } from "./bridge";
 import { useAppStore } from "../store/appStore";
 import { buildFleetScreenData, type FleetScreenCardData } from "./fleetTelemetry";
 
+interface RawHostScreenEntry {
+  browser?: {
+    open?: boolean;
+    url?: string;
+    title?: string;
+    takeover?: boolean;
+    takeoverReason?: string;
+    screenshotUrl?: string;
+  };
+  terminal?: {
+    active?: boolean;
+    cwd?: string;
+    program?: string;
+    text?: string;
+  };
+}
+
 /**
- * 自适应活体屏幕轮询 Hook：仅在开启「显示屏幕」或切到多屏作战墙 / 2.5D 总部时拉取，零空闲开销。
+ * 自适应活体屏幕轮询 Hook：
+ * - 浏览器截屏 / 终端 PTY IPC 严格按 3.5s 定时拉取（绝不因 streaming / botStatuses 高频变化重入触发 IPC 风暴）
+ * - 流式文本预览以 220ms 节流并在内存态与宿主画面合成，彻底杜绝 @everyone 并发广播时卡死 UI
  */
 export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScreenCardData> {
   const bots = useAppStore((s) => s.bots);
   const botStatuses = useAppStore((s) => s.botStatuses);
   const streaming = useAppStore((s) => s.streaming);
-  const [screens, setScreens] = useState<Record<string, FleetScreenCardData>>({});
 
+  const [hostScreens, setHostScreens] = useState<Record<string, RawHostScreenEntry>>({});
+  const [throttledStreamText, setThrottledStreamText] = useState<Record<string, string>>({});
+
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
+  const statusesRef = useRef(botStatuses);
+  statusesRef.current = botStatuses;
+
+  const botIdsKey = useMemo(() => bots.map((b) => b.id).join(","), [bots]);
+
+  // 1. 低频宿主画面轮询（仅依赖 enabled 与 bot 列表变化，严禁依赖 streaming / botStatuses）
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
+    let runningPoll = false;
 
     const poll = async () => {
-      const api = getBridge();
-      const next: Record<string, FleetScreenCardData> = {};
+      if (runningPoll) return;
+      runningPoll = true;
+      try {
+        const api = getBridge();
+        const curBots = botsRef.current;
+        const curStatuses = statusesRef.current;
+        if (!api || !curBots.length) return;
 
-      // 1. 批量拉取浏览器状态列表
-      const browserByBot = new Map<string, any>();
-      if (api?.browser?.list) {
-        const bList = (await api.browser.list().catch(() => [])) as any[];
-        if (Array.isArray(bList)) {
-          for (const b of bList) {
-            if (b?.botId) browserByBot.set(String(b.botId), b);
-          }
-        }
-      }
-
-      // 2. 优先拉取活跃/打开浏览器的 Bot（最多 24 个）的真实截屏与终端 PTY 画面
-      const targets = [...bots]
-        .sort((a, b) => {
-          const aScore = (botStatuses[a.id]?.state === "running" ? 2 : 0) + (browserByBot.has(a.id) ? 1 : 0);
-          const bScore = (botStatuses[b.id]?.state === "running" ? 2 : 0) + (browserByBot.has(b.id) ? 1 : 0);
-          return bScore - aScore;
-        })
-        .slice(0, 24);
-      await Promise.all(
-        targets.map(async (bot) => {
-          const st = botStatuses[bot.id];
-          const isRunning = st?.state === "running";
-          const draft = Object.values(streaming).find((d) => d.botId === bot.id);
-          const streamPreview = draft?.blocks
-            ?.filter((b) => b.type === "text")
-            .map((b) => String((b as any).text || ""))
-            .join("\n")
-            .slice(-280);
-
-          const browserInfo = browserByBot.get(bot.id);
-          const browserOpen = Boolean(
-            browserInfo &&
-              (browserInfo.open !== undefined
-                ? browserInfo.open
-                : browserInfo.phase && browserInfo.phase !== "closed"),
-          );
-          let screenshotUrl: string | undefined;
-          if (browserOpen && api?.browser?.screenshot) {
-            const shot = (await api.browser.screenshot(bot.id).catch(() => null)) as any;
-            if (typeof shot === "string" && shot.startsWith("data:image")) screenshotUrl = shot;
-            else if (typeof shot?.dataUrl === "string") screenshotUrl = shot.dataUrl;
-            else if (typeof shot?.url === "string") screenshotUrl = shot.url;
-          }
-
-          let terminalInfo: { active?: boolean; cwd?: string; program?: string; text?: string } | undefined;
-          if (!browserOpen && api?.coding?.presence) {
-            const pres = (await api.coding.presence(bot.id).catch(() => null)) as any;
-            const termAlive = Boolean(
-              pres && (pres.phase ? pres.phase !== "closed" : pres.alive || pres.running),
-            );
-            if (pres && (termAlive || pres.screenTail || pres.screen)) {
-              const progLabel =
-                typeof pres.program === "string"
-                  ? pres.program
-                  : pres.program?.cli || pres.program?.kind || pres.cli || "Coding CLI";
-              terminalInfo = {
-                active: termAlive,
-                cwd: pres.cwd,
-                program: String(progLabel),
-                text: pres.screenTail || pres.screen || "",
-              };
+        const browserByBot = new Map<string, any>();
+        if (api.browser?.list) {
+          const bList = (await api.browser.list().catch(() => [])) as any[];
+          if (Array.isArray(bList)) {
+            for (const b of bList) {
+              if (b?.botId) browserByBot.set(String(b.botId), b);
             }
           }
+        }
 
-          next[bot.id] = buildFleetScreenData({
-            botId: bot.id,
-            browser: browserInfo
-              ? {
-                  open: browserOpen,
-                  url: browserInfo.url,
-                  title: browserInfo.title,
-                  takeover: !!browserInfo.takeover,
-                  takeoverReason: browserInfo.takeoverReason,
-                  screenshotUrl,
-                }
-              : undefined,
-            terminal: terminalInfo,
-            streamPreview,
-            running: isRunning,
-            currentTask: st?.currentTask,
-          });
-        }),
-      );
+        const targets = [...curBots]
+          .sort((a, b) => {
+            const aScore = (curStatuses[a.id]?.state === "running" ? 2 : 0) + (browserByBot.has(a.id) ? 1 : 0);
+            const bScore = (curStatuses[b.id]?.state === "running" ? 2 : 0) + (browserByBot.has(b.id) ? 1 : 0);
+            return bScore - aScore;
+          })
+          .slice(0, 16);
 
-      if (!cancelled) setScreens(next);
+        const nextHost: Record<string, RawHostScreenEntry> = {};
+        await Promise.all(
+          targets.map(async (bot) => {
+            const browserInfo = browserByBot.get(bot.id);
+            const browserOpen = Boolean(
+              browserInfo &&
+                (browserInfo.open !== undefined
+                  ? browserInfo.open
+                  : browserInfo.phase && browserInfo.phase !== "closed"),
+            );
+            let screenshotUrl: string | undefined;
+            if (browserOpen && api.browser?.screenshot) {
+              const shot = (await api.browser.screenshot(bot.id).catch(() => null)) as any;
+              if (typeof shot === "string" && shot.startsWith("data:image")) screenshotUrl = shot;
+              else if (typeof shot?.dataUrl === "string") screenshotUrl = shot.dataUrl;
+              else if (typeof shot?.url === "string") screenshotUrl = shot.url;
+            }
+
+            let terminalInfo: RawHostScreenEntry["terminal"];
+            if (!browserOpen && api.coding?.presence) {
+              const pres = (await api.coding.presence(bot.id).catch(() => null)) as any;
+              const termAlive = Boolean(
+                pres && (pres.phase ? pres.phase !== "closed" : pres.alive || pres.running),
+              );
+              if (pres && (termAlive || pres.screenTail || pres.screen)) {
+                const progLabel =
+                  typeof pres.program === "string"
+                    ? pres.program
+                    : pres.program?.cli || pres.program?.kind || pres.cli || "Coding CLI";
+                terminalInfo = {
+                  active: termAlive,
+                  cwd: pres.cwd,
+                  program: String(progLabel),
+                  text: pres.screenTail || pres.screen || "",
+                };
+              }
+            }
+
+            if (browserInfo || terminalInfo) {
+              nextHost[bot.id] = {
+                browser: browserInfo
+                  ? {
+                      open: browserOpen,
+                      url: browserInfo.url,
+                      title: browserInfo.title,
+                      takeover: !!browserInfo.takeover,
+                      takeoverReason: browserInfo.takeoverReason,
+                      screenshotUrl,
+                    }
+                  : undefined,
+                terminal: terminalInfo,
+              };
+            }
+          }),
+        );
+
+        if (!cancelled) setHostScreens(nextHost);
+      } finally {
+        runningPoll = false;
+      }
     };
 
     void poll();
@@ -114,7 +141,57 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
       cancelled = true;
       clearInterval(timer);
     };
-  }, [enabled, bots, botStatuses, streaming]);
+  }, [enabled, botIdsKey]);
 
-  return screens;
+  // 2. 流式文本预览以 240ms 节流同步到微缩屏，避免 8 路并发流式输出触发 60fps 全画布重绘
+  const streamingRef = useRef(streaming);
+  streamingRef.current = streaming;
+  const hasStreaming = Object.keys(streaming).length > 0;
+
+  useEffect(() => {
+    if (!enabled) return;
+    const extract = () => {
+      const next: Record<string, string> = {};
+      for (const d of Object.values(streamingRef.current)) {
+        if (!d?.botId) continue;
+        const txt = d.blocks
+          ?.filter((b) => b.type === "text")
+          .map((b) => String((b as any).text || ""))
+          .join("\n")
+          .slice(-280);
+        if (txt) next[d.botId] = txt;
+      }
+      setThrottledStreamText((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(next);
+        if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k])) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    extract();
+    if (!hasStreaming) return;
+    const timer = setInterval(extract, 240);
+    return () => clearInterval(timer);
+  }, [enabled, hasStreaming]);
+
+  // 3. 纯内存合成最终屏幕数据（零 IPC 开销）
+  return useMemo(() => {
+    if (!enabled) return {};
+    const out: Record<string, FleetScreenCardData> = {};
+    for (const bot of bots) {
+      const st = botStatuses[bot.id];
+      const host = hostScreens[bot.id];
+      out[bot.id] = buildFleetScreenData({
+        botId: bot.id,
+        browser: host?.browser,
+        terminal: host?.terminal,
+        streamPreview: throttledStreamText[bot.id] || "",
+        running: st?.state === "running",
+        currentTask: st?.currentTask,
+      });
+    }
+    return out;
+  }, [enabled, bots, botStatuses, hostScreens, throttledStreamText]);
 }

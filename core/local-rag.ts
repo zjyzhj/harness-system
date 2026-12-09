@@ -1,16 +1,20 @@
 import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { basename, extname, join, relative, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
 import { writeJsonAtomic } from "./atomic-fs";
+import type { VectorEmbedder } from "./semantic-recall";
 
 export interface KnowledgeFolder {
   id: string;
   name: string;
   path: string;
+  kind?: "folder" | "file";
   projectId?: string;
   fileCount: number;
   chunkCount: number;
+  extCounts?: Record<string, number>;
+  watching?: boolean;
   indexedAt: number;
 }
 
@@ -32,6 +36,7 @@ export interface KnowledgeSearchHit {
   startLine: number;
   endLine: number;
   score: number;
+  matchMode?: "hybrid" | "bm25" | "semantic";
   snippet: string;
 }
 
@@ -45,6 +50,12 @@ interface KnowledgeIndexFile {
   version: 1;
   folders: KnowledgeFolder[];
   files: Record<string, StoredFileMeta>;
+}
+
+interface KnowledgeVectorCache {
+  embedderId: string;
+  /** chunkId -> [sha1Prefix, base64(Float32Array)] */
+  vectors: Record<string, [string, string]>;
 }
 
 const RICH_DOC_EXT = new Set([".docx", ".doc", ".rtf", ".odt", ".pdf"]);
@@ -63,20 +74,65 @@ const SKIP_DIRS = new Set([
 ]);
 
 const MAX_FILE_BYTES = 512_000;
-const MAX_RICH_DOC_BYTES = 10_000_000;
+const MAX_RICH_DOC_BYTES = 20_000_000;
 const MAX_FILES_PER_FOLDER = 5_000;
 const CHUNK_LINES = 32;
 const CHUNK_OVERLAP = 6;
 
-/** 从 .docx / .rtf / .doc / .odt / .pdf 提取可读纯文本（零第三方依赖，macOS 原生 textutil + 轻量 PDF 文本提取） */
+const hashChunk = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 12);
+const vecToB64 = (v: number[]) => Buffer.from(new Float32Array(v).buffer).toString("base64");
+const b64ToVec = (s: string) => {
+  const b = Buffer.from(s, "base64");
+  return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+};
+
+function dotProduct(a: Float32Array | number[], b: Float32Array | number[]): number {
+  const n = Math.min(a.length, b.length);
+  let s = 0;
+  for (let i = 0; i < n; i++) s += (a[i] ?? 0) * (b[i] ?? 0);
+  return s;
+}
+
+/**
+ * macOS 原生 PDFKit 提取任意压缩/中文 PDF 文本（零第三方依赖，经 argv 传参防注入）
+ */
+function extractPdfWithMacOsPdfKit(absPath: string): string | null {
+  if (process.platform !== "darwin" || !existsSync("/usr/bin/osascript")) return null;
+  const script = `
+ObjC.import("PDFKit");
+function run(argv) {
+  var p = argv[0];
+  if (!p) return "";
+  var url = $.NSURL.fileURLWithPath(p);
+  var doc = $.PDFDocument.alloc.initWithURL(url);
+  if (!doc || doc.isNil()) return "";
+  var s = doc.string;
+  return s && !s.isNil() ? ObjC.unwrap(s) : "";
+}
+`;
+  try {
+    const out = execFileSync("/usr/bin/osascript", ["-l", "JavaScript", "-e", script, absPath], {
+      timeout: 12_000,
+      maxBuffer: 8 * 1024 * 1024,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const clean = out.trim();
+    return clean.length >= 2 ? clean : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 从 .docx / .rtf / .doc / .odt / .pdf 提取可读纯文本（零第三方依赖，macOS 原生 textutil + PDFKit + 轻量回退） */
 export function extractRichDocumentText(absPath: string): string | null {
   const ext = extname(absPath).toLowerCase();
   if (ext === ".docx" || ext === ".doc" || ext === ".rtf" || ext === ".odt") {
     if (process.platform === "darwin" && existsSync("/usr/bin/textutil")) {
       try {
         const out = execFileSync("/usr/bin/textutil", ["-convert", "txt", "-stdout", absPath], {
-          timeout: 6_000,
-          maxBuffer: 4 * 1024 * 1024,
+          timeout: 8_000,
+          maxBuffer: 6 * 1024 * 1024,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "ignore"],
         });
@@ -92,13 +148,16 @@ export function extractRichDocumentText(absPath: string): string | null {
     try {
       const out = execFileSync("pdftotext", ["-q", absPath, "-"], {
         timeout: 8_000,
-        maxBuffer: 4 * 1024 * 1024,
+        maxBuffer: 6 * 1024 * 1024,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
       });
       if (out.trim()) return out.trim();
-    } catch { /* fallback */ }
-    // 2) 回退轻量 PDF 字面量文本提取（兼容未压缩文本流 PDF）
+    } catch { /* fallback to macOS PDFKit */ }
+    // 2) macOS 原生 PDFKit（高精度支持压缩流与中文 CMap PDF）
+    const pdfKitOut = extractPdfWithMacOsPdfKit(absPath);
+    if (pdfKitOut) return pdfKitOut;
+    // 3) 非 macOS 环境回退轻量 PDF 字面量提取
     try {
       const buf = readFileSync(absPath);
       const latin = buf.toString("latin1");
@@ -195,15 +254,16 @@ function collectFiles(root: string, maxFiles = MAX_FILES_PER_FOLDER): string[] {
 }
 
 /**
- * 本地文件夹知识库 RAG：
- * - 增量扫描（mtime + size 缓存，未改文件跳过）
- * - 按行号分段（精确定位 file:startLine-endLine）
- * - 混合中英文检索（英文词 + 中文双字 bigram + 路径加权 + 短语加权）
+ * 本地知识库 RAG v2：
+ * - 支持文件夹与单个 PDF / Word / Markdown / 代码文件直入索引
+ * - macOS 原生 PDFKit + textutil 零依赖提取富文档
+ * - 增量扫描（mtime + size 缓存）+ fs.watch 实时监听重索引
+ * - BM25 倒排索引 + 可选语义向量（multilingual-e5 / Ollama / OpenAI）RRF 混合检索
  */
 export class LocalKnowledgeBase {
   private indexPath: string;
+  private vectorCachePath: string;
   private data: KnowledgeIndexFile;
-  /** 倒排索引：token -> Set<chunkId>，避免每次 search() 全量重分词 */
   private inverted = new Map<string, Set<string>>();
   private chunkById = new Map<string, KnowledgeChunk>();
   private chunkTF = new Map<string, Map<string, number>>();
@@ -212,14 +272,66 @@ export class LocalKnowledgeBase {
   private watchers = new Map<string, FSWatcher>();
   private watchTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+  private embedderProvider: (() => VectorEmbedder | null) | null = null;
+  private vecCacheId = "";
+  private vecMap = new Map<string, { h: string; v: Float32Array }>();
+
   constructor(homeDir: string) {
     mkdirSync(homeDir, { recursive: true });
     this.indexPath = join(homeDir, "knowledge-index.json");
+    this.vectorCachePath = join(homeDir, "knowledge-vectors.json");
     this.data = this.load();
     this.rebuildInvertedIndex();
+    this.loadVectorCache();
   }
 
-  /** 启动目录文件变更监听（防抖 1.5s 自动增量重索引，文档修改后不再过期） */
+  /** 绑定语义向量提供者（与「设置 → 语义向量召回引擎」保持实时同步） */
+  setEmbedderProvider(provider: (() => VectorEmbedder | null) | null): void {
+    this.embedderProvider = provider;
+  }
+
+  semanticStatus(): {
+    enabled: boolean;
+    embedderId: string | null;
+    vectorizedChunks: number;
+    totalChunks: number;
+  } {
+    const emb = this.embedderProvider?.() ?? null;
+    const matched = emb && this.vecCacheId === emb.id ? this.vecMap.size : 0;
+    return {
+      enabled: Boolean(emb),
+      embedderId: emb?.id ?? null,
+      vectorizedChunks: matched,
+      totalChunks: this.chunkById.size,
+    };
+  }
+
+  private loadVectorCache(): void {
+    if (!existsSync(this.vectorCachePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.vectorCachePath, "utf8")) as KnowledgeVectorCache;
+      if (parsed && typeof parsed.embedderId === "string" && parsed.vectors && typeof parsed.vectors === "object") {
+        this.vecCacheId = parsed.embedderId;
+        this.vecMap.clear();
+        for (const [id, [h, b64]] of Object.entries(parsed.vectors)) {
+          if (this.chunkById.has(id) && typeof h === "string" && typeof b64 === "string") {
+            this.vecMap.set(id, { h, v: b64ToVec(b64) });
+          }
+        }
+      }
+    } catch { /* ignore corrupt cache */ }
+  }
+
+  private saveVectorCache(): void {
+    if (!this.vecCacheId) return;
+    const vectors: Record<string, [string, string]> = {};
+    for (const [id, { h, v }] of this.vecMap) {
+      vectors[id] = [h, Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("base64")];
+    }
+    writeJsonAtomic(this.vectorCachePath, { embedderId: this.vecCacheId, vectors } satisfies KnowledgeVectorCache);
+  }
+
+  /** 启动目录/文件变更监听（防抖 1.5s 自动增量重索引） */
   startWatching(onReindexed?: (folder: KnowledgeFolder) => void): void {
     for (const f of this.data.folders) {
       this.watchFolder(f.id, onReindexed);
@@ -231,7 +343,8 @@ export class LocalKnowledgeBase {
     if (!folder || !existsSync(folder.path)) return;
     if (this.watchers.has(folderId)) return;
     try {
-      const w = watch(folder.path, { recursive: process.platform === "darwin" }, (_ev, filename) => {
+      const isDir = folder.kind !== "file" && statSync(folder.path).isDirectory();
+      const w = watch(folder.path, { recursive: isDir && process.platform === "darwin" }, (_ev, filename) => {
         if (typeof filename === "string") {
           const top = filename.split(/[\\/]/)[0] ?? "";
           if (SKIP_DIRS.has(top) || top.startsWith(".")) return;
@@ -299,6 +412,7 @@ export class LocalKnowledgeBase {
     this.totalTokens = Math.max(0, this.totalTokens - len);
     this.chunkLen.delete(chunkId);
     this.chunkById.delete(chunkId);
+    this.vecMap.delete(chunkId);
   }
 
   private rebuildInvertedIndex(): void {
@@ -328,30 +442,75 @@ export class LocalKnowledgeBase {
   }
 
   listFolders(projectId?: string): KnowledgeFolder[] {
-    return this.data.folders.filter((f) => !projectId || f.projectId === projectId);
+    return this.data.folders
+      .filter((f) => !projectId || f.projectId === projectId)
+      .map((f) => ({ ...f, watching: this.watchers.has(f.id) }));
   }
 
   addFolder(folderPath: string, opts?: { name?: string; projectId?: string }): KnowledgeFolder {
     const abs = resolve(folderPath);
-    if (!existsSync(abs) || !statSync(abs).isDirectory()) {
-      throw new Error(`目录不存在或不是文件夹: ${abs}`);
-    }
+    if (!existsSync(abs)) throw new Error(`路径不存在: ${abs}`);
+    const st = statSync(abs);
+    if (st.isFile()) return this.addFile(abs, opts);
+    if (!st.isDirectory()) throw new Error(`路径既不是目录也不是文件: ${abs}`);
+
     let folder = this.data.folders.find((f) => f.path === abs);
     if (!folder) {
       folder = {
         id: `kb_${randomUUID().slice(0, 8)}`,
         name: opts?.name?.trim() || basename(abs) || abs,
         path: abs,
-        projectId: opts?.projectId,
+        kind: "folder",
+        projectId: opts?.projectId || undefined,
         fileCount: 0,
         chunkCount: 0,
+        extCounts: {},
         indexedAt: 0,
       };
       this.data.folders.push(folder);
     } else if (opts?.projectId !== undefined) {
-      folder.projectId = opts.projectId;
+      folder.projectId = opts.projectId || undefined;
     }
     return this.reindexFolder(folder.id);
+  }
+
+  /** 直接将单个文档/PDF/代码文件加入本地知识库 */
+  addFile(filePath: string, opts?: { name?: string; projectId?: string }): KnowledgeFolder {
+    const abs = resolve(filePath);
+    if (!existsSync(abs) || !statSync(abs).isFile()) {
+      throw new Error(`文件不存在: ${abs}`);
+    }
+    const ext = extname(abs).toLowerCase();
+    if (!INDEXABLE_EXT.has(ext)) {
+      throw new Error(`暂不支持该文件格式 (${ext || "无扩展名"})，支持 PDF、Word、Markdown、TXT 及常见源码文件`);
+    }
+    let item = this.data.folders.find((f) => f.path === abs);
+    if (!item) {
+      item = {
+        id: `kb_${randomUUID().slice(0, 8)}`,
+        name: opts?.name?.trim() || basename(abs),
+        path: abs,
+        kind: "file",
+        projectId: opts?.projectId || undefined,
+        fileCount: 1,
+        chunkCount: 0,
+        extCounts: { [ext]: 1 },
+        indexedAt: 0,
+      };
+      this.data.folders.push(item);
+    } else if (opts?.projectId !== undefined) {
+      item.projectId = opts.projectId || undefined;
+    }
+    return this.reindexFolder(item.id);
+  }
+
+  updateFolder(id: string, patch: { name?: string; projectId?: string | null }): KnowledgeFolder | null {
+    const folder = this.data.folders.find((f) => f.id === id);
+    if (!folder) return null;
+    if (patch.name !== undefined && patch.name.trim()) folder.name = patch.name.trim();
+    if (patch.projectId !== undefined) folder.projectId = patch.projectId || undefined;
+    this.save();
+    return { ...folder, watching: this.watchers.has(folder.id) };
   }
 
   removeFolder(id: string): boolean {
@@ -366,19 +525,30 @@ export class LocalKnowledgeBase {
       }
     }
     this.save();
+    this.saveVectorCache();
     return true;
   }
 
   reindexFolder(id: string): KnowledgeFolder {
     const folder = this.data.folders.find((f) => f.id === id);
     if (!folder) throw new Error(`找不到知识库目录: ${id}`);
-    const files = existsSync(folder.path) ? collectFiles(folder.path) : [];
+    const isSingleFile = folder.kind === "file" || (existsSync(folder.path) && statSync(folder.path).isFile());
+    if (isSingleFile) folder.kind = "file";
+    const files = !existsSync(folder.path)
+      ? []
+      : isSingleFile
+        ? [folder.path]
+        : collectFiles(folder.path);
+
     const seen = new Set<string>();
+    const extCounts: Record<string, number> = {};
     let chunkCount = 0;
 
     for (const abs of files) {
       const key = `${folder.id}::${abs}`;
       seen.add(key);
+      const ext = extname(abs).toLowerCase() || ".txt";
+      extCounts[ext] = (extCounts[ext] ?? 0) + 1;
       let st;
       try { st = statSync(abs); } catch { continue; }
       const prev = this.data.files[key];
@@ -387,10 +557,9 @@ export class LocalKnowledgeBase {
         continue;
       }
       try {
-        const ext = extname(abs).toLowerCase();
         const text = RICH_DOC_EXT.has(ext) ? extractRichDocumentText(abs) : readFileSync(abs, "utf8");
-        if (!text || text.includes("\0")) continue; // 跳过空/二进制文件
-        const rel = relative(folder.path, abs) || basename(abs);
+        if (!text || text.includes("\0")) continue;
+        const rel = isSingleFile ? basename(abs) : (relative(folder.path, abs) || basename(abs));
         const chunks = chunkTextByLines(folder.id, abs, rel, text);
         if (prev) for (const c of prev.chunks) this.removeChunkFromIndex(c.id);
         this.data.files[key] = { mtimeMs: st.mtimeMs, size: st.size, chunks };
@@ -399,7 +568,6 @@ export class LocalKnowledgeBase {
       } catch { /* ignore unreadable */ }
     }
 
-    // 清理已删除的文件缓存
     for (const key of Object.keys(this.data.files)) {
       if (key.startsWith(`${folder.id}::`) && !seen.has(key)) {
         for (const c of this.data.files[key]!.chunks) this.removeChunkFromIndex(c.id);
@@ -409,15 +577,17 @@ export class LocalKnowledgeBase {
 
     folder.fileCount = seen.size;
     folder.chunkCount = chunkCount;
+    folder.extCounts = extCounts;
     folder.indexedAt = Date.now();
     this.save();
-    return { ...folder };
+    return { ...folder, watching: this.watchers.has(folder.id) };
   }
 
   reindexAll(): KnowledgeFolder[] {
     return this.data.folders.map((f) => this.reindexFolder(f.id));
   }
 
+  /** BM25 倒排索引快速检索 */
   search(query: string, opts?: { limit?: number; folderId?: string; projectId?: string }): KnowledgeSearchHit[] {
     const q = query.trim();
     if (!q) return [];
@@ -426,15 +596,9 @@ export class LocalKnowledgeBase {
     const qLower = q.toLowerCase();
     if (!qTokens.length) return [];
 
-    const folderMap = new Map<string, KnowledgeFolder>();
-    for (const f of this.data.folders) {
-      if (opts?.folderId && f.id !== opts.folderId) continue;
-      if (opts?.projectId && f.projectId && f.projectId !== opts.projectId) continue;
-      folderMap.set(f.id, f);
-    }
+    const folderMap = this.eligibleFolders(opts);
     if (!folderMap.size) return [];
 
-    // 倒排索引召回候选集 + BM25 打分（不再全量扫盘重分词）
     const candidates = new Set<string>();
     for (const tok of qTokens) {
       const posting = this.inverted.get(tok);
@@ -485,6 +649,7 @@ export class LocalKnowledgeBase {
         startLine: ch.startLine,
         endLine: ch.endLine,
         score: Number(score.toFixed(3)),
+        matchMode: "bm25",
         snippet: ch.text.slice(0, 680),
       });
     }
@@ -493,11 +658,143 @@ export class LocalKnowledgeBase {
     return scored.slice(0, limit);
   }
 
+  private eligibleFolders(opts?: { folderId?: string; projectId?: string }): Map<string, KnowledgeFolder> {
+    const folderMap = new Map<string, KnowledgeFolder>();
+    for (const f of this.data.folders) {
+      if (opts?.folderId && f.id !== opts.folderId) continue;
+      if (opts?.projectId && f.projectId && f.projectId !== opts.projectId) continue;
+      folderMap.set(f.id, f);
+    }
+    return folderMap;
+  }
+
+  /**
+   * 混合检索（BM25 词法倒排 + 语义向量 RRF 融合）：
+   * - 未启用语义向量或向量计算异常时自动无感降级为 BM25
+   * - 首次检索时懒向量化候选切片并落盘缓存，后续毫秒级命中
+   */
+  async searchHybrid(query: string, opts?: { limit?: number; folderId?: string; projectId?: string }): Promise<KnowledgeSearchHit[]> {
+    const q = query.trim();
+    if (!q) return [];
+    const limit = Math.min(Math.max(opts?.limit ?? 8, 1), 20);
+    const bm25Hits = this.search(q, { ...opts, limit: 20 });
+
+    const emb = this.embedderProvider?.() ?? null;
+    if (!emb) return bm25Hits.slice(0, limit);
+
+    const folderMap = this.eligibleFolders(opts);
+    if (!folderMap.size) return bm25Hits.slice(0, limit);
+
+    try {
+      if (this.vecCacheId !== emb.id) {
+        this.vecCacheId = emb.id;
+        this.vecMap.clear();
+      }
+      const eligibleChunks: KnowledgeChunk[] = [];
+      for (const ch of this.chunkById.values()) {
+        if (folderMap.has(ch.folderId)) eligibleChunks.push(ch);
+      }
+      if (!eligibleChunks.length) return bm25Hits.slice(0, limit);
+
+      // 增量补算缺失的切片向量（单次上限 160 片，避免超大仓库首次检索卡顿）
+      const missing = eligibleChunks
+        .filter((ch) => this.vecMap.get(ch.id)?.h !== hashChunk(ch.text))
+        .slice(0, 160);
+      if (missing.length) {
+        for (let i = 0; i < missing.length; i += 16) {
+          const batch = missing.slice(i, i + 16);
+          const vecs = await emb.embedMany(
+            batch.map((c) => `${c.relPath}\n${c.text.slice(0, 900)}`),
+            "passage",
+          );
+          batch.forEach((c, idx) => {
+            const v = vecs[idx];
+            if (v && v.length) {
+              this.vecMap.set(c.id, { h: hashChunk(c.text), v: new Float32Array(v) });
+            }
+          });
+        }
+        this.saveVectorCache();
+      }
+
+      const [qv] = await emb.embedMany([q], "query");
+      if (!qv || !qv.length) return bm25Hits.slice(0, limit);
+
+      const minSem = Math.max(0.32, emb.minScore - 0.14);
+      const semRanked: Array<{ ch: KnowledgeChunk; folder: KnowledgeFolder; sim: number }> = [];
+      for (const ch of eligibleChunks) {
+        const entry = this.vecMap.get(ch.id);
+        if (!entry) continue;
+        const sim = dotProduct(entry.v, qv);
+        if (sim < minSem) continue;
+        const folder = folderMap.get(ch.folderId);
+        if (folder) semRanked.push({ ch, folder, sim });
+      }
+      semRanked.sort((a, b) => b.sim - a.sim);
+      const topSem = semRanked.slice(0, 20);
+
+      // Reciprocal Rank Fusion (RRF) 融合 BM25 与语义排序
+      const RRF_K = 60;
+      const fused = new Map<string, {
+        hit: KnowledgeSearchHit;
+        rrf: number;
+        hasBm25: boolean;
+        hasSem: boolean;
+      }>();
+
+      bm25Hits.forEach((h, idx) => {
+        const key = `${h.folderId}:${h.relPath}:${h.startLine}`;
+        fused.set(key, {
+          hit: h,
+          rrf: 1 / (RRF_K + idx + 1),
+          hasBm25: true,
+          hasSem: false,
+        });
+      });
+
+      topSem.forEach(({ ch, folder, sim }, idx) => {
+        const key = `${ch.folderId}:${ch.relPath}:${ch.startLine}`;
+        const prev = fused.get(key);
+        const add = 1.15 / (RRF_K + idx + 1);
+        if (prev) {
+          prev.rrf += add;
+          prev.hasSem = true;
+          prev.hit.matchMode = "hybrid";
+          prev.hit.score = Number((prev.hit.score + sim * 1.5).toFixed(3));
+        } else {
+          fused.set(key, {
+            hit: {
+              folderId: folder.id,
+              folderName: folder.name,
+              path: ch.path,
+              relPath: ch.relPath,
+              startLine: ch.startLine,
+              endLine: ch.endLine,
+              score: Number((sim * 2.4).toFixed(3)),
+              matchMode: "semantic",
+              snippet: ch.text.slice(0, 680),
+            },
+            rrf: add,
+            hasBm25: false,
+            hasSem: true,
+          });
+        }
+      });
+
+      return [...fused.values()]
+        .sort((a, b) => b.rrf - a.rrf || b.hit.score - a.hit.score)
+        .slice(0, limit)
+        .map((x) => x.hit);
+    } catch {
+      return bm25Hits.slice(0, limit);
+    }
+  }
+
   /** 格式化为模型可直接引用行号的上下文片段 */
   formatHitsForPrompt(hits: KnowledgeSearchHit[]): string {
     if (!hits.length) return "（本地知识库未找到相关片段）";
     return hits.map((h, i) =>
-      `[${i + 1}] [${h.relPath}:L${h.startLine}-L${h.endLine}](app:file/${h.path})（来源目录：${h.folderName}，相关度 ${h.score}）\n${h.snippet}`,
+      `[${i + 1}] [${h.relPath}:L${h.startLine}-L${h.endLine}](app:file/${h.path})（来源：${h.folderName}，相关度 ${h.score}${h.matchMode === "hybrid" ? " · 混合召回" : h.matchMode === "semantic" ? " · 语义召回" : ""}）\n${h.snippet}`,
     ).join("\n\n");
   }
 }

@@ -37,7 +37,14 @@ export interface ExtremeIpcDeps {
   distDir: string;
   store: Store;
   board: IssueBoard;
-  memory: { add: (botId: string, entry: { kind: "fact" | "rule" | "note"; content: string }) => unknown };
+  memory: {
+    add: (botId: string, entry: { kind: "fact" | "rule" | "note"; content: string }) => unknown;
+    search?: (botId: string, q: string, limit?: number) => Array<{ kind: string; content: string }>;
+  };
+  getPipelines?: () => {
+    list: () => Array<{ id: string; name: string; enabled: boolean; trigger: { kind: string }; runCount: number; lastStatus?: string }>;
+    triggerPipeline: (id: string, ctx: { payload?: string }) => Promise<{ id: string; status: string; error?: string }>;
+  } | null;
   secrets: SecretStore;
   checkpoints: FileCheckpointStore;
   governor?: BudgetGovernor;
@@ -135,6 +142,45 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
       sendUi("issues:changed", { id: created.id });
       return { id: created.id, title: created.title, status: created.status };
     },
+    updateIssue: (id, patch) => {
+      const res = board.update(id, patch as any);
+      if (!res.ok) return null;
+      sendUi("issues:changed", { id: res.issue.id });
+      return { id: res.issue.id, title: res.issue.title, status: res.issue.status, priority: res.issue.priority };
+    },
+    searchMemory: (query, botId) => {
+      if (!memory.search) return [];
+      const botsToSearch = botId
+        ? store.listBots().filter((b) => b.id === botId || b.name === botId)
+        : store.listBots().filter((b) => !b.hidden).slice(0, 8);
+      const out: Array<{ botId: string; kind: string; content: string }> = [];
+      for (const b of botsToSearch) {
+        const hits = memory.search(b.id, query, 5) ?? [];
+        for (const h of hits) {
+          out.push({ botId: b.id, kind: h.kind, content: dlp.scrub(h.content).text });
+        }
+      }
+      return out.slice(0, 20);
+    },
+    listPipelines: () => {
+      const mgr = deps.getPipelines?.();
+      if (!mgr) return [];
+      return mgr.list().map((p) => ({
+        id: p.id,
+        name: p.name,
+        enabled: p.enabled,
+        triggerKind: p.trigger.kind,
+        runCount: p.runCount,
+        lastStatus: p.lastStatus,
+      }));
+    },
+    triggerPipeline: async (pipelineId, payload) => {
+      const mgr = deps.getPipelines?.();
+      if (!mgr) return { ok: false, error: "流水线引擎尚未就绪" };
+      const run = await mgr.triggerPipeline(pipelineId, { payload: payload || "外部 MCP 客户端触发" });
+      return { ok: run.status === "ok", runId: run.id, status: run.status, error: run.error };
+    },
+    onCallLogged: () => sendUi("app:changed", "localMcp"),
     askBot: async (botId, prompt) => {
       const bot = store.getBot(botId) ?? store.listBots().find((b) => b.name === botId || b.isMaster);
       if (!bot) throw new Error(`找不到智能体：${botId}`);

@@ -30,20 +30,27 @@ import {
   Workflow,
   AudioLines,
   Copy,
+  ChevronDown,
+  ChevronRight,
+  History,
 } from "lucide-react";
 import { useAppStore, type SpaceId } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
 import { RoutineCalendar } from "./RoutineCalendar";
 import { LocalMcpServerCard } from "./ExtremePanels";
 import { SectionAbout, SectionGeneral, SectionSecurity } from "./SystemSettingsSections";
-import { MemoryBrainGraphView } from "./MemoryBrainGraphView";
+import { KnowledgeBasePanel } from "./KnowledgeBasePanel";
+import { MemoryCenterPanel } from "./MemoryCenterPanel";
 import { TeamPlaybooksStudio } from "./TeamPlaybooksStudio";
 import { ComputeMeshPanel } from "./ComputeMeshPanel";
 import { MobileCompanionPanel } from "./MobileCompanionPanel";
 import { CodingCliHub } from "./CodingCliHub";
 import { IntegrationsHub } from "./IntegrationsHub";
 import { AutomationPipelinesPanel } from "./AutomationPipelinesPanel";
+import { McpEcosystemPanel } from "./McpEcosystemPanel";
+import { SkillsStudioPanel } from "./SkillsStudioPanel";
 import { VoiceAndVectorSection } from "./VoiceAndVectorSection";
+import { describeCronHuman } from "../lib/cronHuman";
 
 interface ProviderRow {
   id: string;
@@ -70,10 +77,19 @@ interface DiscoveryReport {
 
 interface RoutineTaskRow {
   id: string;
+  botId?: string;
   name: string;
   cron?: string;
+  kind?: "cron" | "once";
   prompt?: string;
   enabled?: boolean;
+  nextRunAt?: number;
+  lastRunAt?: number;
+  lastResult?: "ok" | "error" | "running" | "quiet";
+  lastError?: string;
+  runCount?: number;
+  rememberLast?: boolean;
+  history?: Array<{ at: number; ok?: boolean; result?: string; durationMs?: number; error?: string; summary?: string }>;
 }
 
 interface ChannelRow {
@@ -86,6 +102,16 @@ interface ChannelRow {
   running?: boolean;
   transportLabel?: string;
   lastError?: string;
+  lastMessageAt?: number;
+  allowedChatIds?: string[];
+  webhookUrl?: string;
+  appId?: string;
+  targetEmail?: string;
+  hasToken?: boolean;
+  hasSignSecret?: boolean;
+  hasAppToken?: boolean;
+  hasAppSecret?: boolean;
+  remoteApproval?: boolean;
 }
 
 interface KbFolderRow {
@@ -527,6 +553,14 @@ function SectionModels() {
   );
 }
 
+const CRON_PRESETS = [
+  { label: "每天 9:00", cron: "0 9 * * *" },
+  { label: "工作日 9:00", cron: "0 9 * * 1-5" },
+  { label: "每小时整点", cron: "0 * * * *" },
+  { label: "每 30 分钟", cron: "*/30 * * * *" },
+  { label: "每周一 10:00", cron: "0 10 * * 1" },
+] as const;
+
 function SectionTasks() {
   const bots = useAppStore((s) => s.bots);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -535,11 +569,14 @@ function SectionTasks() {
   const [tasks, setTasks] = useState<RoutineTaskRow[]>([]);
   const [calendarRev, setCalendarRev] = useState(0);
   const [showCreate, setShowCreate] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [newCron, setNewCron] = useState("0 9 * * *");
   const [newPrompt, setNewPrompt] = useState("");
   const [newBotId, setNewBotId] = useState("");
-  const [creating, setCreating] = useState(false);
+  const [rememberLast, setRememberLast] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const load = async () => {
     setTasks(((await getBridge()?.tasks.list()) as RoutineTaskRow[]) ?? []);
@@ -547,44 +584,85 @@ function SectionTasks() {
   };
   useEffect(() => { void load(); }, []);
 
-  const handleCreateTask = async (e: React.FormEvent) => {
+  const resetForm = () => {
+    setEditingId(null);
+    setNewName("");
+    setNewCron("0 9 * * *");
+    setNewPrompt("");
+    setNewBotId("");
+    setRememberLast(false);
+  };
+
+  const startEditTask = (t: RoutineTaskRow) => {
+    setEditingId(t.id);
+    setNewName(t.name || "");
+    setNewCron(t.cron || "0 9 * * *");
+    setNewPrompt(t.prompt || "");
+    setNewBotId(t.botId || "");
+    setRememberLast(Boolean(t.rememberLast));
+    setShowCreate(true);
+  };
+
+  const handleSaveTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newPrompt.trim() || creating) return;
-    const targetBotId = newBotId || bots.find((b) => b.isMaster)?.id || bots[0]?.id;
-    if (!targetBotId) {
-      pushToast({ tone: "warn", title: "请先创建至少一个智能体" });
-      return;
-    }
-    setCreating(true);
+    if (!newName.trim() || !newPrompt.trim() || saving) return;
+    setSaving(true);
     try {
-      await getBridge()?.tasks.create({
-        botId: targetBotId,
-        name: newName.trim(),
-        cron: newCron.trim() || "0 9 * * *",
-        prompt: newPrompt.trim(),
-      });
-      setNewName("");
-      setNewPrompt("");
+      if (editingId) {
+        await getBridge()?.tasks.update(editingId, {
+          name: newName.trim(),
+          cron: newCron.trim() || "0 9 * * *",
+          prompt: newPrompt.trim(),
+          rememberLast,
+        });
+        pushToast({ tone: "success", title: `已更新例行任务「${newName.trim()}」` });
+      } else {
+        const targetBotId = newBotId || bots.find((b) => b.isMaster)?.id || bots[0]?.id;
+        if (!targetBotId) {
+          pushToast({ tone: "warn", title: "请先创建至少一个智能体" });
+          return;
+        }
+        await getBridge()?.tasks.create({
+          botId: targetBotId,
+          name: newName.trim(),
+          cron: newCron.trim() || "0 9 * * *",
+          prompt: newPrompt.trim(),
+          rememberLast,
+        });
+        pushToast({ tone: "success", title: "已创建例行定时任务" });
+      }
+      resetForm();
       setShowCreate(false);
       await load();
-      pushToast({ tone: "success", title: "已创建例行定时任务" });
     } catch (err) {
-      pushToast({ tone: "error", title: "创建失败", detail: formatError(err) });
+      pushToast({ tone: "error", title: editingId ? "更新失败" : "创建失败", detail: formatError(err) });
     } finally {
-      setCreating(false);
+      setSaving(false);
     }
   };
 
   const handleCopyWebhook = async (taskId: string) => {
     try {
-      const r = (await getBridge()?.tasks.ensureWebhook?.(taskId)) as { url?: string; token?: string; error?: string } | undefined;
-      const url = r?.url;
+      const api = getBridge();
+      if (!api) return;
+      const gw = (await api.connect?.gateway?.().catch(() => null)) as { running?: boolean; port?: number } | null;
+      let port = Number(gw?.port) || 8787;
+      if (!gw?.running) {
+        const started = await api.connect?.setGateway?.({ enabled: true, port, host: "127.0.0.1" }).catch(() => null);
+        if (started?.info?.port) port = Number(started.info.port) || port;
+      }
+      const r = (await api.tasks.ensureWebhook?.(taskId)) as { webhookToken?: string; url?: string; error?: string } | undefined;
+      const url = r?.url || (r?.webhookToken ? `http://127.0.0.1:${port}/routines/${r.webhookToken}` : "");
       if (!url) {
-        pushToast({ tone: "warn", title: r?.error || "请先在「能力中心 → 网关」启动本地入站网关" });
+        pushToast({ tone: "warn", title: r?.error || "生成 Webhook 令牌失败，请稍后重试" });
         return;
       }
-      await navigator.clipboard?.writeText?.(url);
-      pushToast({ tone: "success", title: "已复制入站 Webhook URL", detail: url });
+      try {
+        await api.system?.copy?.(url);
+      } catch {
+        await navigator.clipboard?.writeText?.(url);
+      }
+      pushToast({ tone: "success", title: "已复制入站 Webhook URL（本地网关已就绪）", detail: url });
     } catch (err) {
       pushToast({ tone: "error", title: "生成 Webhook 失败", detail: formatError(err) });
     }
@@ -595,12 +673,19 @@ function SectionTasks() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-base font-semibold">例行定时任务</h2>
-          <p className="mt-0.5 text-xs text-[var(--fg-muted)]">无人值守自动执行并汇报，敏感操作停在批准点。</p>
+          <p className="mt-0.5 text-xs text-[var(--fg-muted)]">无人值守自动执行并汇报，敏感操作停在批准点；支持编辑、历史追溯与入站 Webhook 触发。</p>
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowCreate((v) => !v)}
+            onClick={() => {
+              if (showCreate && !editingId) {
+                setShowCreate(false);
+              } else {
+                resetForm();
+                setShowCreate(true);
+              }
+            }}
             className="btn-apex-primary inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium"
           >
             <Plus className="h-3.5 w-3.5" /> 新建例行
@@ -612,7 +697,10 @@ function SectionTasks() {
       </div>
 
       {showCreate && (
-        <form onSubmit={(e) => void handleCreateTask(e)} className="craft-card space-y-2.5 rounded-2xl p-4 text-xs">
+        <form onSubmit={(e) => void handleSaveTask(e)} className="craft-card space-y-2.5 rounded-2xl p-4 text-xs ring-1 ring-[var(--border-strong)]">
+          <div className="font-semibold text-[var(--fg-primary)]">
+            {editingId ? "编辑例行定时任务" : "新建例行定时任务"}
+          </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <input
               value={newName}
@@ -630,8 +718,9 @@ function SectionTasks() {
             />
             <select
               value={newBotId}
+              disabled={!!editingId}
               onChange={(e) => setNewBotId(e.target.value)}
-              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none"
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none disabled:opacity-60"
             >
               <option value="">默认主控智能体</option>
               {bots.map((b) => (
@@ -639,6 +728,36 @@ function SectionTasks() {
               ))}
             </select>
           </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[10.5px] text-[var(--fg-muted)]">快捷周期：</span>
+            {CRON_PRESETS.map((p) => (
+              <button
+                key={p.cron}
+                type="button"
+                onClick={() => setNewCron(p.cron)}
+                className={`cursor-pointer rounded-md border px-2 py-0.5 text-[10.5px] transition-colors ${
+                  newCron.trim() === p.cron
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)]"
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          {(() => {
+            const info = describeCronHuman(newCron);
+            return (
+              <div className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                info.valid
+                  ? "border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-700 dark:text-emerald-300"
+                  : "border-rose-500/30 bg-rose-500/[0.06] text-rose-600 dark:text-rose-400"
+              }`}>
+                {info.summary}
+                {info.nextRunText ? ` · 下次执行：${info.nextRunText}` : ""}
+              </div>
+            );
+          })()}
           <textarea
             rows={2}
             value={newPrompt}
@@ -647,13 +766,26 @@ function SectionTasks() {
             required
             className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]"
           />
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setShowCreate(false)} className="cursor-pointer rounded-lg px-3 py-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]">
-              取消
-            </button>
-            <button type="submit" disabled={creating} className="btn-apex-primary cursor-pointer rounded-lg px-3.5 py-1 font-medium disabled:opacity-45">
-              {creating ? "创建中…" : "保存并启用"}
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--fg-secondary)]">
+              <input type="checkbox" checked={rememberLast} onChange={(e) => setRememberLast(e.target.checked)} />
+              <span>记住上次结论（仅汇报新增变化，减少重复打扰）</span>
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  resetForm();
+                  setShowCreate(false);
+                }}
+                className="cursor-pointer rounded-lg px-3 py-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
+              >
+                取消
+              </button>
+              <button type="submit" disabled={saving} className="btn-apex-primary cursor-pointer rounded-lg px-3.5 py-1 font-medium disabled:opacity-45">
+                {saving ? "保存中…" : editingId ? "保存修改" : "保存并启用"}
+              </button>
+            </div>
           </div>
         </form>
       )}
@@ -691,7 +823,10 @@ function SectionTasks() {
           </p>
           <button
             type="button"
-            onClick={() => setShowCreate(true)}
+            onClick={() => {
+              resetForm();
+              setShowCreate(true);
+            }}
             className="mt-4 cursor-pointer rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
           >
             立即创建例行任务
@@ -699,52 +834,173 @@ function SectionTasks() {
         </div>
       ) : (
         <div className="space-y-2">
-          {tasks.map((t: any) => (
-            <div key={t.id} className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-xs">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 font-semibold">
-                  <span>{t.name}</span>
-                  <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]">
-                    {t.kind === "once" ? "单次提醒" : t.cron || "单次"}
-                  </span>
+          {tasks.map((t) => {
+            const botName = bots.find((b) => b.id === t.botId)?.name;
+            const hist = Array.isArray(t.history) ? [...t.history].reverse() : [];
+            const histOpen = expandedHistoryId === t.id;
+            return (
+              <div key={t.id} className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 font-semibold">
+                      <span className="text-[var(--fg-primary)]">{t.name}</span>
+                      <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]">
+                        {t.kind === "once" ? "单次提醒" : t.cron || "单次"}
+                      </span>
+                      {t.kind !== "once" && t.cron && describeCronHuman(t.cron).valid && (
+                        <span className="text-[10.5px] font-normal text-[var(--fg-secondary)]">
+                          {describeCronHuman(t.cron).summary}
+                        </span>
+                      )}
+                      {botName && (
+                        <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                          @{botName}
+                        </span>
+                      )}
+                      {t.lastResult === "error" && (
+                        <span className="rounded-md bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-500 dark:text-rose-400">
+                          上次失败
+                        </span>
+                      )}
+                      {t.lastResult === "running" && (
+                        <span className="rounded-md bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-500 dark:text-sky-400">
+                          执行中
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-[var(--fg-muted)]">{t.prompt}</div>
+                    {t.lastError && (
+                      <div className="mt-0.5 truncate text-[10.5px] text-rose-500 dark:text-rose-400">
+                        最近错误：{t.lastError}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {hist.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedHistoryId(histOpen ? null : t.id)}
+                        title="展开最近运行历史"
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)]"
+                      >
+                        <History className="h-3 w-3" />
+                        <span>{hist.length}</span>
+                        {histOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => startEditTask(t)}
+                      title="编辑任务"
+                      className="cursor-pointer rounded-lg border border-[var(--border-subtle)] p-1.5 text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyWebhook(t.id)}
+                      title="复制该任务的入站 Webhook URL（网关未启时自动拉起）"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)]"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Webhook
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await (getBridge()?.tasks.setEnabled?.(t.id, !t.enabled) ??
+                          getBridge()?.tasks.update(t.id, { enabled: !t.enabled }));
+                        await load();
+                      }}
+                      className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-medium ${t.enabled ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}
+                    >
+                      {t.enabled ? "已启用" : "已暂停"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await getBridge()?.tasks.runNow(t.id);
+                        await load();
+                        pushToast({ tone: "success", title: `已触发「${t.name}」立即执行` });
+                      }}
+                      title="立即运行"
+                      className="cursor-pointer rounded-lg border border-[var(--border-subtle)] p-1.5 hover:bg-[var(--bg-elevated)]"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" onClick={async () => { await getBridge()?.tasks.remove(t.id); await load(); }} title="删除任务" className="cursor-pointer rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10">
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="mt-0.5 truncate text-[11px] text-[var(--fg-muted)]">{t.prompt}</div>
+
+                {histOpen && hist.length > 0 && (
+                  <div className="space-y-1 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-2.5">
+                    <div className="text-[10.5px] font-medium text-[var(--fg-muted)]">最近执行记录（最多保留 20 条）</div>
+                    {hist.slice(0, 10).map((h, i) => {
+                      const isOk = h.ok !== false && h.result !== "error";
+                      return (
+                        <div key={`${h.at}-${i}`} className="flex items-center justify-between gap-2 text-[11px]">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${isOk ? "bg-emerald-400" : "bg-rose-400"}`} />
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">
+                              {h.at ? new Date(h.at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "-"}
+                            </span>
+                            <span className={`truncate ${isOk ? "text-[var(--fg-secondary)]" : "text-rose-500 dark:text-rose-400"}`}>
+                              {h.error || h.summary || (h.result === "quiet" ? "无新变化（静默跳过）" : isOk ? "执行成功" : "执行失败")}
+                            </span>
+                          </div>
+                          {typeof h.durationMs === "number" && (
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">
+                              {(h.durationMs / 1000).toFixed(1)}s
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-              <div className="ml-3 flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyWebhook(t.id)}
-                  title="复制该任务的入站 Webhook URL"
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)]"
-                >
-                  <Copy className="h-3 w-3" />
-                  Webhook
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await (getBridge()?.tasks.setEnabled?.(t.id, !t.enabled) ??
-                      getBridge()?.tasks.update(t.id, { enabled: !t.enabled }));
-                    await load();
-                  }}
-                  className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-medium ${t.enabled ? "bg-emerald-500/15 text-emerald-600" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}
-                >
-                  {t.enabled ? "已启用" : "已暂停"}
-                </button>
-                <button type="button" onClick={async () => { await getBridge()?.tasks.runNow(t.id); await load(); }} title="立即运行" className="cursor-pointer rounded-lg border border-[var(--border-subtle)] p-1.5 hover:bg-[var(--bg-elevated)]">
-                  <Play className="h-3.5 w-3.5" />
-                </button>
-                <button type="button" onClick={async () => { await getBridge()?.tasks.remove(t.id); await load(); }} title="删除任务" className="cursor-pointer rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10">
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
   );
 }
+
+const CHANNEL_SETUP_GUIDES: Record<ChannelRow["kind"], string[]> = {
+  feishu: [
+    "在飞书开放平台创建企业自建应用 → 复制 App ID 与 App Secret 填入下方（零公网域名双向长连接）。",
+    "进入「事件与回调」→ 选择「使用长连接接收事件」→ 添加事件 im.message.receive_v1。",
+    "保存后点击卡片上的「配对捕获 Chat ID」，在飞书发一句 hi 即可自动加入白名单。",
+  ],
+  dingtalk: [
+    "在钉钉开放平台创建应用机器人 → 开启「Stream 模式」（无需公网域名）。",
+    "复制 Client ID（AppKey）与 Client Secret 填入下方并保存，软件会自动建立 Stream WS 双向连接。",
+    "若仅需单向群通知，也可只填群自定义机器人的 Webhook URL + 加签密钥。",
+  ],
+  telegram: [
+    "在 Telegram 找 @BotFather 发送 /newbot，拿到形如 123456:ABC... 的 Bot Token。",
+    "填好保存后点击卡片「配对捕获 Chat ID」→ 手机给机器人发一句 hi → 一键加入白名单即可远程遥控与审批。",
+  ],
+  slack: [
+    "在 api.slack.com 创建 App → 开启 Socket Mode 生成 App Token（xapp-...）。",
+    "在 OAuth & Permissions 添加 app_mentions:read、im:history、chat:write，安装后复制 Bot Token（xoxb-...）。",
+    "启用 Event Subscriptions 订阅 message.im / app_mention，零域名双向即刻上线。",
+  ],
+  discord: [
+    "在 Discord Developer Portal 创建 Bot → 开启 MESSAGE CONTENT INTENT。",
+    "复制 Bot Token 填入下方，将机器人拉入你的服务器，点「配对捕获 Chat ID」发句 hi 自动锁定频道。",
+  ],
+  wecom: [
+    "在企业微信群聊添加「群机器人」，复制 Webhook 地址即可秒通 Markdown 推送。",
+    "如需接收群消息，可将本地网关回调地址通过内网穿透映射后填入企业微信回调配置。",
+  ],
+  email: [
+    "填写收件人邮箱 + Resend API Key（re_...），或填写你自己的邮件中继 Webhook URL 即可接收定时简报。",
+  ],
+};
 
 function SectionChannels() {
   const bots = useAppStore((s) => s.bots);
@@ -752,6 +1008,8 @@ function SectionChannels() {
   const [list, setList] = useState<ChannelRow[]>([]);
   const [msg, setMsg] = useState("");
   const [adding, setAdding] = useState(false);
+  const [showGuide, setShowGuide] = useState(true);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [kind, setKind] = useState<ChannelRow["kind"]>("feishu");
   const [name, setName] = useState("");
   const [botId, setBotId] = useState("");
@@ -763,58 +1021,129 @@ function SectionChannels() {
   const [webhookUrl, setWebhookUrl] = useState("");
   const [signSecret, setSignSecret] = useState("");
   const [targetEmail, setTargetEmail] = useState("");
+  const [remoteApproval, setRemoteApproval] = useState(true);
   const [gwPort, setGwPort] = useState(8787);
+  const [pairingStates, setPairingStates] = useState<
+    Record<string, { active: boolean; expiresAt?: number; captured?: { chatId: string; senderName?: string; text?: string; at: number } }>
+  >({});
 
   const load = async () => {
+    const api = getBridge();
     const [rows, gw] = await Promise.all([
-      getBridge()?.channels.list().catch(() => []),
-      getBridge()?.connect?.gateway?.().catch(() => null),
+      api?.channels.list().catch(() => []),
+      api?.connect?.gateway?.().catch(() => null),
     ]);
-    setList((rows as ChannelRow[]) ?? []);
+    const listRows = (rows as ChannelRow[]) ?? [];
+    setList(listRows);
     if (gw?.port) setGwPort(Number(gw.port) || 8787);
+    if (api?.channels.pairingState && listRows.length > 0) {
+      const pairs = await Promise.all(
+        listRows.map(async (c) => [c.id, await api.channels.pairingState!(c.id).catch(() => ({ active: false }))] as const),
+      );
+      setPairingStates(Object.fromEntries(pairs));
+    }
   };
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+    const unsub = getBridge()?.onAppChanged?.((what) => {
+      if (what === "channels") void load();
+    });
+    return () => { unsub?.(); };
+  }, []);
   useEffect(() => {
     if (!botId && bots.length > 0) setBotId(bots.find((b) => b.isMaster)?.id || bots[0]!.id);
   }, [bots, botId]);
+  // 有渠道正在 90s 配对监听时轻轮询刷新状态，确保第一时间弹出捕获到的 Chat ID
+  useEffect(() => {
+    const anyActive = Object.values(pairingStates).some((s) => s.active);
+    if (!anyActive) return;
+    const t = setInterval(() => void load(), 2000);
+    return () => clearInterval(t);
+  }, [pairingStates]);
 
-  const handleAdd = async (e: React.FormEvent) => {
+  const resetChannelForm = () => {
+    setEditingId(null);
+    setName("");
+    setBotToken("");
+    setAppToken("");
+    setAppId("");
+    setAppSecret("");
+    setAllowedChatIds("");
+    setWebhookUrl("");
+    setSignSecret("");
+    setTargetEmail("");
+    setRemoteApproval(true);
+  };
+
+  const startEditChannel = (c: ChannelRow) => {
+    setEditingId(c.id);
+    setKind(c.kind);
+    setName(c.name || "");
+    setBotId(c.botId || bots[0]?.id || "");
+    setBotToken("");
+    setAppToken("");
+    setAppId(c.appId || "");
+    setAppSecret("");
+    setAllowedChatIds((c.allowedChatIds || []).join(", "));
+    setWebhookUrl(c.webhookUrl || "");
+    setSignSecret("");
+    setTargetEmail(c.targetEmail || "");
+    setRemoteApproval(c.remoteApproval !== false);
+    setAdding(true);
+  };
+
+  const editingRow = editingId ? list.find((x) => x.id === editingId) : undefined;
+
+  const handleSaveChannel = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetBot = botId || bots[0]?.id;
     if (!name.trim() || !targetBot) return;
     try {
       await getBridge()?.channels.upsert({
+        ...(editingId ? { id: editingId } : {}),
         kind,
         name: name.trim(),
         botId: targetBot,
-        enabled: true,
-        botToken: botToken.trim() || undefined,
-        appToken: appToken.trim() || undefined,
+        enabled: editingRow ? editingRow.enabled !== false : true,
+        botToken: botToken.trim() || (editingId ? "__keep__" : undefined),
+        appToken: appToken.trim() || (editingId ? "__keep__" : undefined),
         appId: appId.trim() || undefined,
-        appSecret: appSecret.trim() || undefined,
+        appSecret: appSecret.trim() || (editingId ? "__keep__" : undefined),
         allowedChatIds: allowedChatIds
           .split(/[,，\s]+/)
           .map((x) => x.trim())
           .filter(Boolean),
         webhookUrl: webhookUrl.trim() || undefined,
-        signSecret: signSecret.trim() || undefined,
+        signSecret: signSecret.trim() || (editingId ? "__keep__" : undefined),
         targetEmail: targetEmail.trim() || undefined,
+        remoteApproval,
       });
-      setName("");
-      setBotToken("");
-      setAppToken("");
-      setAppId("");
-      setAppSecret("");
-      setAllowedChatIds("");
-      setWebhookUrl("");
-      setSignSecret("");
-      setTargetEmail("");
+      resetChannelForm();
       setAdding(false);
       await load();
-      pushToast({ tone: "success", title: "渠道桥接已加密保存并激活" });
+      pushToast({ tone: "success", title: editingId ? "渠道配置已更新" : "渠道桥接已加密保存并激活" });
     } catch (err) {
       setMsg(formatError(err));
     }
+  };
+
+  const handleApplyCapturedChatId = async (c: ChannelRow, chatId: string) => {
+    const merged = Array.from(new Set([...(c.allowedChatIds || []), chatId]));
+    await getBridge()?.channels.upsert({
+      id: c.id,
+      kind: c.kind,
+      name: c.name,
+      botId: c.botId || bots[0]?.id || "",
+      enabled: c.enabled !== false,
+      botToken: "__keep__",
+      appToken: "__keep__",
+      appSecret: "__keep__",
+      signSecret: "__keep__",
+      allowedChatIds: merged,
+    });
+    await getBridge()?.channels.stopPairing?.(c.id);
+    await load();
+    pushToast({ tone: "success", title: `已将 ${chatId} 加入「${c.name}」白名单` });
   };
 
   return (
@@ -822,14 +1151,21 @@ function SectionChannels() {
       <div className="craft-card rounded-2xl p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-[var(--fg-primary)]">7 渠道双向远程遥控桥接</h2>
+            <h2 className="text-sm font-semibold text-[var(--fg-primary)]">7 渠道双向远程遥控与手机审批桥接</h2>
             <p className="mt-1 text-xs text-[var(--fg-muted)]">
-              Telegram 长轮询 / Slack Socket Mode / Discord Gateway WS 支持零公网域名双向手机遥控；飞书 / 钉钉 / 企业微信支持加签推送 + OpenAPI 双向网关回调；全链路自动 DLP 脱敏与 0600 加密落盘。
+              飞书长连接 WS / 钉钉 Stream WS / Telegram 长轮询 / Slack Socket Mode / Discord Gateway WS 全部支持零公网域名双向遥控，并支持手机端回复「允许 / 拒绝」远程拍板本机高危审批与自动配对捕获 Chat ID。
             </p>
           </div>
           <button
             type="button"
-            onClick={() => setAdding((v) => !v)}
+            onClick={() => {
+              if (adding && !editingId) {
+                setAdding(false);
+              } else {
+                resetChannelForm();
+                setAdding(true);
+              }
+            }}
             className="btn-apex-primary inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
           >
             <Plus className="h-3.5 w-3.5" /> 新建渠道
@@ -840,19 +1176,32 @@ function SectionChannels() {
       {msg && <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--accent)]">{msg}</div>}
 
       {adding && (
-        <form onSubmit={handleAdd} className="craft-card space-y-3 rounded-2xl p-4 text-xs ring-1 ring-[var(--border-strong)]">
+        <form onSubmit={handleSaveChannel} className="craft-card space-y-3 rounded-2xl p-4 text-xs ring-1 ring-[var(--border-strong)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-[var(--fg-primary)]">
+              {editingId ? `编辑渠道「${editingRow?.name || name}」（密钥字段留空将保留原已加密凭证）` : "新建外部消息渠道"}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowGuide((v) => !v)}
+              className="cursor-pointer text-[11px] font-medium text-[var(--accent)] hover:underline"
+            >
+              {showGuide ? "隐藏 30 秒配置指引" : "显示 30 秒配置指引"}
+            </button>
+          </div>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <select
               value={kind}
+              disabled={!!editingId}
               onChange={(e) => setKind(e.target.value as ChannelRow["kind"])}
-              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none"
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none disabled:opacity-60"
             >
-              <option value="feishu">飞书（OpenAPI 双向 / 签名推送）</option>
-              <option value="dingtalk">钉钉（加签推送 / 开放平台双向）</option>
-              <option value="wecom">企业微信（Markdown 推送 / 回调）</option>
+              <option value="feishu">飞书（长连接 WS 零域名双向 / 签名推送）</option>
+              <option value="dingtalk">钉钉（Stream WS 零域名双向 / 加签推送）</option>
+              <option value="telegram">Telegram（长轮询零域名双向）</option>
               <option value="slack">Slack（Socket Mode 零域名双向 / Webhook）</option>
               <option value="discord">Discord（Gateway WS 零域名双向 / Webhook）</option>
-              <option value="telegram">Telegram（长轮询零域名双向）</option>
+              <option value="wecom">企业微信（Markdown 推送 / 回调）</option>
               <option value="email">Email 简报（Resend API / 中继）</option>
             </select>
             <input
@@ -873,99 +1222,176 @@ function SectionChannels() {
             </select>
           </div>
 
+          {showGuide && (
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2.5 text-[11px] text-[var(--fg-secondary)]">
+              <div className="mb-1 font-semibold text-[var(--fg-primary)]">30 秒上手指引</div>
+              <ol className="list-decimal space-y-0.5 pl-4 text-[var(--fg-muted)]">
+                {CHANNEL_SETUP_GUIDES[kind].map((step, i) => (
+                  <li key={i}>{step}</li>
+                ))}
+              </ol>
+            </div>
+          )}
+
           {kind === "telegram" && (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <input type="password" value={botToken} onChange={(e) => setBotToken(e.target.value)} placeholder="Telegram Bot Token（@BotFather 获取）" required className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
-              <input value={allowedChatIds} onChange={(e) => setAllowedChatIds(e.target.value)} placeholder="允许的 Chat ID（逗号分隔，建议填写）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input
+                type="password"
+                value={botToken}
+                onChange={(e) => setBotToken(e.target.value)}
+                placeholder={editingRow?.hasToken ? "已保存 Bot Token（留空保持不变）" : "Telegram Bot Token（@BotFather 获取）"}
+                required={!editingId}
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]"
+              />
+              <input value={allowedChatIds} onChange={(e) => setAllowedChatIds(e.target.value)} placeholder="允许的 Chat ID（可先留空，保存后用「配对捕获」）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
             </div>
           )}
 
           {kind === "slack" && (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <input type="password" value={appToken} onChange={(e) => setAppToken(e.target.value)} placeholder="Socket Mode App Token（xapp-...，填此项即开启零域名双向）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
-              <input type="password" value={botToken} onChange={(e) => setBotToken(e.target.value)} placeholder="Bot Token（xoxb-...，用于双向回发消息）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input type="password" value={appToken} onChange={(e) => setAppToken(e.target.value)} placeholder={editingRow?.hasAppToken ? "已保存 App Token（留空保持不变）" : "Socket Mode App Token（xapp-...，填此项即开启零域名双向）"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input type="password" value={botToken} onChange={(e) => setBotToken(e.target.value)} placeholder={editingRow?.hasToken ? "已保存 Bot Token（留空保持不变）" : "Bot Token（xoxb-...，用于双向回发消息）"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
               <input value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="或仅填出站 Webhook URL（https://hooks.slack.com/...）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
-              <input value={allowedChatIds} onChange={(e) => setAllowedChatIds(e.target.value)} placeholder="允许的 Channel ID 白名单（可选）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input value={allowedChatIds} onChange={(e) => setAllowedChatIds(e.target.value)} placeholder="允许的 Channel ID 白名单（可选，保存后也可一键配对）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
             </div>
           )}
 
           {kind === "discord" && (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <input type="password" value={botToken} onChange={(e) => setBotToken(e.target.value)} placeholder="Discord Bot Token（填此项即开启零域名 Gateway WS 双向）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
-              <input value={allowedChatIds} onChange={(e) => setAllowedChatIds(e.target.value)} placeholder="频道 ID（用于测试发送或白名单限制）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input type="password" value={botToken} onChange={(e) => setBotToken(e.target.value)} placeholder={editingRow?.hasToken ? "已保存 Bot Token（留空保持不变）" : "Discord Bot Token（填此项即开启零域名 Gateway WS 双向）"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input value={allowedChatIds} onChange={(e) => setAllowedChatIds(e.target.value)} placeholder="频道 ID（可先留空，保存后点「配对捕获」）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
               <input value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="或仅填出站 Discord Webhook URL" className="sm:col-span-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
             </div>
           )}
 
           {(kind === "feishu" || kind === "dingtalk") && (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <input value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder={kind === "feishu" ? "飞书群机器人 Webhook URL（可选）" : "钉钉群机器人 Webhook URL"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
-              <input type="password" value={signSecret} onChange={(e) => setSignSecret(e.target.value)} placeholder="加签密钥 Secret（推荐，自动 HMAC-SHA256 验签）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
-              <input value={appId} onChange={(e) => setAppId(e.target.value)} placeholder="OpenAPI App ID / Client ID（双向回复可选）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
-              <input type="password" value={appSecret} onChange={(e) => setAppSecret(e.target.value)} placeholder="OpenAPI App Secret（双向回复可选）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input value={appId} onChange={(e) => setAppId(e.target.value)} placeholder={kind === "feishu" ? "飞书 App ID（cli_...，填此项+Secret 开启零域名长连接）" : "钉钉 Client ID / AppKey（填此项+Secret 开启 Stream 零域名双向）"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input type="password" value={appSecret} onChange={(e) => setAppSecret(e.target.value)} placeholder={editingRow?.hasAppSecret ? "已保存 App Secret（留空保持不变）" : "App Secret / Client Secret（零域名双向）"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder={kind === "feishu" ? "或填飞书群机器人 Webhook URL（单向推送）" : "或填钉钉群机器人 Webhook URL（单向推送）"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input type="password" value={signSecret} onChange={(e) => setSignSecret(e.target.value)} placeholder={editingRow?.hasSignSecret ? "已保存加签密钥（留空保持不变）" : "加签密钥 / 回调验证 Token（可选）"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input value={allowedChatIds} onChange={(e) => setAllowedChatIds(e.target.value)} placeholder="允许的群/会话 ID 白名单（可先留空，保存后点「配对捕获」）" className="sm:col-span-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
             </div>
           )}
 
           {kind === "wecom" && (
-            <div className="grid grid-cols-1 gap-2.5">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <input value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="企业微信群机器人 Webhook URL" required className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input value={allowedChatIds} onChange={(e) => setAllowedChatIds(e.target.value)} placeholder="允许的 Chat ID 白名单（可选）" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
             </div>
           )}
 
           {kind === "email" && (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <input value={targetEmail} onChange={(e) => setTargetEmail(e.target.value)} placeholder="收件人邮箱（如 you@company.com）" required className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
-              <input type="password" value={botToken} onChange={(e) => setBotToken(e.target.value)} placeholder="Resend API Key（re_...）或留空走下方中继 Webhook" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
+              <input type="password" value={botToken} onChange={(e) => setBotToken(e.target.value)} placeholder={editingRow?.hasToken ? "已保存 Resend API Key（留空保持不变）" : "Resend API Key（re_...）或留空走下方中继 Webhook"} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
               <input value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="自定义邮件中继 Webhook URL（可选）" className="sm:col-span-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]" />
             </div>
           )}
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button type="button" onClick={() => setAdding(false)} className="cursor-pointer rounded-xl px-3 py-1.5 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]">
-              取消
-            </button>
-            <button type="submit" className="btn-apex-primary cursor-pointer rounded-xl px-4 py-1.5 font-semibold">
-              加密保存渠道
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            {kind !== "email" ? (
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--fg-secondary)]">
+                <input type="checkbox" checked={remoteApproval} onChange={(e) => setRemoteApproval(e.target.checked)} />
+                <Shield className="h-3.5 w-3.5 text-amber-500" />
+                <span>推送高危权限审批到此渠道（手机回复「允许 / 拒绝」即可远程拍板）</span>
+              </label>
+            ) : <span />}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  resetChannelForm();
+                  setAdding(false);
+                }}
+                className="cursor-pointer rounded-xl px-3 py-1.5 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
+              >
+                取消
+              </button>
+              <button type="submit" className="btn-apex-primary cursor-pointer rounded-xl px-4 py-1.5 font-semibold">
+                {editingId ? "保存渠道修改" : "加密保存渠道"}
+              </button>
+            </div>
           </div>
         </form>
       )}
 
       {list.length === 0 ? (
         <div className="craft-card rounded-2xl border-dashed py-10 text-center text-xs text-[var(--fg-muted)]">
-          暂无已配置的外部消息渠道，点击右上角「新建渠道」接入飞书、钉钉、企微、Slack、Discord、Telegram 或邮件
+          暂无已配置的外部消息渠道，点击右上角「新建渠道」接入飞书、钉钉、Telegram、Slack、Discord、企微或邮件
         </div>
       ) : (
         <div className="space-y-2.5">
           {list.map((c) => {
             const callbackUrl = `http://127.0.0.1:${gwPort}/channels/${c.id}/inbound`;
+            const boundBotName = bots.find((b) => b.id === c.botId)?.name;
+            const pair = pairingStates[c.id];
             return (
-              <div key={c.id} className="craft-card rounded-2xl px-4 py-3 text-xs space-y-2">
+              <div key={c.id} className="craft-card space-y-2 rounded-2xl px-4 py-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex flex-wrap items-center gap-2 font-semibold">
                       <span className="text-[var(--fg-primary)]">{c.name}</span>
+                      {boundBotName && (
+                        <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fg-secondary)]">
+                          @{boundBotName}
+                        </span>
+                      )}
                       <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
                         {c.transportLabel || (c.supportsInbound ? "双向在线" : "出站推送")}
                       </span>
                       {c.running && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-400">
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
                           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
                           长连接在线
                         </span>
                       )}
+                      {c.supportsInbound && c.remoteApproval !== false && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+                          <Shield className="h-2.5 w-2.5" />
+                          远程审批
+                        </span>
+                      )}
                     </div>
                     <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
-                      {c.kind.toUpperCase()} {c.lastError ? `· 异常：${c.lastError}` : ""}
+                      {c.kind.toUpperCase()}
+                      {c.allowedChatIds?.length ? ` · 白名单 ${c.allowedChatIds.length} 项` : " · 未设白名单（点「配对捕获」自动锁定）"}
+                      {c.lastError ? ` · 异常：${c.lastError}` : ""}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {c.supportsInbound && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (pair?.active) {
+                            await getBridge()?.channels.stopPairing?.(c.id);
+                          } else {
+                            await getBridge()?.channels.startPairing?.(c.id);
+                            pushToast({ tone: "info", title: "已开启 90 秒配对监听", detail: `请在手机上向「${c.name}」发送任意消息（如 hi）自动捕获会话 ID` });
+                          }
+                          await load();
+                        }}
+                        className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                          pair?.active
+                            ? "border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-300"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        }`}
+                      >
+                        <Smartphone className="h-3 w-3" />
+                        {pair?.active ? "等待配对中…" : "配对捕获 ID"}
+                      </button>
+                    )}
                     {(c.kind === "feishu" || c.kind === "dingtalk" || c.kind === "wecom") && (
                       <button
                         type="button"
                         onClick={async () => {
                           await getBridge()?.system?.copy?.(callbackUrl);
-                          pushToast({ tone: "success", title: "已复制本地网关入站回调地址" });
+                          pushToast({
+                            tone: "success",
+                            title: "已复制本地网关入站回调地址",
+                            detail: c.supportsInbound ? "当前已启用零域名长连接，此回调地址仅作备用" : "如需反向接收群消息，请通过内网穿透转发到此地址",
+                          });
                         }}
                         className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:border-[var(--border-strong)]"
                       >
@@ -973,6 +1399,14 @@ function SectionChannels() {
                         回调地址
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => startEditChannel(c)}
+                      title="编辑渠道与白名单（留空保留原密钥）"
+                      className="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-1.5 text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--fg-primary)]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={async () => {
@@ -986,7 +1420,7 @@ function SectionChannels() {
                     <button
                       type="button"
                       onClick={async () => { await getBridge()?.channels.setEnabled(c.id, !c.enabled); await load(); }}
-                      className={`cursor-pointer rounded-lg px-2.5 py-1 ${c.enabled ? "bg-emerald-500/15 text-emerald-400" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}
+                      className={`cursor-pointer rounded-lg px-2.5 py-1 ${c.enabled ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}
                     >
                       {c.enabled ? "开启" : "关闭"}
                     </button>
@@ -999,6 +1433,41 @@ function SectionChannels() {
                     </button>
                   </div>
                 </div>
+
+                {/* 配对状态实时横幅：自动捕获 Chat ID 一键加白名单 */}
+                {pair?.active && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      正在监听配对（90s）：请在手机给该机器人发送任意消息（如 hi），收到后会自动抓取会话 ID…
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await getBridge()?.channels.stopPairing?.(c.id);
+                        await load();
+                      }}
+                      className="cursor-pointer underline"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+                {pair?.captured && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                    <span>
+                      已捕获「{pair.captured.senderName || "用户"}」会话 ID：
+                      <code className="mx-1 rounded bg-black/15 px-1.5 py-0.5 font-mono">{pair.captured.chatId}</code>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleApplyCapturedChatId(c, pair.captured!.chatId)}
+                      className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                    >
+                      一键加入白名单
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })}
@@ -1255,18 +1724,7 @@ function SectionSimpleList({ kind }: { kind: "memory" | "skills" | "mcp" | "env"
         </form>
       )}
 
-      {/* M6 透明记忆大脑图谱 + 睡眠期 AutoDream 诊断台 */}
-      {kind === "memory" && memBotId && memViewMode === "graph" && (
-        <MemoryBrainGraphView
-          botId={memBotId}
-          memories={rows.map((r, i) => ({
-            id: String(r.id || `m-${i}`),
-            kind: r.kind,
-            content: String(r.content || r.name || ""),
-          }))}
-          onChanged={load}
-        />
-      )}
+      {/* 记忆图谱已迁至独立 MemoryCenterPanel */}
 
       {/* 一句话建技能表单 */}
       {kind === "skills" && (
@@ -1515,7 +1973,7 @@ export function StudioHub() {
       </aside>
 
       <section className="flex-1 overflow-y-auto px-8 py-7">
-        <div className={`mx-auto ${hubSection === "cli" || hubSection === "integrations" || hubSection === "pipelines" ? "max-w-5xl" : "max-w-3xl"}`}>
+        <div className={`mx-auto ${["cli", "integrations", "pipelines", "mcp", "skills", "compute"].includes(hubSection) ? "max-w-5xl" : "max-w-3xl"}`}>
           {hubSection === "models" && <SectionModels />}
           {hubSection === "voice" && <VoiceAndVectorSection />}
           {hubSection === "general" && <SectionGeneral />}
@@ -1525,14 +1983,15 @@ export function StudioHub() {
           {hubSection === "pipelines" && <AutomationPipelinesPanel />}
           {hubSection === "tasks" && <SectionTasks />}
           {hubSection === "channels" && <SectionChannels />}
-          {hubSection === "kb" && <SectionKb />}
+          {hubSection === "kb" && <KnowledgeBasePanel />}
           {hubSection === "integrations" && <IntegrationsHub />}
           {hubSection === "cli" && <CodingCliHub />}
           {hubSection === "playbooks" && <TeamPlaybooksStudio />}
           {hubSection === "compute" && <ComputeMeshPanel />}
-          {(hubSection === "memory" || hubSection === "skills" || hubSection === "mcp" || hubSection === "env") && (
-            <SectionSimpleList kind={hubSection} />
-          )}
+          {hubSection === "mcp" && <McpEcosystemPanel />}
+          {hubSection === "skills" && <SkillsStudioPanel />}
+          {hubSection === "memory" && <MemoryCenterPanel />}
+          {hubSection === "env" && <SectionSimpleList kind="env" />}
           {![
             "models", "voice", "general", "security", "mobile", "about",
             "pipelines", "tasks", "channels", "kb",

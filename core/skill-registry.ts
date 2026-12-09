@@ -52,17 +52,26 @@ export class SkillRegistry {
   }
 
   /** 新建或更新技能（表单式）：key 不给则按名称生成；正文自动补齐 Grok 六段 */
-  save(input: { key?: string; name: string; description: string; body: string; owner?: string; enabled?: boolean }): Skill {
+  save(input: { key?: string; name: string; description: string; body: string; owner?: string; enabled?: boolean; always?: boolean; requires?: string[] }): Skill {
     const name = input.name.trim();
     const description = input.description.replace(/\s*\n\s*/g, " ").trim();
     if (!name || !description) throw new Error("技能需要名称和描述（description = 何时使用，bot 靠它决定何时调用）");
     const key = input.key && this.skills.has(input.key) ? input.key : this.uniqueKey(input.key || name);
     const prev = this.skills.get(key);
     const body = ensureGrokSkillBody(name, input.body || prev?.body || "", { description });
+    const reqs = input.requires !== undefined
+      ? input.requires.map((x) => x.trim()).filter(Boolean)
+      : prev?.requires;
     const skill: Skill = {
-      key, name, description, body, path: join(this.skillsDir, key, "SKILL.md"),
-      enabled: input.enabled ?? prev?.enabled ?? true, always: prev?.always, requires: prev?.requires,
-      owner: input.owner || undefined,
+      key,
+      name,
+      description,
+      body,
+      path: join(this.skillsDir, key, "SKILL.md"),
+      enabled: input.enabled ?? prev?.enabled ?? true,
+      always: input.always !== undefined ? input.always : prev?.always,
+      requires: reqs && reqs.length ? reqs : undefined,
+      owner: input.owner !== undefined ? (input.owner || undefined) : prev?.owner,
     };
     this.write(skill);
     return skill;

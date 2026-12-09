@@ -1,5 +1,8 @@
 /* 记忆、技能、定时任务、MCP 工具的管理接口（设置页用） */
-import { ipcMain } from "electron";
+import { dialog, ipcMain } from "electron";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, delimiter, join } from "node:path";
 import { memoryStats, memoRewriteMessages, type MemorySystem } from "../../core/memory-system";
 import { draftSkillWithAI, BUILTIN_SKILL_TEMPLATES, parseSkill, type SkillRegistry } from "../../core/skill-registry";
 import { skillFromText } from "../../core/bot-runtime";
@@ -66,7 +69,27 @@ export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem;
   });
   ipcMain.handle("status:list", () => [...statuses.values()]);
   ipcMain.handle("memory:add", (_e, botId: string, entry: any) => memory.add(botId, entry));
+  ipcMain.handle("memory:update", (_e, nsOrBotId: string, id: string, content: string, kind?: string) =>
+    memory.update(nsOrBotId, id, String(content || "").trim(), kind as any));
   ipcMain.handle("memory:delete", (_e, botId: string, id: string) => memory.delete(botId, id));
+  ipcMain.handle("memory:autoDream", async (_e, nsOrBotId: string, opts?: { removeIds?: string[]; rewriteMemo?: boolean }) => {
+    const res = memory.autoDream(nsOrBotId, Array.isArray(opts?.removeIds) ? opts!.removeIds : []);
+    let memoUpdated = false;
+    if (opts?.rewriteMemo && memory.durableEntries(nsOrBotId).length >= 2) {
+      const p = providers.getDefault();
+      if (p) {
+        try {
+          await memory.rewriteMemo(nsOrBotId, async (cur, recent) => {
+            const msg = memoRewriteMessages(cur, recent);
+            const r = await providers.complete(p, { system: msg.system, user: msg.user });
+            return r.text.trim() || cur;
+          });
+          memoUpdated = true;
+        } catch { /* 无可用 LLM 时仍保留合并与冲突诊断结果 */ }
+      }
+    }
+    return { ...res, memoUpdated };
+  });
   /** 从其它助手导入记忆：每行一条，或 JSON 数组 [{kind,content}] */
   ipcMain.handle("memory:import", (_e, botId: string, payload: string | Array<{ kind?: string; content: string }>, opts?: { namespace?: string }) => {
     const ns = opts?.namespace;
@@ -80,7 +103,7 @@ export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem;
             for (const x of arr) {
               if (x && typeof x === "object" && typeof (x as { content?: unknown }).content === "string") {
                 const kind = String((x as { kind?: string }).kind || "fact");
-                items.push({ kind: ["rule", "fact", "event", "note", "summary"].includes(kind) ? kind : "fact", content: (x as { content: string }).content.trim() });
+                items.push({ kind: ["rule", "preference", "fact", "event", "note", "summary"].includes(kind) ? kind : "fact", content: (x as { content: string }).content.trim() });
               }
             }
           }
@@ -107,7 +130,31 @@ export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem;
     }
     return { ok: true, count: n };
   });
-  ipcMain.handle("skills:list", () => skills.list());
+  const checkBinAvailable = (binName: string): boolean => {
+    const clean = binName.trim();
+    if (!clean) return true;
+    const dirs = [
+      join(homedir(), ".local/bin"),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+      ...(process.env.PATH ?? "").split(delimiter),
+    ];
+    for (const d of dirs) {
+      if (!d) continue;
+      if (existsSync(join(d, clean))) return true;
+    }
+    return false;
+  };
+
+  ipcMain.handle("skills:list", () =>
+    skills.list().map((s) => ({
+      ...s,
+      isBuiltinTemplate: Boolean(BUILTIN_SKILL_TEMPLATES[s.key]),
+      requiresStatus: (s.requires ?? []).map((bin) => ({ bin, ok: checkBinAvailable(bin) })),
+    })),
+  );
   ipcMain.handle("skills:create", async (_e, text: string) => {
     const ask = text.replace(/^\s*(?:创建|新增|加一个|做一个)\s*(?:技能|skill)\s*[:：为是]?\s*/, "").trim() || text;
     const p = providers.get(store.listBots().find((b) => b.isMaster)?.providerId ?? "") ?? providers.getDefault();
@@ -123,7 +170,45 @@ export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem;
   ipcMain.handle("skills:setEnabled", (_e, key: string, enabled: boolean) => skills.setEnabled(key, enabled));
   ipcMain.handle("skills:delete", (_e, key: string) => skills.delete(key));
   ipcMain.handle("skills:forBot", (_e, botId: string) => skills.visibleTo(botId));
-  ipcMain.handle("skills:save", (_e, input: { key?: string; name: string; description: string; body: string; owner?: string; enabled?: boolean }) => skills.save(input));
+  ipcMain.handle("skills:save", (_e, input: { key?: string; name: string; description: string; body: string; owner?: string; enabled?: boolean; always?: boolean; requires?: string[] }) => skills.save(input));
+  ipcMain.handle("skills:importFile", async (_e, rawMarkdown?: string, suggestedKey?: string) => {
+    let md = typeof rawMarkdown === "string" ? rawMarkdown : "";
+    let keySeed = suggestedKey || "";
+    if (!md.trim()) {
+      const picked = await dialog.showOpenDialog({
+        title: "导入技能 Markdown 文件（SKILL.md）",
+        properties: ["openFile"],
+        filters: [{ name: "Markdown", extensions: ["md", "markdown", "txt"] }],
+      });
+      if (picked.canceled || !picked.filePaths[0]) return { canceled: true };
+      const filePath = picked.filePaths[0];
+      md = readFileSync(filePath, "utf8");
+      const base = basename(filePath, ".md");
+      keySeed = base.toLowerCase() === "skill" ? basename(join(filePath, "..")) : base;
+    }
+    const parsed = parseSkill(keySeed || "imported-skill", "import.md", md);
+    if (parsed) {
+      const saved = skills.save({
+        name: parsed.name,
+        description: parsed.description,
+        body: parsed.body,
+        owner: parsed.owner,
+        always: parsed.always,
+        requires: parsed.requires,
+        enabled: true,
+      });
+      return { ok: true, skill: saved };
+    }
+    // 无 frontmatter 时，把首行 H1 当名字、全文当正文自动规范化导入
+    const firstHeading = md.match(/^#\s+(.+)$/m)?.[1]?.trim() || keySeed || "导入技能";
+    const saved = skills.save({
+      name: firstHeading.slice(0, 40),
+      description: `导入技能「${firstHeading.slice(0, 40)}」，按正文规范执行。`,
+      body: md,
+      enabled: true,
+    });
+    return { ok: true, skill: saved };
+  });
   ipcMain.handle("skills:templates", () =>
     Object.entries(BUILTIN_SKILL_TEMPLATES).map(([key, md]) => {
       const parsed = parseSkill(key, key, md);

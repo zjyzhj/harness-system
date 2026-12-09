@@ -65,6 +65,7 @@ export function createSemanticRecall(deps: {
     setup,
     schedule,
     status,
+    getEmbedder: () => index?.embedder ?? null,
     syncNow: async () => {
       if (!index) return null;
       await index.sync();

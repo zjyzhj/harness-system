@@ -2,7 +2,7 @@
  * G12 P2 IPC：Composio / 配对 / 部门 Chief / 地点。
  * 由 main 在 Store/HostLock 就绪后调用 registerG12P2Ipc(...)。
  */
-import { ipcMain, app, shell } from "electron";
+import { ipcMain, app, shell, dialog } from "electron";
 import { dirname, join } from "node:path";
 import { networkInterfaces, tmpdir } from "node:os";
 import { execFile } from "node:child_process";
@@ -639,6 +639,53 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
     const ok = places.remove(id);
     if (ok) deps.sendUi?.("places:changed", {});
     return ok;
+  });
+  ipcMain.handle("places:update", (_e, id: string, patch: { name?: string; color?: string; url?: string; token?: string; path?: string }) => {
+    const row = places.patch(String(id || ""), patch ?? {});
+    if (!row) throw new Error("地点不存在");
+    deps.sendUi?.("places:changed", {});
+    return { id: row.id, name: row.name, color: row.color, kind: row.kind };
+  });
+  ipcMain.handle("places:probe", async (_e, id: string) => {
+    const row = places.list().find((p) => p.id === String(id || ""));
+    if (!row) return { ok: false, latencyMs: 0, error: "节点不存在" };
+    if (row.kind === "local") return { ok: true, latencyMs: 0, detail: "本机主工作区在线" };
+    if (row.kind === "profile") {
+      const ok = Boolean(row.path && existsSync(row.path));
+      return { ok, latencyMs: 0, detail: ok ? `本机目录就绪` : "目录尚未初始化（切换时将自动创建）" };
+    }
+    if (!row.url) return { ok: false, latencyMs: 0, error: "未配置访问地址" };
+    const t0 = Date.now();
+    try {
+      const headers: Record<string, string> = {};
+      if (row.token) headers.Authorization = `Bearer ${row.token}`;
+      const res = await fetch(row.url, {
+        method: "GET",
+        headers,
+        redirect: "manual",
+        signal: AbortSignal.timeout(5_000),
+      });
+      const latencyMs = Date.now() - t0;
+      return {
+        ok: res.status < 500,
+        status: res.status,
+        latencyMs,
+        detail: `HTTP ${res.status} · ${latencyMs}ms`,
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        error: e instanceof Error ? e.message : String(e),
+      };
+    }
+  });
+  ipcMain.handle("places:pickDir", async () => {
+    const r = await dialog.showOpenDialog({
+      title: "选择隔离工作区数据目录（HARNESS_HOME）",
+      properties: ["openDirectory", "createDirectory"],
+    });
+    return r.canceled ? null : r.filePaths[0] ?? null;
   });
   ipcMain.handle("places:switch", (_e, id: string) => {
     const row = places.switchTo(id);

@@ -15,6 +15,7 @@ import {
 import {
   EventPipelineManager,
   PIPELINE_BLUEPRINTS,
+  generatePipelineDraft,
   type PipelineStepConfig,
   type PipelineTriggerConfig,
 } from "../../core/event-pipelines";
@@ -36,10 +37,11 @@ export interface IntegrationsPipelinesDeps {
   runtime: BotRuntime;
   channelBridges: ChannelBridgeManager;
   sendUi: (channel: string, payload: unknown) => void;
+  notifyDesktop?: (input: { title: string; body: string }) => Promise<void> | void;
 }
 
 export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesDeps) {
-  const { home, store, board, secrets, mcp, allMcpServers, runtime, channelBridges, sendUi } = deps;
+  const { home, store, board, secrets, mcp, allMcpServers, runtime, channelBridges, sendUi, notifyDesktop } = deps;
 
   const readMacosFlags = (): Record<string, boolean> => {
     const cfg = store.readConfig() as Record<string, unknown>;
@@ -59,6 +61,7 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
       id: s.id,
       connected: !s.error && s.enabled !== false,
       tools: s.tools,
+      error: s.error,
     }));
     const items = resolveIntegrationStatuses({
       isMacos: isMacosPlatform(),
@@ -110,8 +113,8 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
         home,
       );
       store.writeConfig({ ...store.readConfig(), mcpServers: servers });
-      await mcp.reload(mcpServersForClient(servers, home));
-      const st = mcp.status().find((s) => s.id === nextServer.id);
+      const clientTarget = mcpServersForClient(servers, home).find((s) => s.id === nextServer.id) ?? nextServer;
+      const st = await mcp.reloadServer(clientTarget);
       sendUi("app:changed", "integrations");
       return {
         ok: true,
@@ -138,7 +141,7 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
     const cur = allMcpServers();
     const servers = ensureBuiltinMcpServers(cur.filter((s) => s.id !== serverId), home);
     store.writeConfig({ ...store.readConfig(), mcpServers: servers });
-    await mcp.reload(mcpServersForClient(servers, home));
+    mcp.disconnectServer(serverId);
     sendUi("app:changed", "integrations");
     return { ok: true };
   });
@@ -153,7 +156,7 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
 
   ipcMain.handle(
     "integrations:saveSecrets",
-    async (_e, id: string, kv: Record<string, string>) => {
+    async (_e, id: string, kv: Record<string, string>, opts?: { pathArg?: string }) => {
       const spec = getIntegrationSpec(String(id || ""));
       if (!spec) return { ok: false, error: `未知应用集成：${id}` };
       for (const [k, v] of Object.entries(kv || {})) {
@@ -163,11 +166,27 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
           secrets.set(k, val, field?.label || k, { note: `${spec.name} 应用集成密钥` });
         }
       }
-      // 同步刷新 MCP 连接以便新密钥立即生效
-      const servers = allMcpServers();
-      await mcp.reload(mcpServersForClient(servers, home));
+      // 若更新了目录/数据库路径参数，同步写回 mcpServers 配置
+      let servers = allMcpServers();
+      if (spec.kind === "mcp" && spec.mcp?.pathArgIndex !== undefined && opts?.pathArg?.trim()) {
+        const serverId = spec.mcp.serverId;
+        const idx = spec.mcp.pathArgIndex;
+        const nextPath = opts.pathArg.trim();
+        const updated = servers.map((s) => {
+          if (s.id !== serverId) return s;
+          const nextArgs = [...(s.args ?? spec.mcp!.args)];
+          nextArgs[idx] = nextPath;
+          return { ...s, args: nextArgs };
+        });
+        servers = ensureBuiltinMcpServers(updated, home);
+        store.writeConfig({ ...store.readConfig(), mcpServers: servers });
+      }
+      // 单 Server 增量热重载，避免断开其他正在工作的 MCP 进程
+      const clientList = mcpServersForClient(servers, home);
+      const targetSrv = spec.mcp ? clientList.find((s) => s.id === spec.mcp!.serverId) : undefined;
+      const st = targetSrv ? await mcp.reloadServer(targetSrv) : undefined;
       sendUi("app:changed", "integrations");
-      return { ok: true };
+      return { ok: true, connected: st ? !st.error : undefined, tools: st?.tools, error: st?.error };
     },
   );
 
@@ -191,8 +210,9 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
     if (!exists) {
       return { ok: false, detail: "尚未安装此 MCP 集成，请先点击一键安装", latencyMs: Date.now() - t0 };
     }
-    await mcp.reload(mcpServersForClient(servers, home));
-    const st = mcp.status().find((s) => s.id === serverId);
+    const clientTarget = mcpServersForClient(servers, home).find((s) => s.id === serverId) ?? exists;
+    const st = await mcp.reloadServer(clientTarget);
+    sendUi("app:changed", "integrations");
     if (st && !st.error) {
       return {
         ok: true,
@@ -215,13 +235,12 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
 
   // ==================== 事件驱动多智能体自动化流水线 IPC ====================
   const pipelines = new EventPipelineManager(home, {
-    runStep: async ({ pipelineId, pipelineName, step, prompt }) => {
+    runStep: async ({ pipelineId, pipelineName, step, prompt, signal }) => {
       const bot =
         (step.botId ? store.getBot(step.botId) : undefined) ??
         store.listBots().find((b) => b.isMaster) ??
         store.listBots()[0];
       if (!bot) throw new Error("本机尚未配置可用的智能体");
-      // 每次流水线步骤使用独立隔离的 sessionId，避免跨次触发、并发触发或同 Bot 多步骤互相污染上下文
       const runSuffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       const sessionId = `pipe-${pipelineId}-${step.id || bot.id}-${runSuffix}`;
       store.ensureSession(sessionId, bot.id, `流水线 · ${pipelineName} · ${step.title || step.id || bot.name}`);
@@ -233,15 +252,16 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
           sessionId,
           history: [],
         },
-        { onBlock: () => {}, unattended: true },
+        { onBlock: () => {}, unattended: true, signal },
       );
       sendUi("messages:new", { sessionId, from: bot.id, to: "user" });
-      return r.text;
+      return { text: r.text, sessionId };
     },
     notifyChannel: async (channelId, text) => {
       const r = await channelBridges.testSend(channelId, text);
       return r.ok;
     },
+    notifyDesktop,
     createIssue: async ({ title, description, assigneeBotId }) => {
       if (!board) return;
       board.create({
@@ -275,6 +295,8 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
         trigger: PipelineTriggerConfig;
         steps: PipelineStepConfig[];
         notifyChannelId?: string;
+        notifyCondition?: string;
+        notifyDesktopOnFinish?: boolean;
         createIssueOnFinish?: boolean;
       },
     ) => pipelines.upsert(input),
@@ -283,15 +305,36 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
     pipelines.setEnabled(String(id || ""), !!enabled),
   );
   ipcMain.handle("pipelines:remove", (_e, id: string) => pipelines.remove(String(id || "")));
+  ipcMain.handle("pipelines:cancel", (_e, id: string) => pipelines.cancelRun(String(id || "")));
+  ipcMain.handle("pipelines:generateDraft", (_e, prompt: string) =>
+    generatePipelineDraft(String(prompt || ""), store.listBots()),
+  );
   ipcMain.handle(
     "pipelines:runNow",
-    async (_e, id: string, payload?: string) =>
-      pipelines.triggerPipeline(String(id || ""), { payload: payload || "用户在面板手动一键触发" }),
+    async (_e, id: string, payloadOrOpts?: string | { payload?: string; file?: string }) => {
+      const opts =
+        typeof payloadOrOpts === "string"
+          ? { payload: payloadOrOpts }
+          : payloadOrOpts && typeof payloadOrOpts === "object"
+            ? payloadOrOpts
+            : { payload: "用户在面板手动一键触发" };
+      return pipelines.triggerPipeline(String(id || ""), {
+        payload: opts.payload || (opts.file ? `模拟文件测试：${opts.file}` : "用户在面板手动一键触发"),
+        file: opts.file || undefined,
+      });
+    },
   );
   ipcMain.handle("pipelines:pickDir", async () => {
     const r = await dialog.showOpenDialog({
       title: "选择要监听的本地目录或 Git 仓库",
       properties: ["openDirectory"],
+    });
+    return r.canceled ? null : r.filePaths[0] ?? null;
+  });
+  ipcMain.handle("pipelines:pickFile", async () => {
+    const r = await dialog.showOpenDialog({
+      title: "选择用于试跑流水线的测试文件",
+      properties: ["openFile"],
     });
     return r.canceled ? null : r.filePaths[0] ?? null;
   });

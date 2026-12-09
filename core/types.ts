@@ -438,8 +438,8 @@ export interface Skill {
 export interface MemoryEntry {
   id: string;
   botId: string;
-  /** rule：用户给 bot 定的做事规范，始终注入；fact：关于用户的事实 / 偏好 */
-  kind: "rule" | "fact" | "summary" | "note" | "event";
+  /** rule：用户给 bot 定的做事规范，始终注入；preference：偏好习惯；fact：稳定事实 */
+  kind: "rule" | "preference" | "fact" | "summary" | "note" | "event";
   content: string;
   tags?: string[];
   createdAt: number;

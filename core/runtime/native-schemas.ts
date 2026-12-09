@@ -433,7 +433,7 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
     native: true,
     readOnly: false,
     schema: obj({
-      action: { type: "string", enum: ["list", "search", "create"], description: "操作类型" },
+      action: { type: "string", enum: ["list", "search", "read", "create"], description: "操作类型（read 可读取匹配备忘录正文）" },
       query: { type: "string", description: "搜索关键词（search 时必填）" },
       title: { type: "string", description: "新建备忘录标题（create 时必填）" },
       body: { type: "string", description: "新建备忘录正文" },

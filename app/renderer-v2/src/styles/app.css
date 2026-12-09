@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
   /* Level 0–3 表面层级（液态铂金玻璃 Liquid Platinum Pearl） */
@@ -178,6 +179,9 @@
   --bg-rail: #101c16;
   --border-subtle: rgba(167, 243, 208, 0.18);
   --border-strong: rgba(52, 211, 153, 0.44);
+  --accent: #10b981;
+  --accent-hover: #34d399;
+  --accent-soft: rgba(16, 185, 129, 0.18);
 }
 [data-palette="midnight"] {
   --accent: #7c3aed;
@@ -192,6 +196,9 @@
   --bg-rail: #15122a;
   --border-subtle: rgba(221, 214, 254, 0.19);
   --border-strong: rgba(167, 139, 250, 0.46);
+  --accent: #a78bfa;
+  --accent-hover: #c4b5fd;
+  --accent-soft: rgba(167, 139, 250, 0.18);
 }
 
 html,

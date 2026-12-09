@@ -216,6 +216,11 @@ describe("Event-Driven Multi-Agent Pipelines", () => {
 
       const whRes = await mgr.triggerByWebhook(created.trigger.webhookToken!, { alert: "CPU 99%" });
       expect(whRes.ok).toBe(true);
+      expect(whRes.accepted).toBe(true);
+      // triggerByWebhook 现为异步 202 派发，等待后台节点跑完后再断言产出与历史
+      for (let i = 0; i < 40 && mgr.listRuns(created.id).length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
       expect(promptsSeen.length).toBe(2);
       expect(promptsSeen[0]).toContain("CPU 99%");
       expect(promptsSeen[1]).toContain("OUT_分诊");

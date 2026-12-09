@@ -107,8 +107,20 @@ export interface ConstellationLayout<T extends OrgBotInput = OrgBotInput> {
     midAngle: number;
     color: string;
     count: number;
+    totalCount: number;
     activeCount: number;
   }>;
+}
+
+/** 选出星图中枢主控：优先 isMaster → chiefOfStaff → 架构/主控角色 → 首位兜底 */
+export function resolveMasterBot<T extends OrgBotInput>(bots: T[]): T | undefined {
+  if (!bots.length) return undefined;
+  return (
+    bots.find((b) => b.isMaster) ??
+    bots.find((b) => b.chiefOfStaff) ??
+    bots.find((b) => /总控|架构主控|主控|指挥|总监|ceo|lead|chief/i.test(`${b.name} ${b.role}`)) ??
+    bots[0]
+  );
 }
 
 const ARCHETYPE_PALETTES: Record<EmblemArchetype, { primary: string; secondary: string; highlight: string; label: string }> = {
@@ -283,7 +295,7 @@ export function buildDelegationEdges<T extends OrgBotInput>(
     });
   };
 
-  const master = bots.find((b) => b.isMaster) || bots[0];
+  const master = resolveMasterBot(bots);
 
   // 1. 部门内部 Lead → 成员
   for (const c of clusters) {
@@ -335,17 +347,17 @@ export function computeConstellationLayout<T extends OrgBotInput>(
   b2bRelays: Record<string, Record<string, OrgRelayInput>>,
   externalNodes: Array<{ id: string; kind: "env" | "channel"; label: string; sub?: string; color?: string }>,
 ): ConstellationLayout<T> {
-  const width = 1080;
-  const height = 660;
+  const width = 1160;
+  const height = 700;
   const cx = width / 2;
   const cy = height / 2;
-  const radii: [number, number, number] = [122, 218, 305];
-  const outerRx = 398;
-  const outerRy = 252;
+  const radii: [number, number, number] = [122, 214, 305];
+  const outerRx = 432;
+  const outerRy = 266;
 
   const nodes: ConstellationNodePos<T>[] = [];
   const deptArcs: ConstellationLayout["deptArcs"] = [];
-  const master = bots.find((b) => b.isMaster) || bots[0];
+  const master = resolveMasterBot(bots);
 
   if (master) {
     const spec = resolveEmblemSpec(master);
@@ -387,7 +399,8 @@ export function computeConstellationLayout<T extends OrgBotInput>(
       endAngle,
       midAngle,
       color: deptColor,
-      count: cluster.bots.length,
+      count: cluster.nonMasterBots.length,
+      totalCount: cluster.bots.length,
       activeCount: cluster.activeCount,
     });
 
@@ -443,26 +456,34 @@ export function computeConstellationLayout<T extends OrgBotInput>(
         { id: "ch-apps", kind: "channel" as const, label: "连接应用", sub: "MCP · 外部集成", color: "#8b5cf6" },
       ];
 
-  const preferredAnchors = [Math.PI, 0, -Math.PI * 0.78, Math.PI * 0.22, Math.PI * 0.78, -Math.PI * 0.22];
+  const preferredAnchors = [Math.PI, 0, -Math.PI * 0.82, Math.PI * 0.18, Math.PI * 0.82, -Math.PI * 0.18];
+  const astrolabeLabelR = radii[1] + 84;
   ext.forEach((item, i) => {
     const anchor = preferredAnchors[i % preferredAnchors.length]!;
     let bestAngle = anchor;
     let bestScore = -Infinity;
-    const samples = 48;
+    const samples = 64;
     for (let s = 0; s < samples; s++) {
       const candAngle = -Math.PI + (s / samples) * Math.PI * 2;
       const candX = cx + Math.cos(candAngle) * outerRx;
       const candY = cy + Math.sin(candAngle) * outerRy;
       let minDist = Infinity;
       for (const existing of nodes) {
-        // 水平胶囊更宽（约 165px），按各向异性包络计算安全净距
-        const dx = (candX - existing.x) * 0.82;
+        // 水平胶囊更宽（约 170px），按各向异性包络计算安全净距
+        const dx = (candX - existing.x) * 0.8;
         const dy = (candY - existing.y) * 1.12;
         const d = Math.hypot(dx, dy);
         if (d < minDist) minDist = d;
       }
+      // 也避让部门外圈标签，防止卫星舱压到部门名
+      for (const arc of deptArcs) {
+        const lx = cx + Math.cos(arc.midAngle) * astrolabeLabelR;
+        const ly = cy + Math.sin(arc.midAngle) * astrolabeLabelR;
+        const d = Math.hypot((candX - lx) * 0.78, (candY - ly) * 1.15);
+        if (d < minDist) minDist = d;
+      }
       const angularDiff = Math.atan2(Math.sin(candAngle - anchor), Math.cos(candAngle - anchor));
-      const score = minDist - Math.abs(angularDiff) * 18;
+      const score = minDist - Math.abs(angularDiff) * 16;
       if (score > bestScore) {
         bestScore = score;
         bestAngle = candAngle;

@@ -159,12 +159,13 @@ export class MemorySystem {
     return e;
   }
 
-  update(botId: string, id: string, content: string): MemoryEntry | null {
+  update(botId: string, id: string, content: string, kind?: MemoryEntry["kind"]): MemoryEntry | null {
     const ns = this.normNs(botId);
     const arr = this.mem[ns];
     const e = arr?.find((x) => x.id === id);
     if (!e) return null;
     e.content = content;
+    if (kind) e.kind = kind;
     e.updatedAt = Date.now();
     if (this.embedder instanceof HashVectorEmbedder) e.vector = this.embedder.embed(content);
     this.persist(ns);
@@ -373,8 +374,8 @@ export class MemorySystem {
     if (globalMemo && globalMemo !== ownMemo && shouldInjectMemo(q, globalMemo)) {
       parts.push(`【全局权威总结】\n${globalMemo.slice(0, 600)}`);
     }
-    // 3) 事实：问记忆时多给一些；平常只给与问题相关的，再加极薄的近期档案（防完全失忆）
-    const allFacts = [...shared, ...own].filter((e) => e.kind === "fact");
+    // 3) 事实与偏好：问记忆时多给一些；平常只给与问题相关的，再加极薄的近期档案（防完全失忆）
+    const allFacts = [...shared, ...own].filter((e) => e.kind === "fact" || e.kind === "preference");
     let facts: MemoryEntry[];
     if (memoryAsk) {
       facts = allFacts.slice(-12);
@@ -458,6 +459,61 @@ export class MemorySystem {
     return removed;
   }
 
+  /** 检测规范/偏好之间的潜在矛盾（如正反极性指令或中英文冲突） */
+  detectConflicts(nsOrBotId: string, namespace?: string): Array<{
+    aId: string;
+    aContent: string;
+    bId: string;
+    bContent: string;
+    reason: string;
+  }> {
+    const ns = this.normNs(nsOrBotId, namespace);
+    const candidates = (this.mem[ns] ?? []).filter((e) => e.kind === "rule" || e.kind === "preference");
+    const negRe = /(不要|禁止|避免|严禁|切勿|关闭|禁用|取消|never|don't|do not|forbid|disable)/i;
+    const posRe = /(必须|务必|始终|优先|一律|开启|启用|默认用|always|must|prefer|enable)/i;
+    const zhRe = /(用中文|中文回复|简体中文)/i;
+    const enRe = /(用英文|英文回复|reply in english|english only)/i;
+    const conflicts: Array<{ aId: string; aContent: string; bId: string; bContent: string; reason: string }> = [];
+
+    for (let i = 0; i < candidates.length; i++) {
+      for (let j = i + 1; j < candidates.length; j++) {
+        const a = candidates[i]!;
+        const b = candidates[j]!;
+        if ((zhRe.test(a.content) && enRe.test(b.content)) || (enRe.test(a.content) && zhRe.test(b.content))) {
+          conflicts.push({ aId: a.id, aContent: a.content, bId: b.id, bContent: b.content, reason: "语言偏好冲突（中文 vs 英文）" });
+          continue;
+        }
+        const oppositePolarity = (negRe.test(a.content) && posRe.test(b.content)) || (posRe.test(a.content) && negRe.test(b.content));
+        if (oppositePolarity && bigramHits(a.content, b.content) >= 2) {
+          conflicts.push({ aId: a.id, aContent: a.content, bId: b.id, bContent: b.content, reason: "同主题正反指令冲突" });
+        }
+      }
+    }
+    return conflicts.slice(0, 10);
+  }
+
+  /** AutoDream 深度整理：合并精确重复 + 清理指定高相似碎片 + 输出矛盾规范诊断 */
+  autoDream(nsOrBotId: string, extraRemoveIds: string[] = []): {
+    merged: number;
+    conflicts: Array<{ aId: string; aContent: string; bId: string; bContent: string; reason: string }>;
+    remaining: number;
+  } {
+    const ns = this.normNs(nsOrBotId);
+    let merged = this.mergeDuplicate(ns);
+    if (extraRemoveIds.length) {
+      const rmSet = new Set(extraRemoveIds);
+      const before = (this.mem[ns] ?? []).length;
+      this.mem[ns] = (this.mem[ns] ?? []).filter((e) => !rmSet.has(e.id));
+      const removed = before - this.mem[ns]!.length;
+      if (removed > 0) {
+        this.persist(ns);
+        merged += removed;
+      }
+    }
+    const conflicts = this.detectConflicts(ns);
+    return { merged, conflicts, remaining: (this.mem[ns] ?? []).length };
+  }
+
   // ---- 元数据 ----
 
   namespaces(): string[] {
@@ -468,7 +524,7 @@ export class MemorySystem {
 }
 
 function isDurableKind(kind: string): boolean {
-  return kind === "fact" || kind === "rule";
+  return kind === "fact" || kind === "rule" || kind === "preference";
 }
 
 /** 用户这轮是否在查/改记忆（才值得带上权威总结全文） */

@@ -40,22 +40,136 @@ interface MentionCandidate {
   groupId?: string;
 }
 
+function DispatchReceiptGrid() {
+  const bots = useAppStore((s) => s.bots);
+  const consents = useAppStore((s) => s.consents);
+  const streaming = useAppStore((s) => s.streaming);
+  const missionDispatch = useAppStore((s) => s.missionDispatch);
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
+  const respondConsent = useAppStore((s) => s.respondConsent);
+  const selectBot = useAppStore((s) => s.selectBot);
+  const selectSession = useAppStore((s) => s.selectSession);
+  const setSpace = useAppStore((s) => s.setSpace);
+  const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
+
+  if (!missionDispatch) return null;
+
+  return (
+    <div className="grid max-h-40 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+      {missionDispatch.items.map((it) => {
+        const bot = bots.find((b) => b.id === it.botId);
+        if (!bot) return null;
+        const botConsent = consents.find((c) => c.botId === it.botId);
+        const liveDraft = streaming[it.sessionId];
+        const liveText = liveDraft?.blocks
+          ?.filter((b) => b.type === "text")
+          .map((b) => String((b as any).text || ""))
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(-80);
+        const snippet = botConsent
+          ? `请求权限 · ${botConsent.cap}`
+          : it.status === "running"
+            ? liveText || "正在思考并执行…"
+            : it.preview || "已完成响应";
+
+        return (
+          <div
+            key={it.botId}
+            onClick={() => {
+              setWarRoomMode(false);
+              setSpace("chat");
+              if (it.sessionId.startsWith("pending-")) {
+                void selectBot(it.botId);
+              } else {
+                void selectSession(it.sessionId);
+              }
+            }}
+            className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors ${
+              botConsent
+                ? "border-amber-500/45 bg-amber-500/10 hover:border-amber-400"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 hover:border-[var(--accent)]"
+            }`}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <BotEmblem bot={bot} size="xs" showCrown={false} />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate font-semibold text-[var(--fg-primary)]">{bot.name}</span>
+                  {botConsent ? (
+                    <ShieldAlert className="h-3 w-3 shrink-0 text-amber-400" />
+                  ) : it.status === "running" ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
+                  ) : it.status === "error" ? (
+                    <AlertCircle className="h-3 w-3 shrink-0 text-rose-400" />
+                  ) : (
+                    <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                  )}
+                </div>
+                <div
+                  className={`truncate text-[10.5px] ${
+                    botConsent ? "text-amber-300" : "text-[var(--fg-muted)]"
+                  }`}
+                  title={botConsent ? `${botConsent.cap}: ${botConsent.description}` : snippet}
+                >
+                  {snippet}
+                </div>
+              </div>
+            </div>
+
+            {botConsent ? (
+              <div
+                className="flex shrink-0 items-center gap-1"
+                onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    playSound("tick", soundEnabled);
+                    void respondConsent(botConsent.id, "deny");
+                  }}
+                  title="拒绝本次授权"
+                  className="inline-flex cursor-pointer items-center whitespace-nowrap rounded-md border border-amber-500/35 bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fg-primary)] hover:bg-rose-500/15 hover:text-rose-400"
+                >
+                  拒绝
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playSound("approve", soundEnabled);
+                    void respondConsent(botConsent.id, "allow-once");
+                  }}
+                  title={`允许本次：${botConsent.description}`}
+                  className="inline-flex cursor-pointer items-center gap-0.5 whitespace-nowrap rounded-md bg-amber-500 px-2 py-0.5 text-[10px] font-semibold text-black hover:bg-amber-400"
+                >
+                  <Check className="h-2.5 w-2.5" />
+                  允许
+                </button>
+              </div>
+            ) : (
+              <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)] opacity-60 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--accent)] group-hover:opacity-100" />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function TeamOmnibar() {
   const bots = useAppStore((s) => s.bots);
   const groups = useAppStore((s) => s.groups);
   const activeBotId = useAppStore((s) => s.activeBotId);
   const botStatuses = useAppStore((s) => s.botStatuses);
-  const streaming = useAppStore((s) => s.streaming);
   const consents = useAppStore((s) => s.consents);
   const soundEnabled = useAppStore((s) => s.soundEnabled);
   const missionDispatch = useAppStore((s) => s.missionDispatch);
   const clearMissionDispatch = useAppStore((s) => s.clearMissionDispatch);
   const dispatchMissionCommand = useAppStore((s) => s.dispatchMissionCommand);
-  const respondConsent = useAppStore((s) => s.respondConsent);
   const selectGroup = useAppStore((s) => s.selectGroup);
   const createGroup = useAppStore((s) => s.createGroup);
-  const selectSession = useAppStore((s) => s.selectSession);
-  const setSpace = useAppStore((s) => s.setSpace);
   const sendMessage = useAppStore((s) => s.sendMessage);
   const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -67,6 +181,32 @@ export function TeamOmnibar() {
   const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
   const [receiptCollapsed, setReceiptCollapsed] = useState(true);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // 允许星图 / 2.5D 总部等视图一键将 @目标 填入全息指挥舱
+  useEffect(() => {
+    const onMention = (ev: Event) => {
+      const token = String((ev as CustomEvent<{ token?: string }>).detail?.token || "").trim();
+      if (!token) return;
+      const normalized = token.startsWith("@") ? token : `@${token}`;
+      setValue((prev) => {
+        const trimmed = prev.trim();
+        if (!trimmed) return `${normalized} `;
+        if (trimmed.includes(normalized)) return prev.endsWith(" ") ? prev : `${prev} `;
+        return `${trimmed} ${normalized} `;
+      });
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+          setCursorPos(len);
+        }
+      });
+    };
+    window.addEventListener("harness:omnibar-mention", onMention);
+    return () => window.removeEventListener("harness:omnibar-mention", onMention);
+  }, []);
 
   useEffect(() => {
     if (missionDispatch?.id) setReceiptCollapsed(true);
@@ -357,104 +497,7 @@ export function TeamOmnibar() {
               </div>
             </div>
 
-            {!receiptCollapsed && (
-              <div className="grid max-h-40 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
-                {missionDispatch.items.map((it) => {
-                  const bot = bots.find((b) => b.id === it.botId);
-                  if (!bot) return null;
-                  const botConsent = consents.find((c) => c.botId === it.botId);
-                  const liveDraft = streaming[it.sessionId];
-                  const liveText = liveDraft?.blocks
-                    ?.filter((b) => b.type === "text")
-                    .map((b) => String((b as any).text || ""))
-                    .join(" ")
-                    .replace(/\s+/g, " ")
-                    .trim()
-                    .slice(-80);
-                  const snippet = botConsent
-                    ? `请求权限 · ${botConsent.cap}`
-                    : it.status === "running"
-                      ? liveText || "正在思考并执行…"
-                      : it.preview || "已完成响应";
-
-                  return (
-                    <div
-                      key={it.sessionId}
-                      onClick={() => {
-                        setWarRoomMode(false);
-                        setSpace("chat");
-                        void selectSession(it.sessionId);
-                      }}
-                      className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors ${
-                        botConsent
-                          ? "border-amber-500/45 bg-amber-500/10 hover:border-amber-400"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 hover:border-[var(--accent)]"
-                      }`}
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        <BotEmblem bot={bot} size="xs" showCrown={false} />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate font-semibold text-[var(--fg-primary)]">{bot.name}</span>
-                            {botConsent ? (
-                              <ShieldAlert className="h-3 w-3 shrink-0 text-amber-400" />
-                            ) : it.status === "running" ? (
-                              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
-                            ) : it.status === "error" ? (
-                              <AlertCircle className="h-3 w-3 shrink-0 text-rose-400" />
-                            ) : (
-                              <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
-                            )}
-                          </div>
-                          <div
-                            className={`truncate text-[10.5px] ${
-                              botConsent ? "text-amber-300" : "text-[var(--fg-muted)]"
-                            }`}
-                            title={botConsent ? `${botConsent.cap}: ${botConsent.description}` : snippet}
-                          >
-                            {snippet}
-                          </div>
-                        </div>
-                      </div>
-
-                      {botConsent ? (
-                        <div
-                          className="flex shrink-0 items-center gap-1"
-                          onClick={(e) => e.stopPropagation()}
-                          onMouseDown={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              playSound("tick", soundEnabled);
-                              void respondConsent(botConsent.id, "deny");
-                            }}
-                            title="拒绝本次授权"
-                            className="inline-flex cursor-pointer items-center whitespace-nowrap rounded-md border border-amber-500/35 bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fg-primary)] hover:bg-rose-500/15 hover:text-rose-400"
-                          >
-                            拒绝
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              playSound("approve", soundEnabled);
-                              void respondConsent(botConsent.id, "allow-once");
-                            }}
-                            title={`允许本次：${botConsent.description}`}
-                            className="inline-flex cursor-pointer items-center gap-0.5 whitespace-nowrap rounded-md bg-amber-500 px-2 py-0.5 text-[10px] font-semibold text-black hover:bg-amber-400"
-                          >
-                            <Check className="h-2.5 w-2.5" />
-                            允许
-                          </button>
-                        </div>
-                      ) : (
-                        <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)] opacity-60 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--accent)] group-hover:opacity-100" />
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            {!receiptCollapsed && <DispatchReceiptGrid />}
           </div>
         );
       })()}
@@ -552,7 +595,7 @@ export function TeamOmnibar() {
                 }
               }
             }}
-            placeholder="全息指挥舱：@everyone 广播全队、@A @B 多选并发、或 @部门 派发任务…"
+            placeholder="输入指令，或 @成员 / @部门 / @everyone 派发…"
             className="min-w-0 flex-1 bg-transparent text-[13px] text-[var(--fg-primary)] outline-none placeholder:text-[var(--fg-muted)]"
           />
 

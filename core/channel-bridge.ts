@@ -1,8 +1,14 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { readJsonSafe, writeJsonAtomic } from "./atomic-fs";
 import type { KeyCipher } from "./store";
+
+function safeTokenEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
 
 const isEncryptedField = (v: string | undefined): v is string => !!v && /^(enc|b64):/.test(v);
 
@@ -41,7 +47,12 @@ export interface ChannelBridgeConfig {
   targetEmail?: string;
   createdAt: number;
   lastMessageAt?: number;
+  lastChatId?: string;
   lastError?: string;
+  /** 是否将待拍板高危审批推送到此渠道以支持手机远程「允许/拒绝」（默认开启） */
+  remoteApproval?: boolean;
+  /** Telegram getUpdates 持久化游标，防止进程重启后重复消费旧消息 */
+  telegramOffset?: number;
 }
 
 export interface ChannelBridgePublic
@@ -63,6 +74,168 @@ export interface ChannelInboundEvent {
   text: string;
   challenge?: string;
   messageId?: string;
+  /** 钉钉 Stream / 机器人回调自带的临时回复 Webhook */
+  sessionWebhook?: string;
+}
+
+export interface ChannelPairingState {
+  active: boolean;
+  expiresAt?: number;
+  captured?: { chatId: string; senderName?: string; text?: string; at: number };
+}
+
+export type RemoteConsentHandler = (
+  decision: "allow" | "deny",
+  shortId?: string,
+) => Promise<{ ok: boolean; message: string }> | { ok: boolean; message: string };
+
+/** 解析手机端远程审批指令（如「允许」「拒绝」「允许 a1b2」「allow」「deny」） */
+export function parseRemoteApprovalCommand(text: string): { decision: "allow" | "deny"; shortId?: string } | null {
+  const s = String(text || "").trim();
+  if (!s || s.length > 48) return null;
+  const allowM = s.match(/^(?:允许|同意|通过|放行|批准|allow|approve|yes|ok)(?:\s+#?([a-z0-9_-]{3,24}))?$/i);
+  if (allowM) return { decision: "allow", shortId: allowM[1] || undefined };
+  const denyM = s.match(/^(?:拒绝|禁止|驳回|否决|取消授权|deny|reject|no)(?:\s+#?([a-z0-9_-]{3,24}))?$/i);
+  if (denyM) return { decision: "deny", shortId: denyM[1] || undefined };
+  return null;
+}
+
+/**
+ * 飞书长连接 WS 极简 Protobuf 帧编解码（pbbp2.Frame，零外部依赖）：
+ * field 1: SeqID (uint64) | 2: LogID (uint64) | 3: service (int32) | 4: method (int32, 0=control, 1=data)
+ * field 5: headers (repeated message { 1: key, 2: value }) | 6: payload_encoding | 7: payload_type | 8: payload (bytes)
+ */
+export interface FeishuWsFrame {
+  seqId: number;
+  logId: number;
+  /** 飞书 uint64 精确值（超过 2^53-1 时避免 JS number 丢精度） */
+  seqId64?: bigint;
+  logId64?: bigint;
+  service: number;
+  method: number;
+  headers: Array<{ key: string; value: string }>;
+  payloadEncoding?: string;
+  payloadType?: string;
+  payload?: Uint8Array;
+}
+
+function readVarint64(buf: Uint8Array, pos: number): [bigint, number] {
+  let result = 0n;
+  let shift = 0n;
+  let i = pos;
+  while (i < buf.length && shift < 70n) {
+    const b = buf[i++]!;
+    result |= BigInt(b & 0x7f) << shift;
+    if ((b & 0x80) === 0) break;
+    shift += 7n;
+  }
+  return [result, i];
+}
+
+function writeVarint64(out: number[], value: number | bigint): void {
+  let v = typeof value === "bigint" ? (value < 0n ? 0n : value) : BigInt(Math.max(0, Math.floor(value)));
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  out.push(Number(v & 0x7fn));
+}
+
+function writeBytesField(out: number[], fieldNum: number, bytes: Uint8Array): void {
+  writeVarint64(out, (fieldNum << 3) | 2);
+  writeVarint64(out, bytes.length);
+  for (let i = 0; i < bytes.length; i++) out.push(bytes[i]!);
+}
+
+export function decodePbbp2Frame(buf: Uint8Array): FeishuWsFrame {
+  const frame: FeishuWsFrame = { seqId: 0, logId: 0, service: 0, method: 0, headers: [] };
+  const dec = new TextDecoder();
+  let i = 0;
+  while (i < buf.length) {
+    const [tag64, nextPos] = readVarint64(buf, i);
+    i = nextPos;
+    const tag = Number(tag64);
+    const field = tag >> 3;
+    const wire = tag & 0x7;
+    if (wire === 0) {
+      const [val64, p2] = readVarint64(buf, i);
+      i = p2;
+      if (field === 1) {
+        frame.seqId64 = val64;
+        frame.seqId = Number(val64);
+      } else if (field === 2) {
+        frame.logId64 = val64;
+        frame.logId = Number(val64);
+      } else if (field === 3) frame.service = Number(val64);
+      else if (field === 4) frame.method = Number(val64);
+    } else if (wire === 2) {
+      const [len64, p2] = readVarint64(buf, i);
+      const len = Number(len64);
+      const slice = buf.subarray(p2, p2 + len);
+      i = p2 + len;
+      if (field === 5) {
+        let hi = 0;
+        let key = "";
+        let value = "";
+        while (hi < slice.length) {
+          const [htag64, hp] = readVarint64(slice, hi);
+          hi = hp;
+          const htag = Number(htag64);
+          const hf = htag >> 3;
+          const hw = htag & 0x7;
+          if (hw === 2) {
+            const [hlen64, hp2] = readVarint64(slice, hi);
+            const hlen = Number(hlen64);
+            const s = dec.decode(slice.subarray(hp2, hp2 + hlen));
+            hi = hp2 + hlen;
+            if (hf === 1) key = s;
+            else if (hf === 2) value = s;
+          } else if (hw === 0) {
+            const [, hp2] = readVarint64(slice, hi);
+            hi = hp2;
+          } else {
+            break;
+          }
+        }
+        frame.headers.push({ key, value });
+      } else if (field === 6) frame.payloadEncoding = dec.decode(slice);
+      else if (field === 7) frame.payloadType = dec.decode(slice);
+      else if (field === 8) frame.payload = slice;
+    } else if (wire === 1) {
+      i += 8;
+    } else if (wire === 5) {
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  return frame;
+}
+
+export function encodePbbp2Frame(
+  frame: Omit<FeishuWsFrame, "seqId" | "logId"> & {
+    seqId?: number | bigint;
+    logId?: number | bigint;
+  },
+): Uint8Array {
+  const out: number[] = [];
+  const enc = new TextEncoder();
+  const seqVal = frame.seqId64 ?? frame.seqId ?? 0;
+  const logVal = frame.logId64 ?? frame.logId ?? 0;
+  if (seqVal) { writeVarint64(out, (1 << 3) | 0); writeVarint64(out, seqVal); }
+  if (logVal) { writeVarint64(out, (2 << 3) | 0); writeVarint64(out, logVal); }
+  if (frame.service) { writeVarint64(out, (3 << 3) | 0); writeVarint64(out, frame.service); }
+  if (frame.method) { writeVarint64(out, (4 << 3) | 0); writeVarint64(out, frame.method); }
+  for (const h of frame.headers) {
+    const hbuf: number[] = [];
+    if (h.key) writeBytesField(hbuf, 1, enc.encode(h.key));
+    if (h.value) writeBytesField(hbuf, 2, enc.encode(h.value));
+    writeBytesField(out, 5, new Uint8Array(hbuf));
+  }
+  if (frame.payloadEncoding) writeBytesField(out, 6, enc.encode(frame.payloadEncoding));
+  if (frame.payloadType) writeBytesField(out, 7, enc.encode(frame.payloadType));
+  if (frame.payload && frame.payload.length > 0) writeBytesField(out, 8, frame.payload);
+  return new Uint8Array(out);
 }
 
 export type ChannelReplyHandler = (ev: {
@@ -112,8 +285,10 @@ export function parseChannelInbound(kind: ChannelKind, payload: any): ChannelInb
       return {
         kind,
         chatId: String(payload.conversationId || payload.senderStaffId || "dingtalk"),
+        messageId: payload.msgId ? String(payload.msgId) : undefined,
         senderName: String(payload.senderNick || "钉钉用户"),
         text: rawText.trim(),
+        sessionWebhook: typeof payload.sessionWebhook === "string" ? payload.sessionWebhook : undefined,
       };
     }
     return null;
@@ -125,6 +300,7 @@ export function parseChannelInbound(kind: ChannelKind, payload: any): ChannelInb
       return {
         kind,
         chatId: String(payload.chatid || payload.FromUserName || "wecom"),
+        messageId: payload.MsgId || payload.msgid ? String(payload.MsgId || payload.msgid) : undefined,
         senderName: String(payload.senderName || payload.FromUserName || "企微用户"),
         text: rawText.trim(),
       };
@@ -148,6 +324,7 @@ export function parseChannelInbound(kind: ChannelKind, payload: any): ChannelInb
       return {
         kind,
         chatId: String(ev.channel || "slack"),
+        messageId: ev.client_msg_id || ev.ts ? String(ev.client_msg_id || ev.ts) : undefined,
         senderName: String(ev.user || "Slack 用户"),
         text: ev.text.replace(/<@[A-Z0-9]+>\s*/g, "").trim(),
       };
@@ -161,6 +338,7 @@ export function parseChannelInbound(kind: ChannelKind, payload: any): ChannelInb
       return {
         kind,
         chatId: String(d.channel_id || "discord"),
+        messageId: d.id ? String(d.id) : undefined,
         senderName: String(d.author?.global_name || d.author?.username || "Discord 用户"),
         text: d.content.replace(/<@!?\d+>\s*/g, "").trim(),
       };
@@ -174,6 +352,7 @@ export function parseChannelInbound(kind: ChannelKind, payload: any): ChannelInb
     return {
       kind,
       chatId: String(msg.chat?.id ?? ""),
+      messageId: payload.update_id != null ? `tg-${payload.update_id}` : msg.message_id != null ? `tgm-${msg.message_id}` : undefined,
       senderName:
         [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ") ||
         msg.from?.username ||
@@ -236,10 +415,10 @@ export function channelTransportLabel(cfg: ChannelBridgeConfig): string {
     return cfg.botToken ? "Gateway WS 双向 · 零公网域名" : "出站 Webhook 推送";
   }
   if (cfg.kind === "feishu") {
-    return cfg.appId && cfg.appSecret ? "OpenAPI 双向 + 签名推送" : "自定义机器人 Webhook";
+    return cfg.appId && cfg.appSecret ? "飞书长连接 WS 双向 · 零公网域名" : "自定义机器人 Webhook";
   }
   if (cfg.kind === "dingtalk") {
-    return cfg.appId && cfg.appSecret ? "开放平台双向 + 加签推送" : "加签 Webhook 推送";
+    return cfg.appId && cfg.appSecret ? "钉钉 Stream WS 双向 · 零公网域名" : "加签 Webhook 推送";
   }
   if (cfg.kind === "wecom") return "企微 Markdown 推送 / 回调";
   if (cfg.kind === "email") return "邮件简报 / Resend API";
@@ -250,7 +429,7 @@ export function channelTransportLabel(cfg: ChannelBridgeConfig): string {
 export async function sendChannelMessage(
   cfg: ChannelBridgeConfig,
   text: string,
-  opts?: { chatId?: string; fetchImpl?: typeof fetch; subject?: string },
+  opts?: { chatId?: string; fetchImpl?: typeof fetch; subject?: string; sessionWebhook?: string },
 ): Promise<{ ok: boolean; error?: string }> {
   const f = opts?.fetchImpl ?? fetch;
   const content = String(text || "").trim();
@@ -370,7 +549,18 @@ export async function sendChannelMessage(
     }
 
     if (cfg.kind === "dingtalk") {
-      if (!cfg.webhookUrl) return { ok: false, error: "未配置钉钉自定义机器人 Webhook 地址" };
+      // 钉钉 Stream 入站消息自带 sessionWebhook，直接回发对应会话无需公网域名
+      if (opts?.sessionWebhook) {
+        const res = await f(opts.sessionWebhook, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ msgtype: "text", text: { content: content.slice(0, 4000) } }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) return { ok: false, error: `钉钉 Stream 回复 ${res.status}: ${(await res.text()).slice(0, 180)}` };
+        return { ok: true };
+      }
+      if (!cfg.webhookUrl) return { ok: false, error: "未配置钉钉自定义机器人 Webhook 地址（Stream 双向回复会自动使用会话地址）" };
       let targetUrl = cfg.webhookUrl;
       if (cfg.signSecret) {
         const ts = Date.now();
@@ -462,17 +652,125 @@ export class ChannelBridgeManager {
   private loops = new Map<string, AbortController>();
   private sockets = new Map<string, WebSocket>();
   private timers = new Map<string, ReturnType<typeof setInterval>>();
+  private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private offsets = new Map<string, number>();
+  private seenInboundIds = new Map<string, number>();
+  private pairingMap = new Map<string, ChannelPairingState>();
+  private sessionChains = new Map<string, Promise<void>>();
   private cipher: KeyCipher | null = null;
   private lockedFields = new Map<string, string>();
   private scrubOutbound?: (text: string) => string;
+  private remoteConsentHandler?: RemoteConsentHandler;
+  private onStateChange?: () => void;
 
   constructor(homeDir: string, private onMessage?: ChannelReplyHandler, cipher?: KeyCipher | null) {
     mkdirSync(homeDir, { recursive: true });
     this.file = join(homeDir, "channel-bridges.json");
     this.items = existsSync(this.file) ? readJsonSafe<ChannelBridgeConfig[]>(this.file, []) : [];
     if (!Array.isArray(this.items)) this.items = [];
+    for (const c of this.items) {
+      if (typeof c.telegramOffset === "number" && c.telegramOffset > 0) {
+        this.offsets.set(c.id, c.telegramOffset);
+      }
+    }
     if (cipher) this.setCipher(cipher);
+  }
+
+  setRemoteConsentHandler(fn: RemoteConsentHandler): void {
+    this.remoteConsentHandler = fn;
+  }
+
+  setOnStateChange(fn: () => void): void {
+    this.onStateChange = fn;
+  }
+
+  /** 开启 90 秒自动配对：用户只需在手机给机器人发一句 hi，即可自动捕获 chat_id */
+  startPairing(channelId: string, durationMs = 90_000): ChannelPairingState {
+    const st: ChannelPairingState = { active: true, expiresAt: Date.now() + durationMs };
+    this.pairingMap.set(channelId, st);
+    this.onStateChange?.();
+    return st;
+  }
+
+  stopPairing(channelId: string): void {
+    this.pairingMap.delete(channelId);
+    this.onStateChange?.();
+  }
+
+  getPairingState(channelId: string): ChannelPairingState {
+    const st = this.pairingMap.get(channelId);
+    if (!st) return { active: false };
+    if (st.active && st.expiresAt && Date.now() > st.expiresAt) {
+      st.active = false;
+    }
+    return { ...st };
+  }
+
+  private isPairingActive(channelId: string): boolean {
+    const st = this.pairingMap.get(channelId);
+    if (!st || !st.active) return false;
+    if (st.expiresAt && Date.now() > st.expiresAt) {
+      st.active = false;
+      return false;
+    }
+    return true;
+  }
+
+  /** 将待拍板的高危权限请求广播到已启用的远程遥控渠道，供手机端回复「允许/拒绝」放行 */
+  async broadcastApproval(req: {
+    id: string;
+    botName: string;
+    capLabel: string;
+    description: string;
+  }): Promise<number> {
+    const shortId = req.id.slice(0, 6);
+    const body = this.cleanOutbound(
+      `🛡️ 待拍板审批 [${shortId}]\n` +
+        `智能体：${req.botName}\n` +
+        `权限：${req.capLabel}\n` +
+        `说明：${String(req.description || "").slice(0, 260)}\n\n` +
+        `直接回复「允许 ${shortId}」或「拒绝 ${shortId}」（仅一条时直接回「允许」即可）`,
+    );
+    let sent = 0;
+    for (const c of this.items) {
+      if (!c.enabled || c.remoteApproval === false) continue;
+      if (!channelSupportsInbound(c)) continue;
+      const targetChatId = c.allowedChatIds?.[0] || c.lastChatId;
+      if (!targetChatId && !c.webhookUrl) continue;
+      const r = await sendChannelMessage(c, body, { chatId: targetChatId }).catch(() => ({ ok: false }));
+      if (r.ok) sent++;
+    }
+    return sent;
+  }
+
+  private markAndCheckDuplicateInbound(channelId: string, messageId?: string): boolean {
+    if (!messageId) return false;
+    const now = Date.now();
+    const key = `${channelId}:${messageId}`;
+    const prev = this.seenInboundIds.get(key);
+    if (prev && now - prev < 5 * 60_000) return true;
+    this.seenInboundIds.set(key, now);
+    if (this.seenInboundIds.size > 500) {
+      const cutoff = now - 5 * 60_000;
+      for (const [k, ts] of this.seenInboundIds.entries()) {
+        if (ts < cutoff) this.seenInboundIds.delete(k);
+      }
+      if (this.seenInboundIds.size > 500) {
+        const oldest = this.seenInboundIds.keys().next().value;
+        if (oldest) this.seenInboundIds.delete(oldest);
+      }
+    }
+    return false;
+  }
+
+  private scheduleReconnect(id: string, delayMs: number, fn: () => void): void {
+    const prev = this.reconnectTimers.get(id);
+    if (prev) clearTimeout(prev);
+    const t = setTimeout(() => {
+      this.reconnectTimers.delete(id);
+      fn();
+    }, delayMs);
+    this.reconnectTimers.set(id, t);
   }
 
   setOutboundScrubber(fn: (text: string) => string): void {
@@ -563,6 +861,7 @@ export class ChannelBridgeManager {
       if (input.webhookUrl !== undefined) existing.webhookUrl = input.webhookUrl.trim() || undefined;
       if (input.signSecret && input.signSecret !== "__keep__") existing.signSecret = input.signSecret.trim();
       if (input.targetEmail !== undefined) existing.targetEmail = input.targetEmail.trim() || undefined;
+      if (input.remoteApproval !== undefined) existing.remoteApproval = input.remoteApproval;
       existing.allowedChatIds = allowed;
       this.persist();
       this.syncLoop(existing);
@@ -582,6 +881,7 @@ export class ChannelBridgeManager {
       webhookUrl: input.webhookUrl?.trim() || undefined,
       signSecret: input.signSecret?.trim() || undefined,
       targetEmail: input.targetEmail?.trim() || undefined,
+      remoteApproval: input.remoteApproval !== false,
       createdAt: Date.now(),
     };
     this.items.push(created);
@@ -615,18 +915,33 @@ export class ChannelBridgeManager {
     return sendChannelMessage(c, this.cleanOutbound(text || `✅ Harness OS 渠道「${c.name}」连通性测试成功！`));
   }
 
-  /** 供本地 HTTP Gateway 投递飞书/钉钉/企微/Slack 入站回调 */
+  /** 供本地 HTTP Gateway 投递飞书/钉钉/企微/Slack 入站回调（含可选令牌校验与 messageId 去重） */
   async handleGatewayInbound(
     channelId: string,
     payload: unknown,
-  ): Promise<{ ok: boolean; challenge?: string; accepted?: boolean; error?: string }> {
+  ): Promise<{ ok: boolean; challenge?: string; accepted?: boolean; duplicate?: boolean; error?: string }> {
     const c = this.items.find((x) => x.id === channelId && x.enabled);
     if (!c) return { ok: false, error: "渠道不存在或未启用" };
+    // 若配置了 signSecret，入站回调必须提供匹配的验证令牌（禁止空值绕过），采用常量时间比对
+    if (c.signSecret) {
+      const p = payload && typeof payload === "object" ? (payload as Record<string, any>) : {};
+      const incomingToken = typeof p.header?.token === "string"
+        ? p.header.token
+        : typeof p.token === "string"
+          ? p.token
+          : "";
+      if (!incomingToken || !safeTokenEqual(incomingToken, c.signSecret)) {
+        return { ok: false, error: incomingToken ? "入站验证令牌不匹配" : "缺少入站验证令牌" };
+      }
+    }
     const ev = parseChannelInbound(c.kind, payload);
     if (!ev) return { ok: true, accepted: false };
     if (ev.challenge) return { ok: true, challenge: ev.challenge };
-    if (c.allowedChatIds?.length && !c.allowedChatIds.includes(ev.chatId)) {
+    if (c.allowedChatIds?.length && !c.allowedChatIds.includes(ev.chatId) && !this.isPairingActive(c.id)) {
       return { ok: true, accepted: false };
+    }
+    if (this.markAndCheckDuplicateInbound(c.id, ev.messageId)) {
+      return { ok: true, accepted: false, duplicate: true };
     }
     void this.dispatchInboundEvent(c, ev);
     return { ok: true, accepted: true };
@@ -637,7 +952,12 @@ export class ChannelBridgeManager {
   }
 
   stopAll(): void {
-    for (const id of new Set([...this.loops.keys(), ...this.sockets.keys(), ...this.timers.keys()])) {
+    for (const id of new Set([
+      ...this.loops.keys(),
+      ...this.sockets.keys(),
+      ...this.timers.keys(),
+      ...this.reconnectTimers.keys(),
+    ])) {
       this.stopLoop(id);
     }
   }
@@ -651,6 +971,10 @@ export class ChannelBridgeManager {
       this.startSlackSocketMode(c);
     } else if (c.kind === "discord" && c.botToken) {
       this.startDiscordGateway(c);
+    } else if (c.kind === "dingtalk" && c.appId && c.appSecret) {
+      this.startDingtalkStream(c);
+    } else if (c.kind === "feishu" && c.appId && c.appSecret) {
+      this.startFeishuWs(c);
     }
   }
 
@@ -670,33 +994,84 @@ export class ChannelBridgeManager {
       clearInterval(timer);
       this.timers.delete(id);
     }
+    const reconn = this.reconnectTimers.get(id);
+    if (reconn) {
+      clearTimeout(reconn);
+      this.reconnectTimers.delete(id);
+    }
+  }
+
+  private runInSessionQueue(sid: string, fn: () => Promise<void>): Promise<void> {
+    const prev = this.sessionChains.get(sid) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tail = next.finally(() => {
+      if (this.sessionChains.get(sid) === tail) this.sessionChains.delete(sid);
+    });
+    this.sessionChains.set(sid, tail);
+    return next;
   }
 
   private async dispatchInboundEvent(c: ChannelBridgeConfig, ev: ChannelInboundEvent): Promise<void> {
-    if (!this.onMessage || !ev.text.trim()) return;
+    if (!ev.text.trim()) return;
     c.lastMessageAt = Date.now();
+    if (ev.chatId) c.lastChatId = ev.chatId;
     this.persist();
-    const sid = `chan-${c.kind}-${c.id}-${ev.chatId}`;
-    try {
-      const reply = await this.onMessage({
-        channelId: c.id,
-        kind: c.kind,
-        botId: c.botId,
-        sessionId: sid,
-        chatId: ev.chatId,
-        senderName: ev.senderName,
-        text: ev.text,
+
+    // 1. 若处于 90 秒自动配对窗口：捕获 chat_id 并立刻反馈，不触发 LLM 消耗，也不受会话队列阻塞
+    if (this.isPairingActive(c.id) && ev.chatId) {
+      this.pairingMap.set(c.id, {
+        active: false,
+        captured: { chatId: ev.chatId, senderName: ev.senderName, text: ev.text.slice(0, 60), at: Date.now() },
       });
-      if (reply.trim()) {
-        await sendChannelMessage(c, this.cleanOutbound(reply), { chatId: ev.chatId });
-      }
-    } catch (err) {
+      this.onStateChange?.();
       await sendChannelMessage(
         c,
-        this.cleanOutbound(`❌ 执行失败：${err instanceof Error ? err.message : String(err)}`),
-        { chatId: ev.chatId },
+        `✅ 配对成功！已捕获当前会话 ID：${ev.chatId}\n请回到桌面端点击「一键加入白名单」即可安全遥控。`,
+        { chatId: ev.chatId, sessionWebhook: ev.sessionWebhook },
       );
+      return;
     }
+
+    // 2. 手机远程拍板审批拦截：绕过会话串行队列直通放行，杜绝「Bot 等审批、队列等 Bot」的死锁
+    const approvalCmd = parseRemoteApprovalCommand(ev.text);
+    if (approvalCmd && this.remoteConsentHandler) {
+      const res = await this.remoteConsentHandler(approvalCmd.decision, approvalCmd.shortId);
+      if (res.ok) {
+        await sendChannelMessage(c, this.cleanOutbound(res.message), {
+          chatId: ev.chatId,
+          sessionWebhook: ev.sessionWebhook,
+        });
+        return;
+      }
+    }
+
+    if (!this.onMessage) return;
+    const sid = `chan-${c.kind}-${c.id}-${ev.chatId}`;
+    await this.runInSessionQueue(sid, async () => {
+      try {
+        const reply = await this.onMessage!({
+          channelId: c.id,
+          kind: c.kind,
+          botId: c.botId,
+          sessionId: sid,
+          chatId: ev.chatId,
+          senderName: ev.senderName,
+          text: ev.text,
+        });
+        if (reply.trim()) {
+          await sendChannelMessage(c, this.cleanOutbound(reply), {
+            chatId: ev.chatId,
+            sessionWebhook: ev.sessionWebhook,
+          });
+        }
+      } catch (err) {
+        await sendChannelMessage(
+          c,
+          this.cleanOutbound(`❌ 执行失败：${err instanceof Error ? err.message : String(err)}`),
+          { chatId: ev.chatId, sessionWebhook: ev.sessionWebhook },
+        );
+      }
+    });
   }
 
   private startTelegramLoop(c: ChannelBridgeConfig): void {
@@ -716,13 +1091,20 @@ export class ChannelBridgeManager {
           }
           const json = (await res.json()) as { ok?: boolean; result?: Array<{ update_id: number }> };
           if (c.lastError) { c.lastError = undefined; this.persist(); }
+          let offsetChanged = false;
           for (const upd of json.result ?? []) {
-            this.offsets.set(c.id, upd.update_id + 1);
+            const nextOff = upd.update_id + 1;
+            this.offsets.set(c.id, nextOff);
+            c.telegramOffset = nextOff;
+            offsetChanged = true;
             const ev = parseChannelInbound("telegram", upd);
             if (!ev || !ev.chatId) continue;
-            if (c.allowedChatIds?.length && !c.allowedChatIds.includes(ev.chatId)) continue;
-            await this.dispatchInboundEvent(c, ev);
+            if (c.allowedChatIds?.length && !c.allowedChatIds.includes(ev.chatId) && !this.isPairingActive(c.id)) continue;
+            if (this.markAndCheckDuplicateInbound(c.id, ev.messageId)) continue;
+            // 非阻塞派发：保持 getUpdates 持续拉取，避免 Bot 等待手机审批时轮询循环自锁
+            void this.dispatchInboundEvent(c, ev);
           }
+          if (offsetChanged) this.persist();
         } catch (e) {
           if (ctrl.signal.aborted) break;
           c.lastError = e instanceof Error ? e.message.slice(0, 120) : String(e);
@@ -750,7 +1132,7 @@ export class ChannelBridgeManager {
         if (!res.ok || !json.ok || !json.url) {
           c.lastError = `Slack Socket: ${json.error || res.status}`;
           this.persist();
-          setTimeout(() => void connect(), 10_000);
+          if (!ctrl.signal.aborted) this.scheduleReconnect(c.id, 10_000, () => void connect());
           return;
         }
         if (c.lastError) { c.lastError = undefined; this.persist(); }
@@ -764,7 +1146,11 @@ export class ChannelBridgeManager {
             }
             if (data.type === "events_api") {
               const ev = parseChannelInbound("slack", data);
-              if (ev && (!c.allowedChatIds?.length || c.allowedChatIds.includes(ev.chatId))) {
+              if (
+                ev &&
+                (!c.allowedChatIds?.length || c.allowedChatIds.includes(ev.chatId) || this.isPairingActive(c.id)) &&
+                !this.markAndCheckDuplicateInbound(c.id, ev.messageId)
+              ) {
                 void this.dispatchInboundEvent(c, ev);
               }
             }
@@ -772,7 +1158,7 @@ export class ChannelBridgeManager {
         };
         ws.onclose = () => {
           this.sockets.delete(c.id);
-          if (!ctrl.signal.aborted) setTimeout(() => void connect(), 6000);
+          if (!ctrl.signal.aborted) this.scheduleReconnect(c.id, 6000, () => void connect());
         };
         ws.onerror = () => {
           c.lastError = "Slack WebSocket 连接波动，自动重连中";
@@ -782,7 +1168,7 @@ export class ChannelBridgeManager {
         if (!ctrl.signal.aborted) {
           c.lastError = e instanceof Error ? e.message.slice(0, 120) : String(e);
           this.persist();
-          setTimeout(() => void connect(), 10_000);
+          this.scheduleReconnect(c.id, 10_000, () => void connect());
         }
       }
     };
@@ -826,7 +1212,11 @@ export class ChannelBridgeManager {
               if (c.lastError) { c.lastError = undefined; this.persist(); }
             } else if (frame.t === "MESSAGE_CREATE") {
               const ev = parseChannelInbound("discord", frame);
-              if (ev && (!c.allowedChatIds?.length || c.allowedChatIds.includes(ev.chatId))) {
+              if (
+                ev &&
+                (!c.allowedChatIds?.length || c.allowedChatIds.includes(ev.chatId) || this.isPairingActive(c.id)) &&
+                !this.markAndCheckDuplicateInbound(c.id, ev.messageId)
+              ) {
                 void this.dispatchInboundEvent(c, ev);
               }
             }
@@ -836,7 +1226,7 @@ export class ChannelBridgeManager {
           this.sockets.delete(c.id);
           const t = this.timers.get(c.id);
           if (t) { clearInterval(t); this.timers.delete(c.id); }
-          if (!ctrl.signal.aborted) setTimeout(() => connect(), 8000);
+          if (!ctrl.signal.aborted) this.scheduleReconnect(c.id, 8000, () => connect());
         };
         ws.onerror = () => {
           c.lastError = "Discord Gateway 连接异常，自动重试中";
@@ -846,10 +1236,199 @@ export class ChannelBridgeManager {
         if (!ctrl.signal.aborted) {
           c.lastError = e instanceof Error ? e.message.slice(0, 120) : String(e);
           this.persist();
-          setTimeout(() => connect(), 10_000);
+          this.scheduleReconnect(c.id, 10_000, () => connect());
         }
       }
     };
     connect();
+  }
+
+  /** 钉钉开放平台 Stream 模式零公网域名双向 WebSocket */
+  private startDingtalkStream(c: ChannelBridgeConfig): void {
+    const ctrl = new AbortController();
+    this.loops.set(c.id, ctrl);
+    const connect = async () => {
+      if (ctrl.signal.aborted) return;
+      try {
+        const res = await fetch("https://api.dingtalk.com/v1.0/gateway/connections/open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            clientId: c.appId,
+            clientSecret: c.appSecret,
+            subscriptions: [{ type: "CALLBACK", topic: "/v1.0/im/bot/messages/get" }],
+            ua: "harness-os/2.0",
+          }),
+          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(15_000)]),
+        });
+        const json = (await res.json()) as { endpoint?: string; ticket?: string; message?: string };
+        if (!res.ok || !json.endpoint || !json.ticket) {
+          c.lastError = `钉钉 Stream 握手失败：${json.message || `HTTP ${res.status}`}`;
+          this.persist();
+          if (!ctrl.signal.aborted) this.scheduleReconnect(c.id, 15_000, () => void connect());
+          return;
+        }
+        if (c.lastError) { c.lastError = undefined; this.persist(); }
+        const sep = json.endpoint.includes("?") ? "&" : "?";
+        const ws = new WebSocket(`${json.endpoint}${sep}ticket=${encodeURIComponent(json.ticket)}`);
+        this.sockets.set(c.id, ws);
+        ws.onmessage = (msg) => {
+          try {
+            const frame = JSON.parse(String(msg.data)) as {
+              type?: string;
+              headers?: Record<string, string>;
+              data?: string;
+            };
+            const topic = frame.headers?.topic || "";
+            if (frame.type === "SYSTEM" && topic === "ping") {
+              ws.send(JSON.stringify({ code: 200, headers: frame.headers, message: "OK", data: frame.data || "{}" }));
+              return;
+            }
+            if (frame.type === "CALLBACK") {
+              ws.send(
+                JSON.stringify({
+                  code: 200,
+                  headers: { contentType: "application/json", messageId: frame.headers?.messageId || "" },
+                  message: "OK",
+                  data: "{}",
+                }),
+              );
+              const payload = typeof frame.data === "string" ? JSON.parse(frame.data) : frame.data;
+              const ev = parseChannelInbound("dingtalk", payload);
+              if (
+                ev &&
+                (!c.allowedChatIds?.length || c.allowedChatIds.includes(ev.chatId) || this.isPairingActive(c.id)) &&
+                !this.markAndCheckDuplicateInbound(c.id, ev.messageId)
+              ) {
+                void this.dispatchInboundEvent(c, ev);
+              }
+            }
+          } catch { /* ignore malformed frame */ }
+        };
+        ws.onclose = () => {
+          this.sockets.delete(c.id);
+          if (!ctrl.signal.aborted) this.scheduleReconnect(c.id, 8000, () => void connect());
+        };
+        ws.onerror = () => {
+          c.lastError = "钉钉 Stream 连接波动，自动重连中";
+          this.persist();
+        };
+      } catch (e) {
+        if (!ctrl.signal.aborted) {
+          c.lastError = e instanceof Error ? e.message.slice(0, 120) : String(e);
+          this.persist();
+          this.scheduleReconnect(c.id, 15_000, () => void connect());
+        }
+      }
+    };
+    void connect();
+  }
+
+  /** 飞书开放平台长连接模式零公网域名双向 WebSocket（内置 pbbp2 Protobuf 编解码） */
+  private startFeishuWs(c: ChannelBridgeConfig): void {
+    const ctrl = new AbortController();
+    this.loops.set(c.id, ctrl);
+    let seq = 1;
+    const connect = async () => {
+      if (ctrl.signal.aborted) return;
+      try {
+        const res = await fetch("https://open.feishu.cn/callback/ws/endpoint", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", locale: "zh" },
+          body: JSON.stringify({ AppID: c.appId, AppSecret: c.appSecret }),
+          signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(15_000)]),
+        });
+        const json = (await res.json()) as {
+          code?: number;
+          msg?: string;
+          data?: { URL?: string; ClientConfig?: { PingInterval?: number } };
+        };
+        const wsUrl = json?.data?.URL;
+        if (!res.ok || json.code !== 0 || !wsUrl) {
+          c.lastError = `飞书长连接握手失败：${json.msg || `HTTP ${res.status}`}（请在飞书后台开启「长连接接收事件」）`;
+          this.persist();
+          if (!ctrl.signal.aborted) this.scheduleReconnect(c.id, 20_000, () => void connect());
+          return;
+        }
+        if (c.lastError) { c.lastError = undefined; this.persist(); }
+        const pingSec = Math.max(30, Number(json.data?.ClientConfig?.PingInterval) || 120);
+        let serviceId = 0;
+        try {
+          serviceId = Number(new URL(wsUrl).searchParams.get("service_id") || "0") || 0;
+        } catch { /* ignore */ }
+
+        const ws = new WebSocket(wsUrl);
+        ws.binaryType = "arraybuffer";
+        this.sockets.set(c.id, ws);
+        ws.onopen = () => {
+          const prev = this.timers.get(c.id);
+          if (prev) clearInterval(prev);
+          const pingTimer = setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              const ping = encodePbbp2Frame({
+                seqId: seq++,
+                logId: 0,
+                service: serviceId,
+                method: 0,
+                headers: [{ key: "type", value: "ping" }],
+              });
+              ws.send(ping);
+            }
+          }, pingSec * 1000);
+          this.timers.set(c.id, pingTimer);
+        };
+        ws.onmessage = (msg) => {
+          try {
+            const raw =
+              msg.data instanceof ArrayBuffer
+                ? new Uint8Array(msg.data)
+                : ArrayBuffer.isView(msg.data)
+                  ? new Uint8Array(msg.data.buffer, msg.data.byteOffset, msg.data.byteLength)
+                  : null;
+            if (!raw) return;
+            const frame = decodePbbp2Frame(raw);
+            if (frame.method === 1 && frame.payload) {
+              const ack = encodePbbp2Frame({
+                seqId: frame.seqId,
+                logId: frame.logId,
+                seqId64: frame.seqId64,
+                logId64: frame.logId64,
+                service: frame.service,
+                method: 1,
+                headers: [...frame.headers, { key: "biz_rt", value: "1" }],
+                payload: new TextEncoder().encode(JSON.stringify({ code: 200 })),
+              });
+              if (ws.readyState === WebSocket.OPEN) ws.send(ack);
+              const payload = JSON.parse(new TextDecoder().decode(frame.payload));
+              const ev = parseChannelInbound("feishu", payload);
+              if (
+                ev &&
+                (!c.allowedChatIds?.length || c.allowedChatIds.includes(ev.chatId) || this.isPairingActive(c.id)) &&
+                !this.markAndCheckDuplicateInbound(c.id, ev.messageId)
+              ) {
+                void this.dispatchInboundEvent(c, ev);
+              }
+            }
+          } catch { /* ignore malformed frame */ }
+        };
+        ws.onclose = () => {
+          this.sockets.delete(c.id);
+          const t = this.timers.get(c.id);
+          if (t) { clearInterval(t); this.timers.delete(c.id); }
+          if (!ctrl.signal.aborted) this.scheduleReconnect(c.id, 10_000, () => void connect());
+        };
+        ws.onerror = () => {
+          c.lastError = "飞书长连接波动，自动重连中";
+          this.persist();
+        };
+      } catch (e) {
+        if (!ctrl.signal.aborted) {
+          c.lastError = e instanceof Error ? e.message.slice(0, 120) : String(e);
+          this.persist();
+          this.scheduleReconnect(c.id, 20_000, () => void connect());
+        }
+      }
+    };
+    void connect();
   }
 }

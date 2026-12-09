@@ -78,19 +78,60 @@ export class McpClient {
     this.fillSecrets = fn;
   }
 
+  private async initOne(s: McpServerConfig): Promise<void> {
+    if (s.enabled === false) {
+      this.toolsByServer.set(s.id, []);
+      this.errors.delete(s.id);
+      return;
+    }
+    try {
+      const result = s.url ? await this.httpRequest(s, "tools/list", {}) : await this.stdioRequest(s, "tools/list", {});
+      this.toolsByServer.set(s.id, (result?.tools ?? []).map((t: any) => ({ serverId: s.id, name: t.name, description: t.description, inputSchema: t.inputSchema })));
+      this.errors.delete(s.id);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.warn(`[mcp] server ${s.name} 初始化失败: ${msg}`);
+      this.toolsByServer.set(s.id, []);
+      this.errors.set(s.id, msg);
+    }
+  }
+
   async init(): Promise<void> {
-    await Promise.all(this.servers.map(async (s) => {
-      try {
-        const result = s.url ? await this.httpRequest(s, "tools/list", {}) : await this.stdioRequest(s, "tools/list", {});
-        this.toolsByServer.set(s.id, (result?.tools ?? []).map((t: any) => ({ serverId: s.id, name: t.name, description: t.description, inputSchema: t.inputSchema })));
-        this.errors.delete(s.id);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        console.warn(`[mcp] server ${s.name} 初始化失败: ${msg}`);
-        this.toolsByServer.set(s.id, []);
-        this.errors.set(s.id, msg);
-      }
-    }));
+    await Promise.all(this.servers.map((s) => this.initOne(s)));
+  }
+
+  /** 断开并移除单个 MCP Server，不干扰其他正在运行的 MCP 进程 */
+  disconnectServer(serverId: string): void {
+    const conn = this.conns.get(serverId);
+    if (conn) {
+      try { conn.proc.kill(); } catch { /* ignore */ }
+      this.conns.delete(serverId);
+    }
+    this.httpSessions.delete(serverId);
+    this.toolsByServer.delete(serverId);
+    this.errors.delete(serverId);
+    this.servers = this.servers.filter((x) => x.id !== serverId);
+  }
+
+  /** 单 Server 增量热重载 / 探测：仅重启目标 MCP，绝不中断其他在线 MCP 进程 */
+  async reloadServer(server: McpServerConfig): Promise<McpServerConfig & { tools: number; error?: string }> {
+    const conn = this.conns.get(server.id);
+    if (conn) {
+      try { conn.proc.kill(); } catch { /* ignore */ }
+      this.conns.delete(server.id);
+    }
+    this.httpSessions.delete(server.id);
+    this.toolsByServer.delete(server.id);
+    this.errors.delete(server.id);
+    const idx = this.servers.findIndex((x) => x.id === server.id);
+    if (idx >= 0) this.servers[idx] = server;
+    else this.servers.push(server);
+    await this.initOne(server);
+    return {
+      ...server,
+      tools: this.toolsByServer.get(server.id)?.length ?? 0,
+      error: this.errors.get(server.id),
+    };
   }
 
   /** 换一组 server 配置：关掉旧进程后重新连接 */
