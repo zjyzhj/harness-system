@@ -17,7 +17,10 @@ export function registerShareIpc(deps: { appRoot: string; store: Store; groups: 
   let render: { markdown: (s: string) => string; esc: (s: string) => string } | null = null;
   const getRender = () => {
     if (!render) {
-      const src = readFileSync(join(deps.appRoot, "app", "renderer", "common-render.js"), "utf8");
+      const distPath = join(deps.appRoot, "dist", "renderer", "common-render.js");
+      const srcPath = join(deps.appRoot, "app", "renderer", "common-render.js");
+      const resolved = existsSync(distPath) ? distPath : srcPath;
+      const src = readFileSync(resolved, "utf8");
       const lib = new Function(`${src}\nreturn { renderMarkdown, esc };`)() as { renderMarkdown: (s: string) => string; esc: (s: string) => string };
       render = { markdown: lib.renderMarkdown, esc: lib.esc };
     }

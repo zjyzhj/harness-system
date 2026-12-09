@@ -32,12 +32,21 @@ export function SecurityRadarCockpit() {
     if (g && typeof g === "object") setGov(g);
     if (Array.isArray(secs)) setSecretsCount(secs.length);
     if (tcc && typeof tcc === "object") {
-      setTccReady(Boolean((tcc as any).accessibility || (tcc as any).screen));
+      setTccReady(Boolean((tcc as any).accessibility && (tcc as any).screen));
     }
   };
 
   useEffect(() => {
     void load();
+    const onSync = () => void load();
+    window.addEventListener("harness:governor-updated", onSync);
+    const unsub = getBridge()?.onAppChanged?.((what) => {
+      if (what === "governor" || what === "snapshots") void load();
+    });
+    return () => {
+      window.removeEventListener("harness:governor-updated", onSync);
+      unsub?.();
+    };
   }, []);
 
   const applyFlightPreset = async (mode: "normal" | "dryrun" | "airgap") => {
@@ -51,6 +60,7 @@ export function SecurityRadarCockpit() {
           : { airGapMode: false, dryRunMode: false };
     await api.extreme.governorSet(patch);
     await load();
+    window.dispatchEvent(new CustomEvent("harness:governor-updated"));
     playSound("approve", soundEnabled);
     pushToast({
       tone: "success",
@@ -64,12 +74,12 @@ export function SecurityRadarCockpit() {
   };
 
   const axes = [
-    { label: "钥匙串加密", score: secretsCount > 0 ? 1 : 0.72 },
-    { label: "权限体检", score: tccReady ? 0.95 : 0.6 },
-    { label: "APFS 快照", score: gov.autoSnapshotBeforeShell ? 1 : 0.78 },
-    { label: "预算熔断", score: (gov.maxDailyTokens || 0) > 0 ? 1 : 0.65 },
-    { label: "影子演练", score: gov.dryRunMode ? 1 : 0.55 },
-    { label: "隐私断网", score: gov.airGapMode ? 1 : 0.58 },
+    { label: "钥匙串/TouchID", score: gov.requireTouchIdHighRisk ? 1 : secretsCount > 0 ? 0.65 : 0.25 },
+    { label: "权限体检", score: tccReady ? 1 : 0.35 },
+    { label: "沙箱/快照", score: gov.seatbeltSandbox && gov.autoSnapshotBeforeShell ? 1 : gov.seatbeltSandbox || gov.autoSnapshotBeforeShell ? 0.65 : 0.2 },
+    { label: "预算熔断", score: (gov.maxDailyTokens || 0) > 0 || (gov.maxSessionTurns || 0) > 0 ? 1 : 0.25 },
+    { label: "影子演练", score: gov.dryRunMode ? 1 : 0.3 },
+    { label: "隐私断网", score: gov.airGapMode ? 1 : 0.3 },
   ];
 
   const cx = 92;

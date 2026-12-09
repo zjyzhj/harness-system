@@ -7,6 +7,7 @@ interface ExplainableTrustCardProps {
   consent: ConsentPrompt;
   onAllowOnce: () => void;
   onAllowAlways?: () => void;
+  allowAlwaysLabel?: string;
   onDeny: () => void;
 }
 
@@ -37,6 +38,7 @@ export function ExplainableTrustCard({
   consent,
   onAllowOnce,
   onAllowAlways,
+  allowAlwaysLabel = "始终允许",
   onDeny,
 }: ExplainableTrustCardProps) {
   const report = useMemo(
@@ -116,13 +118,13 @@ export function ExplainableTrustCard({
             <X className="h-3.5 w-3.5" />
             拒绝
           </button>
-          {onAllowAlways && !consent.onceOnly && !consent.requiresStrongConsent && (
+          {onAllowAlways && !consent.onceOnly && (Boolean(consent.rememberPath) || !consent.requiresStrongConsent) && (
             <button
               type="button"
               onClick={onAllowAlways}
               className="cursor-pointer rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
             >
-              始终允许
+              {allowAlwaysLabel}
             </button>
           )}
           <button

@@ -8,12 +8,14 @@
  * - 支持 scroll / wait / hover / select / eval / back / forward / reload / clearSession
  */
 import { app, BrowserWindow, WebContentsView, session, type WebFrameMain } from "electron";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import {
   BROWSER_READ_SCRIPT,
   BROWSER_SNAPSHOT_SCRIPT,
+  BROWSER_SOM_CLEANUP_SCRIPT,
+  BROWSER_SOM_OVERLAY_SCRIPT,
   browserPartition,
   formatBrowserSnapshot,
   parseKeyChord,
@@ -21,9 +23,12 @@ import {
   type BrowserClickTarget,
   type BrowserConsoleEntry,
   type BrowserDownloadEntry,
+  type BrowserDragTarget,
   type BrowserHost,
   type BrowserNetworkEntry,
+  type BrowserPdfOptions,
   type BrowserReadResult,
+  type BrowserScreenshotOptions,
   type BrowserScrollOptions,
   type BrowserSelectTarget,
   type BrowserSnapshot,
@@ -32,6 +37,7 @@ import {
   type BrowserUploadTarget,
   type BrowserWaitOptions,
 } from "../../core/browser-presence";
+import { CdpBrowserBridge, type LocalChromiumId } from "./cdp-browser-bridge";
 
 const MAX_TABS_PER_BOT = 6;
 const MAX_CONSOLE_LOGS = 100;
@@ -62,6 +68,7 @@ type BotSlot = {
 };
 
 export type BrowserHostDeps = {
+  home?: string;
   getMainWindow: () => BrowserWindow | null;
   onState?: (
     botId: string,
@@ -82,8 +89,8 @@ export type BrowserHostDeps = {
 function normalizeUrl(raw: string): string {
   const s = String(raw || "").trim();
   if (!s) return "";
+  if (/^(?:file|javascript|vbscript|data):/i.test(s)) return "";
   if (/^https?:\/\//i.test(s)) return s;
-  if (/^file:\/\//i.test(s)) return s;
   if (/^about:/i.test(s)) return s;
   return `https://${s}`;
 }
@@ -170,7 +177,64 @@ const UNCAUGHT_HOOK_SCRIPT = `(() => {
   window.addEventListener('unhandledrejection', (e) => {
     try { console.error('[unhandledrejection] ' + (e.reason?.stack || e.reason?.message || String(e.reason || 'Promise rejected'))); } catch {}
   });
+  // 非阻塞拦截原生 alert / confirm / prompt，防止模态弹窗永久挂起智能体执行，并写入控制台供诊断
+  try {
+    window.alert = (msg) => { try { console.warn('[dialog:alert] ' + String(msg ?? '')); } catch {} };
+    window.confirm = (msg) => { try { console.warn('[dialog:confirm->true] ' + String(msg ?? '')); } catch {} return true; };
+    window.prompt = (msg, def) => { try { console.warn('[dialog:prompt] ' + String(msg ?? '')); } catch {} return def ?? ''; };
+  } catch {}
+  // 轻量捕获最近 40 条 fetch / XHR 文本与 JSON 响应摘要（供 browser.network includeBody=true 联调排查）
+  try {
+    const netBodies = (window.__hbNetBodies = window.__hbNetBodies || []);
+    const recordBody = (method, url, status, bodyText) => {
+      try {
+        if (!url || typeof bodyText !== 'string' || !bodyText) return;
+        netBodies.push({ method: String(method || 'GET').toUpperCase(), url: String(url).slice(0, 300), status: Number(status) || 0, body: bodyText.slice(0, 3000), at: Date.now() });
+        if (netBodies.length > 40) netBodies.shift();
+      } catch {}
+    };
+    if (typeof window.fetch === 'function') {
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (...fArgs) => {
+        const res = await origFetch(...fArgs);
+        try {
+          const ct = (res.headers?.get?.('content-type') || '').toLowerCase();
+          if (ct.includes('json') || ct.includes('text/') || ct.includes('xml') || ct.includes('javascript')) {
+            const reqObj = fArgs[0];
+            const u = typeof reqObj === 'string' ? reqObj : (reqObj?.url || res.url || '');
+            const m = (typeof reqObj === 'object' && reqObj?.method) || fArgs[1]?.method || 'GET';
+            res.clone().text().then((txt) => recordBody(m, u, res.status, txt)).catch(() => {});
+          }
+        } catch {}
+        return res;
+      };
+    }
+    if (typeof window.XMLHttpRequest === 'function') {
+      const OrigXHR = window.XMLHttpRequest;
+      const origOpen = OrigXHR.prototype.open;
+      const origSend = OrigXHR.prototype.send;
+      OrigXHR.prototype.open = function(m, u, ...rest) {
+        this.__hbMethod = m;
+        this.__hbUrl = u;
+        return origOpen.call(this, m, u, ...rest);
+      };
+      OrigXHR.prototype.send = function(...sArgs) {
+        this.addEventListener('loadend', () => {
+          try {
+            const rt = this.responseType;
+            if (!rt || rt === 'text' || rt === 'json') {
+              const txt = rt === 'json' ? JSON.stringify(this.response) : String(this.responseText || '');
+              recordBody(this.__hbMethod || 'GET', this.responseURL || this.__hbUrl || '', this.status, txt);
+            }
+          } catch {}
+        });
+        return origSend.apply(this, sArgs);
+      };
+    }
+  } catch {}
 })()`;
+
+const OFFSCREEN_DEFAULT_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
 
 export class ElectronBrowserHost implements BrowserHost {
   private slots = new Map<string, BotSlot>();
@@ -179,8 +243,28 @@ export class ElectronBrowserHost implements BrowserHost {
   private wcToTab = new Map<number, { botId: string; tabId: string }>();
   private bounds: BrowserBounds | null = null;
   private visibleBotId: string | null = null;
+  readonly cdp: CdpBrowserBridge;
 
-  constructor(private deps: BrowserHostDeps) {}
+  constructor(private deps: BrowserHostDeps) {
+    const fallbackHome = (() => {
+      try { return app.getPath("userData"); } catch { return join(homedir(), ".harness-bot"); }
+    })();
+    this.cdp = new CdpBrowserBridge({ home: deps.home || fallbackHome });
+  }
+
+  cdpStatus() {
+    return this.cdp.status();
+  }
+
+  cdpConnect(opts?: { port?: number; launch?: boolean; browser?: LocalChromiumId; url?: string }) {
+    if (this.visibleBotId) this.show(this.visibleBotId, false);
+    return this.cdp.connect(opts);
+  }
+
+  cdpDisconnect() {
+    this.cdp.disconnect();
+    return this.cdp.status();
+  }
 
   partitionOf(botId: string): string {
     return browserPartition(botId);
@@ -337,13 +421,25 @@ export class ElectronBrowserHost implements BrowserHost {
     slot.tabs.set(id, tab);
     this.wcToTab.set(wc.id, { botId: slot.botId, tabId: id });
 
-    // target="_blank" 自动在新标签页打开并切换
+    // target="_blank" 自动在新标签页打开并切换；拦截 beforeunload 与非法 file:// 跳转
     wc.setWindowOpenHandler(({ url }) => {
       if (url && /^https?:/i.test(url)) {
         void this.newTab(slot.botId, url);
       }
       return { action: "deny" };
     });
+    wc.on("will-prevent-unload", (ev) => {
+      ev.preventDefault();
+    });
+    const guardNav = (ev: Electron.Event, navUrl: string) => {
+      if (navUrl && /^(?:file|javascript|vbscript):/i.test(navUrl)) {
+        ev.preventDefault();
+      }
+    };
+    wc.on("will-navigate", guardNav);
+    wc.on("will-redirect", guardNav);
+    // 初始保持离屏 1280×800 标准视口，确保未打开右侧舞台时后台截屏与响应式布局依然正常
+    view.setBounds(OFFSCREEN_DEFAULT_BOUNDS);
 
     // 捕获控制台消息（兼容 Electron 35+ 对象参数与旧版位置参数）
     wc.on("console-message", (...args: any[]) => {
@@ -463,6 +559,10 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   private applyBounds(tab: TabEntry): void {
+    if (!tab.attached) {
+      tab.view.setBounds(OFFSCREEN_DEFAULT_BOUNDS);
+      return;
+    }
     if (!this.bounds || this.bounds.width < 40 || this.bounds.height < 40) {
       tab.view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
       return;
@@ -479,9 +579,13 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   show(botId: string, on: boolean): void {
+    if (this.cdp.isEnabled()) on = false;
     const act = this.getActive(botId);
     const win = this.deps.getMainWindow();
-    if (!act || !win || win.isDestroyed()) return;
+    if (!act || !win || win.isDestroyed()) {
+      if (!on && this.visibleBotId === botId) this.visibleBotId = null;
+      return;
+    }
     if (on) {
       this.attach(act.slot, act.tab);
     } else {
@@ -489,6 +593,7 @@ export class ElectronBrowserHost implements BrowserHost {
         if (tab.attached) {
           try { win.contentView.removeChildView(tab.view); } catch { /* */ }
           tab.attached = false;
+          tab.view.setBounds(OFFSCREEN_DEFAULT_BOUNDS);
         }
       }
       if (this.visibleBotId === botId) this.visibleBotId = null;
@@ -496,6 +601,7 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   focus(botId: string): void {
+    if (this.cdp.isEnabled()) return;
     const act = this.getActive(botId);
     if (!act) return;
     this.attach(act.slot, act.tab);
@@ -503,9 +609,14 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async open(botId: string, url?: string): Promise<{ ok: true; url: string; title: string } | { ok: false; error: string }> {
+    if (url && /^(?:file|javascript|vbscript):/i.test(url.trim())) {
+      return { ok: false, error: "出于安全隔离限制，禁止访问 file:// 或脚本伪协议" };
+    }
+    if (this.cdp.isEnabled()) return this.cdp.openOrGoto(url);
     try {
       const { slot, tab } = this.ensureSlot(botId);
-      this.attach(slot, tab);
+      if (this.visibleBotId === botId) this.attach(slot, tab);
+      else this.applyBounds(tab);
       const target = normalizeUrl(url ?? "");
       if (target) {
         await tab.view.webContents.loadURL(target);
@@ -520,11 +631,16 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async goto(botId: string, url: string): Promise<{ ok: true; url: string; title: string } | { ok: false; error: string }> {
+    if (/^(?:file|javascript|vbscript):/i.test(String(url || "").trim())) {
+      return { ok: false, error: "出于安全隔离限制，禁止访问 file:// 或脚本伪协议" };
+    }
+    if (this.cdp.isEnabled()) return this.cdp.openOrGoto(url);
     const target = normalizeUrl(url);
     if (!target) return { ok: false, error: "无效网址" };
     try {
       const { slot, tab } = this.ensureSlot(botId);
-      this.attach(slot, tab);
+      if (this.visibleBotId === botId) this.attach(slot, tab);
+      else this.applyBounds(tab);
       await tab.view.webContents.loadURL(target);
       this.pushSlotState(slot);
       return { ok: true, url: tab.view.webContents.getURL(), title: tab.view.webContents.getTitle() };
@@ -534,12 +650,17 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async listTabs(botId: string): Promise<{ ok: true; tabs: BrowserTabInfo[] } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.listTabs();
     const slot = this.slots.get(botId);
     if (!slot) return { ok: false, error: "浏览器还没开" };
     return { ok: true, tabs: this.allTabsInfo(slot) };
   }
 
   async newTab(botId: string, url?: string): Promise<{ ok: true; tab: BrowserTabInfo; tabs: BrowserTabInfo[] } | { ok: false; error: string }> {
+    if (url && /^(?:file|javascript|vbscript):/i.test(url.trim())) {
+      return { ok: false, error: "出于安全隔离限制，禁止访问 file:// 或脚本伪协议" };
+    }
+    if (this.cdp.isEnabled()) return this.cdp.newTab(url);
     try {
       let slot = this.slots.get(botId);
       if (!slot) {
@@ -548,7 +669,8 @@ export class ElectronBrowserHost implements BrowserHost {
       }
       const tab = this.createTab(slot);
       slot.activeTabId = tab.id;
-      this.attach(slot, tab);
+      if (this.visibleBotId === botId) this.attach(slot, tab);
+      else this.applyBounds(tab);
       const target = normalizeUrl(url ?? "");
       await tab.view.webContents.loadURL(target || "about:blank");
       this.pushSlotState(slot);
@@ -559,17 +681,19 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async switchTab(botId: string, tabId: string): Promise<{ ok: true; tab: BrowserTabInfo; tabs: BrowserTabInfo[] } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.switchTab(tabId);
     const slot = this.slots.get(botId);
     if (!slot) return { ok: false, error: "浏览器还没开" };
     const tab = slot.tabs.get(tabId);
     if (!tab) return { ok: false, error: `找不到标签页「${tabId}」` };
     slot.activeTabId = tab.id;
-    this.attach(slot, tab);
+    if (this.visibleBotId === botId) this.attach(slot, tab);
     this.pushSlotState(slot);
     return { ok: true, tab: this.tabInfoOf(slot, tab), tabs: this.allTabsInfo(slot) };
   }
 
   async closeTab(botId: string, tabId?: string): Promise<{ ok: true; closedId: string; tabs: BrowserTabInfo[] } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.closeTab(tabId);
     const slot = this.slots.get(botId);
     if (!slot) return { ok: false, error: "浏览器还没开" };
     const targetId = tabId || slot.activeTabId;
@@ -632,16 +756,17 @@ export class ElectronBrowserHost implements BrowserHost {
     return { frame: main, localRef: target.ref ?? "", selector: target.selector ?? "", crossOrigin: false };
   }
 
-  private sendNativeClick(wc: Electron.WebContents, x: number, y: number, doubleClick = false): void {
+  private sendNativeClick(wc: Electron.WebContents, x: number, y: number, doubleClick = false, button: "left" | "right" | "middle" = "left"): void {
     const clicks = doubleClick ? 2 : 1;
     wc.sendInputEvent({ type: "mouseMove", x, y } as any);
     for (let i = 1; i <= clicks; i++) {
-      wc.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: i } as any);
-      wc.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: i } as any);
+      wc.sendInputEvent({ type: "mouseDown", x, y, button, clickCount: i } as any);
+      wc.sendInputEvent({ type: "mouseUp", x, y, button, clickCount: i } as any);
     }
   }
 
   async snapshot(botId: string): Promise<{ ok: true; snapshot: BrowserSnapshot } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.snapshot();
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
     const wc = act.tab.view.webContents;
@@ -706,15 +831,17 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async click(botId: string, target: BrowserClickTarget): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.click(target);
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
     const wc = act.tab.view.webContents;
+    const btn = target.button || "left";
     if (typeof target.x === "number" && typeof target.y === "number" && Number.isFinite(target.x) && Number.isFinite(target.y)) {
       try {
         const x = Math.max(0, Math.round(target.x));
         const y = Math.max(0, Math.round(target.y));
-        this.sendNativeClick(wc, x, y, !!target.doubleClick);
-        return { ok: true, detail: `已${target.doubleClick ? "双击" : "点击"}坐标 (${x}, ${y})` };
+        this.sendNativeClick(wc, x, y, !!target.doubleClick, btn);
+        return { ok: true, detail: `已${btn === "right" ? "右键" : target.doubleClick ? "双击" : "点击"}坐标 (${x}, ${y})` };
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : String(e) };
       }
@@ -728,25 +855,30 @@ export class ElectronBrowserHost implements BrowserHost {
       try { rec.el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch {}
       const pos = viewportCenter(rec);
       const crossOrigin = ${resolved.crossOrigin ? "true" : "false"};
+      const btn = ${JSON.stringify(btn)};
       const inView = !crossOrigin && pos.w > 0 && pos.h > 0 && pos.x >= 0 && pos.y >= 0 && pos.x <= window.innerWidth && pos.y <= window.innerHeight;
       if (!inView) {
-        for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
-          try { rec.el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, clientX: pos.x, clientY: pos.y })); } catch {}
+        if (btn === 'right') {
+          try { rec.el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: pos.x, clientY: pos.y })); } catch {}
+        } else {
+          for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+            try { rec.el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, clientX: pos.x, clientY: pos.y })); } catch {}
+          }
+          rec.el.click();
+          if (${target.doubleClick ? "true" : "false"}) {
+            try { rec.el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true })); } catch {}
+          }
         }
-        rec.el.click();
-        if (${target.doubleClick ? "true" : "false"}) {
-          try { rec.el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true })); } catch {}
-        }
-        return { ok: true, native: false, detail: '已点击 ' + (rec.el.tagName || '').toLowerCase() + (crossOrigin ? '（跨域 iframe）' : '') };
+        return { ok: true, native: false, detail: '已' + (btn === 'right' ? '右键 ' : '点击 ') + (rec.el.tagName || '').toLowerCase() + (crossOrigin ? '（跨域 iframe）' : '') };
       }
-      return { ok: true, native: true, x: pos.x, y: pos.y, detail: '已点击 ' + (rec.el.tagName || '').toLowerCase() };
+      return { ok: true, native: true, x: pos.x, y: pos.y, detail: '已' + (btn === 'right' ? '右键 ' : '点击 ') + (rec.el.tagName || '').toLowerCase() };
     })()`;
     const r = await this.evalOnFrame<{ ok: boolean; native?: boolean; x?: number; y?: number; detail?: string; error?: string }>(resolved.frame, script);
     if (!r.ok) return r;
     if (!r.value.ok) return { ok: false, error: r.value.error || "点击失败" };
     if (r.value.native && typeof r.value.x === "number" && typeof r.value.y === "number") {
       try {
-        this.sendNativeClick(wc, r.value.x, r.value.y, !!target.doubleClick);
+        this.sendNativeClick(wc, r.value.x, r.value.y, !!target.doubleClick, btn);
       } catch {
         await this.evalOnFrame(resolved.frame, `(() => { ${RESOLVE_EL_HELPER} const rec = resolveTarget(${JSON.stringify(resolved.localRef)}, ${JSON.stringify(resolved.selector)}); rec?.el?.click(); })()`);
       }
@@ -754,7 +886,76 @@ export class ElectronBrowserHost implements BrowserHost {
     return { ok: true, detail: r.value.detail || "已点击" };
   }
 
+  async drag(botId: string, target: BrowserDragTarget): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.drag(target);
+    const act = this.getActive(botId);
+    if (!act) return { ok: false, error: "浏览器还没开" };
+    const wc = act.tab.view.webContents;
+    const resolvePoint = async (ref?: string, selector?: string, x?: number, y?: number) => {
+      if (typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y)) {
+        return { ok: true as const, x: Math.round(x), y: Math.round(y) };
+      }
+      if (!ref && !selector) return { ok: false as const, error: "需要指定起点和终点（ref / selector / 坐标）" };
+      const resolved = this.resolveFrameForTarget(act.tab, { ref, selector });
+      const res = await this.evalOnFrame<{ ok: boolean; x?: number; y?: number; error?: string }>(
+        resolved.frame,
+        `(() => {
+          ${RESOLVE_EL_HELPER}
+          const rec = resolveTarget(${JSON.stringify(resolved.localRef)}, ${JSON.stringify(resolved.selector)});
+          if (!rec || !rec.el) return { ok: false, error: '找不到拖拽元素（请重新 snapshot）' };
+          try { rec.el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch {}
+          const p = viewportCenter(rec);
+          return { ok: true, x: p.x, y: p.y };
+        })()`,
+      );
+      if (!res.ok) return res;
+      if (!res.value.ok) return { ok: false as const, error: res.value.error || "找不到拖拽元素" };
+      return { ok: true as const, x: Number(res.value.x), y: Number(res.value.y) };
+    };
+
+    const fromPt = await resolvePoint(target.fromRef, target.fromSelector, target.fromX, target.fromY);
+    if (!fromPt.ok) return fromPt;
+    const toPt = await resolvePoint(target.toRef, target.toSelector, target.toX, target.toY);
+    if (!toPt.ok) return toPt;
+
+    const steps = Math.min(Math.max(Number(target.steps) || 12, 3), 40);
+    try {
+      wc.sendInputEvent({ type: "mouseMove", x: fromPt.x, y: fromPt.y } as any);
+      wc.sendInputEvent({ type: "mouseDown", x: fromPt.x, y: fromPt.y, button: "left", clickCount: 1 } as any);
+      for (let i = 1; i <= steps; i++) {
+        const nx = Math.round(fromPt.x + ((toPt.x - fromPt.x) * i) / steps);
+        const ny = Math.round(fromPt.y + ((toPt.y - fromPt.y) * i) / steps);
+        wc.sendInputEvent({ type: "mouseMove", x: nx, y: ny, movementX: Math.round((toPt.x - fromPt.x) / steps), movementY: Math.round((toPt.y - fromPt.y) / steps) } as any);
+        await new Promise((r) => setTimeout(r, 12));
+      }
+      wc.sendInputEvent({ type: "mouseUp", x: toPt.x, y: toPt.y, button: "left", clickCount: 1 } as any);
+    } catch { /* fallback below */ }
+
+    // 同步派发 HTML5 DragEvent（支持 HTML5 draggable 看板卡片与文件区）
+    await this.evalJson(
+      botId,
+      `(() => {
+        try {
+          const src = document.elementFromPoint(${fromPt.x}, ${fromPt.y});
+          const dst = document.elementFromPoint(${toPt.x}, ${toPt.y});
+          if (src && dst && typeof DataTransfer === 'function') {
+            const dt = new DataTransfer();
+            src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: ${fromPt.x}, clientY: ${fromPt.y} }));
+            dst.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: ${toPt.x}, clientY: ${toPt.y} }));
+            dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: ${toPt.x}, clientY: ${toPt.y} }));
+            dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: ${toPt.x}, clientY: ${toPt.y} }));
+            src.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: ${toPt.x}, clientY: ${toPt.y} }));
+          }
+        } catch {}
+        return true;
+      })()`,
+    ).catch(() => {});
+
+    return { ok: true, detail: `已从 (${fromPt.x}, ${fromPt.y}) 拖拽至 (${toPt.x}, ${toPt.y})` };
+  }
+
   async hover(botId: string, target: { ref?: string; selector?: string }): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.hover(target);
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
     const resolved = this.resolveFrameForTarget(act.tab, target);
@@ -779,6 +980,7 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async select(botId: string, target: BrowserSelectTarget): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.select(target);
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
     const resolved = this.resolveFrameForTarget(act.tab, target);
@@ -808,9 +1010,12 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async type(botId: string, target: { ref?: string; selector?: string; text: string; submit?: boolean; clear?: boolean }): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.type(target);
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
     if (!target.ref && !target.selector) return { ok: false, error: "缺少 ref 或 selector" };
+    const wc = act.tab.view.webContents;
+    const clear = target.clear !== false;
     const resolved = this.resolveFrameForTarget(act.tab, target);
     const script = `(() => {
       ${RESOLVE_EL_HELPER}
@@ -820,20 +1025,49 @@ export class ElectronBrowserHost implements BrowserHost {
       try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch {}
       el.focus();
       const text = ${JSON.stringify(target.text)};
+      const shouldClear = ${clear ? "true" : "false"};
       const tag = (el.tagName || '').toLowerCase();
       const win = el.ownerDocument?.defaultView || window;
-      if (tag === 'input' || tag === 'textarea' || el.isContentEditable) {
-        if (tag === 'input' || tag === 'textarea') {
-          const proto = tag === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
-          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-          desc?.set?.call(el, text);
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        } else {
-          el.textContent = text;
-          el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+      if (tag === 'input' || tag === 'textarea') {
+        const prev = String(el.value || '');
+        const nextVal = shouldClear ? text : (prev + text);
+        // 重置 React 16-19 内部 _valueTracker，确保受控组件 100% 触发 onChange
+        if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+          el._valueTracker.setValue(prev);
         }
-      } else return { ok: false, error: '该元素不能输入' };
+        const proto = tag === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        desc?.set?.call(el, nextVal);
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (el.isContentEditable) {
+        if (shouldClear) {
+          try {
+            const sel = win.getSelection?.();
+            if (sel) {
+              const range = el.ownerDocument.createRange();
+              range.selectNodeContents(el);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+            el.ownerDocument.execCommand?.('delete', false);
+          } catch {}
+        } else {
+          try {
+            const sel = win.getSelection?.();
+            if (sel) {
+              const range = el.ownerDocument.createRange();
+              range.selectNodeContents(el);
+              range.collapse(false);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          } catch {}
+        }
+        return { ok: true, useNativeInsert: true };
+      } else {
+        return { ok: false, error: '该元素不能输入' };
+      }
       if (${target.submit ? "true" : "false"}) {
         const form = el.closest('form');
         if (form) form.requestSubmit?.() || form.submit();
@@ -842,21 +1076,34 @@ export class ElectronBrowserHost implements BrowserHost {
           el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
         }
       }
-      return { ok: true, detail: ${target.submit ? "'已输入并提交'" : "'已输入'"} };
+      return { ok: true, useNativeInsert: false, detail: ${target.submit ? "'已输入并提交'" : "'已输入'"} };
     })()`;
-    const r = await this.evalOnFrame<{ ok: boolean; detail?: string; error?: string }>(resolved.frame, script);
+    const r = await this.evalOnFrame<{ ok: boolean; useNativeInsert?: boolean; detail?: string; error?: string }>(resolved.frame, script);
     if (!r.ok) return r;
     if (!r.value.ok) return { ok: false, error: r.value.error || "输入失败" };
-    return { ok: true, detail: r.value.detail || "已输入" };
+    if (r.value.useNativeInsert) {
+      try {
+        await wc.insertText(target.text);
+        if (target.submit) {
+          wc.sendInputEvent({ type: "keyDown", keyCode: "Return" } as any);
+          wc.sendInputEvent({ type: "char", keyCode: "\r" } as any);
+          wc.sendInputEvent({ type: "keyUp", keyCode: "Return" } as any);
+        }
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+    return { ok: true, detail: r.value.detail || (target.submit ? "已输入并提交" : "已输入") };
   }
 
   /** 通过 CDP DOM.setFileInputFiles 向页面 <input type="file"> 注入真实本地文件 */
   async upload(botId: string, target: BrowserUploadTarget): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
-    const act = this.getActive(botId);
-    if (!act) return { ok: false, error: "浏览器还没开" };
     const absFiles = target.files.map(expandHomePath);
     const missing = absFiles.filter((p) => !existsSync(p));
     if (missing.length) return { ok: false, error: `本地文件不存在：${missing[0]}` };
+    if (this.cdp.isEnabled()) return this.cdp.upload(target, absFiles);
+    const act = this.getActive(botId);
+    if (!act) return { ok: false, error: "浏览器还没开" };
 
     const wc = act.tab.view.webContents;
     const dbg = wc.debugger;
@@ -913,23 +1160,38 @@ export class ElectronBrowserHost implements BrowserHost {
 
   async networkLogs(
     botId: string,
-    opts?: { failedOnly?: boolean; filter?: string; limit?: number; clear?: boolean },
+    opts?: { failedOnly?: boolean; filter?: string; limit?: number; clear?: boolean; includeBody?: boolean },
   ): Promise<{ ok: true; items: BrowserNetworkEntry[] } | { ok: false; error: string }> {
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
     const limit = Math.min(Math.max(Number(opts?.limit) || 40, 1), MAX_NETWORK_LOGS);
     const kw = String(opts?.filter || "").trim().toLowerCase();
+    let capturedBodies: Array<{ method: string; url: string; status: number; body: string }> = [];
+    if (opts?.includeBody) {
+      const bRes = await this.evalJson<Array<{ method: string; url: string; status: number; body: string }>>(
+        botId,
+        `(() => Array.isArray(window.__hbNetBodies) ? window.__hbNetBodies.slice(-40) : [])()`,
+      );
+      if (bRes.ok && Array.isArray(bRes.value)) capturedBodies = bRes.value;
+    }
     const filtered = act.tab.networkLogs.filter((n) => {
       if (opts?.failedOnly && !n.failed) return false;
       if (kw && !n.url.toLowerCase().includes(kw) && !n.method.toLowerCase().includes(kw)) return false;
       return true;
     });
-    const items = filtered.slice(-limit);
+    const items = filtered.slice(-limit).map((n) => {
+      if (!opts?.includeBody || !capturedBodies.length) return n;
+      const hit = [...capturedBodies]
+        .reverse()
+        .find((b) => n.url.includes(b.url) || b.url.includes(n.url));
+      return hit ? { ...n, responseBody: hit.body } : n;
+    });
     if (opts?.clear) act.tab.networkLogs = [];
     return { ok: true, items };
   }
 
   async scroll(botId: string, opts: BrowserScrollOptions): Promise<{ ok: true; detail: string; scroll?: { y: number; max: number; pct: number } } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.scroll(opts);
     const dir = opts.direction || "down";
     const amount = Math.min(Math.max(Number(opts.amount) || 600, 100), 4000);
     const script = `(() => {
@@ -967,6 +1229,7 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async wait(botId: string, opts: BrowserWaitOptions): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.wait(opts);
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
     const timeoutMs = Math.min(Math.max(Number(opts.timeoutMs) || 8000, 300), 15_000);
@@ -992,6 +1255,7 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async eval(botId: string, script: string): Promise<{ ok: true; result: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.evalScript(script);
     const wrapped = `(async () => {
       const __res = await (async () => { ${script.includes("return ") ? script : `return (${script});`} })();
       if (__res === undefined) return "undefined";
@@ -1005,6 +1269,7 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async keys(botId: string, keys: string): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.keys(keys);
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
     const chords = parseKeyChord(keys);
@@ -1023,16 +1288,23 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   async read(botId: string): Promise<{ ok: true; result: BrowserReadResult } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.read();
     const r = await this.evalJson<BrowserReadResult>(botId, BROWSER_READ_SCRIPT);
     if (!r.ok) return r;
     return { ok: true, result: r.value };
   }
 
-  async screenshot(botId: string): Promise<{ ok: true; dataUrl: string; url: string; title: string } | { ok: false; error: string }> {
+  async screenshot(botId: string, opts?: BrowserScreenshotOptions): Promise<{ ok: true; dataUrl: string; url: string; title: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.screenshot(opts);
     const act = this.getActive(botId);
     if (!act) return { ok: false, error: "浏览器还没开" };
+    const wc = act.tab.view.webContents;
     try {
-      let img = await act.tab.view.webContents.capturePage();
+      if (opts?.annotate) {
+        await wc.executeJavaScript(BROWSER_SOM_OVERLAY_SCRIPT, true).catch(() => {});
+        await new Promise((r) => setTimeout(r, 35));
+      }
+      let img = await wc.capturePage();
       const size = img.getSize();
       if (size.width > 1280) {
         img = img.resize({ width: 1280 });
@@ -1041,9 +1313,37 @@ export class ElectronBrowserHost implements BrowserHost {
       return {
         ok: true,
         dataUrl: `data:image/jpeg;base64,${buf.toString("base64")}`,
-        url: act.tab.view.webContents.getURL(),
-        title: act.tab.view.webContents.getTitle(),
+        url: wc.getURL(),
+        title: wc.getTitle(),
       };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    } finally {
+      if (opts?.annotate) {
+        await wc.executeJavaScript(BROWSER_SOM_CLEANUP_SCRIPT, true).catch(() => {});
+      }
+    }
+  }
+
+  async pdf(botId: string, opts?: BrowserPdfOptions): Promise<{ ok: true; path: string; url: string; title: string } | { ok: false; error: string }> {
+    if (this.cdp.isEnabled()) return this.cdp.pdf(botId, opts);
+    const act = this.getActive(botId);
+    if (!act) return { ok: false, error: "浏览器还没开" };
+    try {
+      const wc = act.tab.view.webContents;
+      const pdfBuf = await wc.printToPDF({
+        printBackground: true,
+        landscape: Boolean(opts?.landscape),
+      });
+      const baseDir = (() => {
+        try { return app.getPath("downloads"); } catch { return join(homedir(), "Downloads"); }
+      })();
+      const dir = join(baseDir, "harness-bot", botId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "bot");
+      mkdirSync(dir, { recursive: true });
+      const rawName = opts?.filename ? basename(opts.filename).replace(/\.pdf$/i, "") : (wc.getTitle() || "webpage").slice(0, 40);
+      const outPath = uniquePath(dir, `${rawName || "webpage"}.pdf`);
+      writeFileSync(outPath, pdfBuf);
+      return { ok: true, path: outPath, url: wc.getURL(), title: wc.getTitle() };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }

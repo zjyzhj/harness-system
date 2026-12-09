@@ -40,7 +40,9 @@ export function ActivityRail() {
   const zenMode = useAppStore((s) => s.zenMode);
   const setZenMode = useAppStore((s) => s.setZenMode);
   const soundEnabled = useAppStore((s) => s.soundEnabled);
-  const needsCount = useAppStore((s) => s.inbox.needs.length + s.consents.length);
+  const needsCount = useAppStore(
+    (s) => s.consents.length + s.inbox.needs.filter((n: any) => n?.kind !== "consent").length,
+  );
   const reviewIssuesCount = useAppStore((s) => s.issues.filter((i) => i.status === "in_review").length);
 
   const nextTheme = () => {

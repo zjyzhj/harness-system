@@ -123,7 +123,17 @@ export class McpClient {
     const existing = this.conns.get(s.id);
     if (existing) return existing;
     if (!s.command) throw new Error(`${s.name} 没有配置启动命令`);
-    const proc = spawn(s.command, s.args ?? [], { stdio: ["pipe", "pipe", "pipe"], env: mcpEnv(s.env ? this.fillSecrets(s.env) : undefined) });
+    const rawArgs = s.args ?? [];
+    const filledArgMap = rawArgs.length
+      ? this.fillSecrets(Object.fromEntries(rawArgs.map((a, i) => [String(i), a])))
+      : {};
+    const resolvedArgs = rawArgs.map((a, i) => {
+      const v = filledArgMap[String(i)] ?? a;
+      if (v === "~") return homedir();
+      if (v.startsWith("~/")) return join(homedir(), v.slice(2));
+      return v;
+    });
+    const proc = spawn(s.command, resolvedArgs, { stdio: ["pipe", "pipe", "pipe"], env: mcpEnv(s.env ? this.fillSecrets(s.env) : undefined) });
     const conn: StdioConn = { proc, pending: new Map(), stderr: "", ready: Promise.resolve() };
     this.conns.set(s.id, conn);
     const failAll = (err: Error) => {

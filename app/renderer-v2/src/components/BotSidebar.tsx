@@ -95,7 +95,9 @@ export function BotSidebar() {
   );
 
   const inboxCount =
-    consents.length + inbox.needs.length + issues.filter((i) => i.status === "in_review").length;
+    consents.length +
+    inbox.needs.filter((n: any) => n?.kind !== "consent").length +
+    issues.filter((i) => i.status === "in_review").length;
 
   const toggleDept = (deptId: string) => {
     setCollapsedDepts((prev) => {
@@ -367,8 +369,13 @@ export function BotSidebar() {
                         return;
                       }
                       setConfirmDelGroupId(null);
+                      const wasActive = activeGroupId === g.id;
                       await getBridge()?.groups?.remove(g.id);
                       await refreshGroups();
+                      if (wasActive) {
+                        const fallback = masterBot ?? bots[0];
+                        if (fallback) await selectBot(fallback.id);
+                      }
                       pushToast({ tone: "info", title: `已解散群聊「${g.name}」` });
                     }}
                     title={confirming ? "再次点击确认解散群聊" : "解散群聊"}

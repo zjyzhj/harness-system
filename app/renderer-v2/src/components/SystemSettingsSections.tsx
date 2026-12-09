@@ -28,6 +28,7 @@ import { useAppStore, type DensityMode, type PaletteId, type ThemeMode } from ".
 import { getBridge, formatError } from "../lib/bridge";
 import { ExtremeGovernancePanel } from "./ExtremePanels";
 import { SecurityRadarCockpit } from "./SecurityRadarCockpit";
+import { WebsiteLoginVaultCard } from "./WebsiteLoginVaultCard";
 
 interface TccSnapshot {
   accessibility?: boolean;
@@ -668,6 +669,9 @@ export function SectionSecurity() {
           </div>
         </div>
       )}
+
+      {/* 3.5 网站登录保险库（供智能体浏览器自动免密填表） */}
+      <WebsiteLoginVaultCard />
 
       {/* 4. 实时生效的极限治理面板 */}
       <ExtremeGovernancePanel />

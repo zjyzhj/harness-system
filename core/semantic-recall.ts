@@ -24,7 +24,7 @@ export interface RecallItem {
 }
 export interface RecallHit extends RecallItem { score: number }
 
-export interface RecallStatus { embedder: string; indexed: number; total: number; ready: boolean; error?: string }
+export interface RecallStatus { embedder: string; indexed: number; total: number; ready: boolean; syncing?: boolean; error?: string }
 
 const hashOf = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 12);
 const toB64 = (v: number[]) => Buffer.from(new Float32Array(v).buffer).toString("base64");
@@ -59,7 +59,15 @@ export class SemanticIndex {
   }
 
   status(): RecallStatus {
-    return { embedder: this.embedder.id, indexed: this.vecs.size, total: this.total, ready: !this.lastError && this.vecs.size > 0, error: this.lastError };
+    const total = Math.max(this.total, this.vecs.size);
+    return {
+      embedder: this.embedder.id,
+      indexed: this.vecs.size,
+      total,
+      ready: !this.lastError && this.vecs.size > 0,
+      syncing: Boolean(this.syncing),
+      error: this.lastError,
+    };
   }
 
   /** 增量建索引：只算新增 / 改过的内容，删掉已经不存在的；并发调用合并成一次 */

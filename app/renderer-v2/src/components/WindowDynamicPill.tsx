@@ -17,6 +17,7 @@ const THEME_WORLDS: Array<{ id: PaletteId; name: string; swatch: string; desc: s
   { id: "default", name: "温润象牙 / 曜石星穹", swatch: "from-sky-400 to-blue-600", desc: "默认殿堂级双色" },
   { id: "titanium", name: "钛金精密", swatch: "from-orange-500 to-amber-600", desc: "工业精密国际橙" },
   { id: "aurora", name: "深海极光", swatch: "from-teal-400 to-emerald-600", desc: "护眼青绿极光感" },
+  { id: "forest", name: "翡翠林海", swatch: "from-emerald-400 to-green-600", desc: "自然翠绿沉浸感" },
   { id: "midnight", name: "午夜星云", swatch: "from-violet-500 to-indigo-600", desc: "深邃紫晶指挥台" },
 ];
 
@@ -24,7 +25,7 @@ export function WindowDynamicPill() {
   const bots = useAppStore((s) => s.bots);
   const botStatuses = useAppStore((s) => s.botStatuses);
   const consents = useAppStore((s) => s.consents);
-  const inboxNeeds = useAppStore((s) => s.inbox.needs.length);
+  const inboxNeeds = useAppStore((s) => s.inbox.needs.filter((n: any) => n?.kind !== "consent").length);
   const palette = useAppStore((s) => s.palette);
   const setPalette = useAppStore((s) => s.setPalette);
   const dark = useAppStore((s) => s.dark);
@@ -61,16 +62,23 @@ export function WindowDynamicPill() {
   useEffect(() => {
     const api = getBridge();
     if (!api?.places?.list) return;
-    void api.places
-      .list()
-      .then((res) => {
-        if (res?.places?.length) {
-          setPlaces(res.places);
-          const cur = res.places.find((p) => p.active || p.id === res.activeId);
-          if (cur?.name) setActivePlaceName(cur.name);
-        }
-      })
-      .catch(() => {});
+    const loadPlaces = () => {
+      void api.places
+        .list()
+        .then((res) => {
+          if (res?.places?.length) {
+            setPlaces(res.places);
+            const cur = res.places.find((p) => p.active || p.id === res.activeId);
+            if (cur?.name) setActivePlaceName(cur.name);
+          }
+        })
+        .catch(() => {});
+    };
+    loadPlaces();
+    const unsub = api.onPlacesChanged?.(() => loadPlaces());
+    return () => {
+      unsub?.();
+    };
   }, []);
 
   const activeCount = bots.filter((b) => botStatuses[b.id]?.state === "running").length;
@@ -192,9 +200,24 @@ export function WindowDynamicPill() {
                 type="button"
                 onClick={async () => {
                   setOpenMenu(null);
-                  if (p.id === "local" || p.active) return;
-                  const res = await getBridge()?.places?.switch?.(p.id);
+                  if (p.active) return;
+                  const api = getBridge();
+                  const res = (await api?.places?.switch?.(p.id)) as
+                    | { ok?: boolean; message?: string; needsRelaunch?: boolean; openUrl?: string }
+                    | undefined;
+                  if (res?.openUrl) {
+                    await api?.places?.openUrl?.(res.openUrl);
+                  } else if (res?.needsRelaunch) {
+                    await api?.places?.relaunch?.(p.id);
+                    return;
+                  }
                   if (res?.message) pushToast({ tone: "info", title: res.message });
+                  const latest = await api?.places?.list?.().catch(() => null);
+                  if (latest?.places?.length) {
+                    setPlaces(latest.places);
+                    const cur = latest.places.find((x) => x.active || x.id === latest.activeId);
+                    if (cur?.name) setActivePlaceName(cur.name);
+                  }
                 }}
                 className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 text-left hover:bg-[var(--bg-elevated)]"
               >

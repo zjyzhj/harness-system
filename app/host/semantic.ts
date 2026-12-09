@@ -65,6 +65,11 @@ export function createSemanticRecall(deps: {
     setup,
     schedule,
     status,
+    syncNow: async () => {
+      if (!index) return null;
+      await index.sync();
+      return index.status();
+    },
     /** 给 runtime 的回想：这个 bot 能看到的记忆 + 它在别的会话里的对话 */
     recall: async (bot: Bot, query: string, excludeSession?: string): Promise<string> => {
       if (!index) return "";

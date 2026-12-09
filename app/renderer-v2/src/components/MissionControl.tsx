@@ -42,7 +42,8 @@ import { NeuralConstellationView } from "./holo/NeuralConstellationView";
 import { IsometricGlassStudio } from "./holo/IsometricGlassStudio";
 import { LiveFleetWallView } from "./holo/LiveFleetWallView";
 import { TeamOmnibar } from "./holo/TeamOmnibar";
-import { resolveLivingPulse } from "../lib/orgTopology";
+import { resolveEmblemSpec, resolveLivingPulse } from "../lib/orgTopology";
+import { inferArchetypeColor, ruleParse } from "@core/bot-draft-parse";
 import { playSound } from "../lib/soundscape";
 
 interface SquadPreset {
@@ -303,7 +304,23 @@ export function MissionControl() {
     if (r.ok) void loadTelemetry();
   };
 
-  const totalNeeds = consents.length + inbox.needs.length;
+  const nonConsentNeeds = inbox.needs.filter((n: any) => n?.kind !== "consent");
+  const totalNeeds = consents.length + nonConsentNeeds.length;
+
+  const quickDraftPreview = React.useMemo(() => {
+    const trimmed = quickCreatePrompt.trim();
+    if (!trimmed) return null;
+    const parsed = ruleParse(trimmed);
+    const color = inferArchetypeColor(`${parsed.name} ${parsed.role} ${parsed.persona}`);
+    const emblem = resolveEmblemSpec({
+      id: `preview-${parsed.name}`,
+      name: parsed.name,
+      role: parsed.role,
+      persona: parsed.persona,
+      avatar: color ? { shape: "sparkle", color } : undefined,
+    });
+    return { parsed, emblem, color };
+  }, [quickCreatePrompt]);
 
   const handleQuickCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -311,10 +328,23 @@ export function MissionControl() {
     setBusyQuickCreate(true);
     try {
       const created = await createBot(quickCreatePrompt.trim());
-      if (created?.id && quickCreateSection) {
+      if (!created?.id) {
+        pushToast({ tone: "error", title: "创建智能体失败，请稍后重试" });
+        return;
+      }
+      if (quickCreateSection) {
         await moveBotToSection(created.id, quickCreateSection);
       }
       playSound("chime", soundEnabled);
+      pushToast({
+        tone: "success",
+        title: `已创建智能体「${created.name}」`,
+        detail: `${created.role}${quickCreateSection ? ` · 已归入 ${quickCreateSection}` : ""}`,
+        action: {
+          label: "开始对话",
+          onClick: () => { void selectBot(created.id); },
+        },
+      });
       setQuickCreatePrompt("");
       setQuickCreateOpen(false);
       setQuickCreateSection(undefined);
@@ -445,6 +475,65 @@ export function MissionControl() {
               placeholder="例如：量化研究员 Kairos，负责策略回测与因子统计分析"
               className="mt-3 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
             />
+
+            {!quickDraftPreview ? (
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-[var(--fg-muted)]">快捷范例：</span>
+                {[
+                  { label: "量化研究员 Kairos", prompt: "量化研究员 Kairos，负责策略回测与因子统计分析" },
+                  { label: "前端架构师 Leo", prompt: "前端架构师 Leo，负责 React 性能优化与组件体系演进" },
+                  { label: "安全审计官 Nova", prompt: "安全审计专家 Nova，负责排查权限边界漏洞与并发回归风险" },
+                ].map((ex) => (
+                  <button
+                    key={ex.label}
+                    type="button"
+                    onClick={() => setQuickCreatePrompt(ex.prompt)}
+                    className="cursor-pointer rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-0.5 text-[10.5px] text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    {ex.label}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="mt-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-3 text-xs">
+                <div className="flex items-center gap-3">
+                  <BotEmblem
+                    bot={{
+                      id: `preview-${quickDraftPreview.parsed.name}`,
+                      name: quickDraftPreview.parsed.name,
+                      role: quickDraftPreview.parsed.role,
+                      persona: quickDraftPreview.parsed.persona,
+                      avatar: quickDraftPreview.color ? { shape: "sparkle", color: quickDraftPreview.color } : undefined,
+                    }}
+                    size="md"
+                    showCrown={false}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate font-semibold text-[var(--fg-primary)]">
+                        {quickDraftPreview.parsed.name}
+                      </span>
+                      <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                        {quickDraftPreview.emblem.label}徽章
+                      </span>
+                      {quickDraftPreview.parsed.model && (
+                        <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-secondary)]">
+                          {quickDraftPreview.parsed.model}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-[var(--fg-secondary)]">
+                      头衔：{quickDraftPreview.parsed.role}
+                    </div>
+                  </div>
+                </div>
+                {quickDraftPreview.parsed.systemPrompt && (
+                  <div className="mt-2 line-clamp-2 border-t border-[var(--border-subtle)] pt-2 text-[10.5px] leading-relaxed text-[var(--fg-muted)]">
+                    提示词：{quickDraftPreview.parsed.systemPrompt.replace(/\n+/g, " ")}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
@@ -804,7 +893,7 @@ export function MissionControl() {
                     </div>
                   </div>
                 ))}
-                {inbox.needs.map((item: any) => (
+                {nonConsentNeeds.map((item: any) => (
                   <div key={item.id} className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-xs">
                     <div className="min-w-0 flex-1">
                       <div className="truncate font-medium text-[var(--fg-primary)]">{item.title || item.summary || "待处理事项"}</div>

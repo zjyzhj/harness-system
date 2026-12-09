@@ -36,6 +36,7 @@ export function BotConfigModal() {
   const [role, setRole] = useState("");
   const [persona, setPersona] = useState("");
   const [providerId, setProviderId] = useState("");
+  const [modelOverride, setModelOverride] = useState("");
   const [agentCwd, setAgentCwd] = useState("");
   const [agentCli, setAgentCli] = useState("");
   const [agentResume, setAgentResume] = useState<"auto" | "always" | "once">("auto");
@@ -52,6 +53,7 @@ export function BotConfigModal() {
     setRole(bot.role || "");
     setPersona(bot.persona || "");
     setProviderId(bot.providerId || "");
+    setModelOverride(bot.model || "");
     setAgentCwd(bot.agentCwd || "");
     setAgentCli(bot.agentCli || "");
     setAgentResume(bot.agentResume || "auto");
@@ -87,7 +89,8 @@ export function BotConfigModal() {
         name: name.trim(),
         role: role.trim(),
         persona: persona.trim(),
-        providerId: providerId || undefined,
+        providerId: providerId || "",
+        model: modelOverride.trim(),
         agentCwd: agentCwd.trim() || null,
         agentCli: agentCli || null,
         agentResume,
@@ -173,20 +176,31 @@ export function BotConfigModal() {
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block font-medium text-[var(--fg-secondary)]">绑定模型供应商</label>
-            <select
-              value={providerId}
-              onChange={(e) => setProviderId(e.target.value)}
-              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs outline-none focus:border-[var(--accent)]"
-            >
-              <option value="">跟随系统默认供应商</option>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} {p.model ? `· ${p.model}` : ""} {p.isDefault ? "（默认）" : ""}
-                </option>
-              ))}
-            </select>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block font-medium text-[var(--fg-secondary)]">绑定模型供应商</label>
+              <select
+                value={providerId}
+                onChange={(e) => setProviderId(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs outline-none focus:border-[var(--accent)]"
+              >
+                <option value="">跟随系统默认供应商</option>
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} {p.model ? `· ${p.model}` : ""} {p.isDefault ? "（默认）" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block font-medium text-[var(--fg-secondary)]">专属模型覆盖（可选）</label>
+              <input
+                value={modelOverride}
+                onChange={(e) => setModelOverride(e.target.value)}
+                placeholder="留空则沿用供应商默认模型"
+                className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--accent)]"
+              />
+            </div>
           </div>
 
           <div>

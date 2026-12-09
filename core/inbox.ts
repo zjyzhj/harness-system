@@ -215,17 +215,27 @@ export function buildInbox(args: {
   doneIds?: Set<string> | string[];
 }): { needs: InboxItem[]; info: InboxItem[]; done: InboxItem[] } {
   const doneSet = args.doneIds instanceof Set ? args.doneIds : new Set(args.doneIds ?? []);
-  const needs = [
+  const rawNeeds = [
     ...consentItems(args.consents),
     ...[...args.messagesBySession].flatMap((msgs) => pendingChoiceItems(msgs)),
     ...(args.extraNeeds ?? []),
-  ].sort((a, b) => b.at - a.at);
+  ];
+  const needs: InboxItem[] = [];
+  const doneFromNeeds: InboxItem[] = [];
+  for (const item of rawNeeds) {
+    if (item.kind !== "consent" && doneSet.has(item.id)) {
+      doneFromNeeds.push({ ...item, tab: "done", doneAt: item.doneAt ?? Date.now() });
+    } else {
+      needs.push(item);
+    }
+  }
+  needs.sort((a, b) => b.at - a.at);
 
   const infoRaw = (args.infoItems ?? []).filter(
     (x) => x.tab === "info" || x.kind === "routine-result" || x.kind === "brief" || x.kind === "notice",
   );
   const info: InboxItem[] = [];
-  const done: InboxItem[] = [];
+  const done: InboxItem[] = [...doneFromNeeds];
   for (const item of infoRaw) {
     if (doneSet.has(item.id)) done.push({ ...item, tab: "done", doneAt: item.doneAt ?? Date.now() });
     else info.push({ ...item, tab: "info" });

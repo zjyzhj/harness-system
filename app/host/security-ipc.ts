@@ -77,6 +77,7 @@ export function registerSecurityIpc(deps: {
     const c = card && card.type === "secret" ? card : undefined;
     const isNew = !secrets.has(name);
     secrets.set(name, value, label, { note: c?.note, savedBy: msg?.from, botId: null });
+    onSecretsChanged?.();
     audit.append({ botId: msg?.from ?? "user", cap: "config", action: isNew ? "secret.save" : "secret.update", args: name, granted: true, ok: true, detail: "账号级共用" });
     return store.updateMessage(sessionId, id, (m) => ({
       ...m,

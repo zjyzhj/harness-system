@@ -102,7 +102,7 @@ export function NeuralConstellationView({
       void selectBot(node.bot.id);
     } else if (node.kind === "env") {
       if (warRoomMode) onExitWarRoom?.();
-      setSpace("settings", "security");
+      setSpace("capabilities", "compute");
     } else {
       if (warRoomMode) onExitWarRoom?.();
       setSpace("capabilities", "mcp");

@@ -16,6 +16,9 @@ export interface BrowserCodingIpcDeps {
     back?: (botId: string) => Promise<any>;
     forward?: (botId: string) => Promise<any>;
     reload?: (botId: string) => Promise<any>;
+    cdpStatus?: () => Promise<any>;
+    cdpConnect?: (opts?: any) => Promise<any>;
+    cdpDisconnect?: () => Promise<any>;
   };
   getMainWin: () => BrowserWindow | null;
 }
@@ -157,8 +160,16 @@ export function registerBrowserCodingIpc(deps: BrowserCodingIpcDeps) {
   ipcMain.handle("browser:console", async (_e, botId: string, opts?: any) => browserPresence.consoleLogs(String(botId ?? ""), opts));
   ipcMain.handle("browser:network", async (_e, botId: string, opts?: any) => browserPresence.networkLogs(String(botId ?? ""), opts));
   ipcMain.handle("browser:downloads", async (_e, botId: string) => browserPresence.downloads(String(botId ?? "")));
-  ipcMain.handle("browser:screenshot", async (_e, botId: string) => browserPresence.screenshot(String(botId ?? "")));
+  ipcMain.handle("browser:screenshot", async (_e, botId: string, opts?: { annotate?: boolean }) =>
+    browserPresence.screenshot(String(botId ?? ""), opts),
+  );
+  ipcMain.handle("browser:pdf", async (_e, botId: string, opts?: { filename?: string; landscape?: boolean }) =>
+    browserPresence.pdf(String(botId ?? ""), opts),
+  );
   ipcMain.handle("browser:clearSession", async (_e, botId: string) => browserPresence.clearSession(String(botId ?? "")));
+  ipcMain.handle("browser:cdpStatus", async () => (await browserHost.cdpStatus?.()) ?? { enabled: false, connected: false, port: 9222, tabCount: 0, installedBrowsers: [] });
+  ipcMain.handle("browser:cdpConnect", async (_e, opts?: any) => (await browserHost.cdpConnect?.(opts)) ?? { enabled: false, connected: false, error: "不支持 CDP" });
+  ipcMain.handle("browser:cdpDisconnect", async () => (await browserHost.cdpDisconnect?.()) ?? { enabled: false, connected: false });
   ipcMain.handle("browser:openExternal", async (_e, url: string) => {
     const u = String(url ?? "").trim();
     if (!/^https?:\/\//i.test(u)) return { ok: false, error: "仅支持打开 http/https 链接" };

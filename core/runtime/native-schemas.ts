@@ -168,11 +168,27 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
     native: true,
     readOnly: false,
     schema: obj({
-      ref: { type: "string", description: "来自 browser.snapshot 的元素编号，如 e1" },
+      ref: { type: "string", description: "来自 browser.snapshot 或带 annotate 截屏的元素编号，如 e1" },
       selector: { type: "string", description: "CSS 选择器（无 ref 时用）" },
       x: { type: "number", description: "直接点击的视口 X 坐标（可选，配合 screenshot 用）" },
       y: { type: "number", description: "直接点击的视口 Y 坐标（可选）" },
       doubleClick: { type: "boolean", description: "是否双击" },
+      button: { type: "string", enum: ["left", "right", "middle"], description: "鼠标按键（默认 left，右键菜单传 right）" },
+    }),
+  },
+  "browser.drag": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      fromRef: { type: "string", description: "起点元素编号（如 e3）" },
+      fromSelector: { type: "string", description: "起点 CSS 选择器" },
+      fromX: { type: "number", description: "起点视口 X 坐标" },
+      fromY: { type: "number", description: "起点视口 Y 坐标" },
+      toRef: { type: "string", description: "终点元素编号（如 e7）" },
+      toSelector: { type: "string", description: "终点 CSS 选择器" },
+      toX: { type: "number", description: "终点视口 X 坐标" },
+      toY: { type: "number", description: "终点视口 Y 坐标" },
+      steps: { type: "number", description: "插值平滑步数（默认 12）" },
     }),
   },
   "browser.type": {
@@ -182,6 +198,7 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
       text: { type: "string", description: "要输入的文本" },
       ref: { type: "string", description: "来自 browser.snapshot 的元素编号" },
       selector: { type: "string", description: "CSS 选择器" },
+      clear: { type: "boolean", description: "输入前是否先清空原内容（默认 true；传 false 为追加输入）" },
       submit: { type: "boolean", description: "输入后是否回车提交" },
     }, ["text"]),
   },
@@ -303,6 +320,7 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
     schema: obj({
       failedOnly: { type: "boolean", description: "是否只看失败/4xx/5xx 请求" },
       filter: { type: "string", description: "按 URL 或请求方法子串过滤" },
+      includeBody: { type: "boolean", description: "是否附带捕获的 JSON/文本响应正文摘要（联调排查接口时传 true）" },
       limit: { type: "number", description: "最多返回条数（默认 40）" },
       clear: { type: "boolean", description: "读取后是否清空缓存" },
     }),
@@ -317,7 +335,17 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
   "browser.screenshot": {
     native: true,
     readOnly: true,
-    schema: obj({}),
+    schema: obj({
+      annotate: { type: "boolean", description: "是否在画面上叠加 [e1]/[e2] Set-of-Marks 视觉框与编号，方便看图精准点击" },
+    }),
+  },
+  "browser.pdf": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      filename: { type: "string", description: "可选：导出的 PDF 文件名" },
+      landscape: { type: "boolean", description: "是否横向排版打印（默认 false）" },
+    }),
   },
 
   // ---- 记忆、协作与用户交互 ----
@@ -401,6 +429,69 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
       limit: { type: "number", description: "返回条数，默认 6，最多 12" },
     }, ["query"]),
   },
+  "macos.notes": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      action: { type: "string", enum: ["list", "search", "create"], description: "操作类型" },
+      query: { type: "string", description: "搜索关键词（search 时必填）" },
+      title: { type: "string", description: "新建备忘录标题（create 时必填）" },
+      body: { type: "string", description: "新建备忘录正文" },
+      folder: { type: "string", description: "可选文件夹名称" },
+    }, ["action"]),
+  },
+  "macos.reminders": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      action: { type: "string", enum: ["list", "create", "complete"], description: "操作类型" },
+      title: { type: "string", description: "提醒事项标题" },
+      list: { type: "string", description: "提醒列表名称（可选）" },
+      due: { type: "string", description: "截止时间（可选）" },
+    }, ["action"]),
+  },
+  "macos.calendar": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      action: { type: "string", enum: ["list", "create"], description: "操作类型" },
+      days: { type: "number", description: "查询未来天数（list 时可选，默认 7）" },
+      title: { type: "string", description: "日程标题（create 时必填）" },
+      start: { type: "string", description: "开始时间（create 时必填）" },
+      end: { type: "string", description: "结束时间（可选）" },
+      calendar: { type: "string", description: "日历名称（可选）" },
+    }, ["action"]),
+  },
+  "macos.shortcuts": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      action: { type: "string", enum: ["list", "run"], description: "操作类型" },
+      name: { type: "string", description: "快捷指令名称（run 时必填）" },
+      input: { type: "string", description: "传给快捷指令的文本输入（可选）" },
+    }, ["action"]),
+  },
+  "macos.mail": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      action: { type: "string", enum: ["list", "search", "draft"], description: "操作类型" },
+      query: { type: "string", description: "搜索关键词（search 时可选）" },
+      to: { type: "string", description: "收件人邮箱（draft 时必填）" },
+      subject: { type: "string", description: "邮件主题（draft 时可选）" },
+      body: { type: "string", description: "邮件正文（draft 时可选）" },
+    }, ["action"]),
+  },
+  "macos.spotlight": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      action: { type: "string", enum: ["search"], description: "聚焦检索" },
+      query: { type: "string", description: "检索词" },
+      dir: { type: "string", description: "限定搜索目录（可选）" },
+      limit: { type: "number", description: "返回条数上限（可选）" },
+    }, ["query"]),
+  },
   "plan.update": {
     native: true,
     readOnly: true,
@@ -465,7 +556,8 @@ export function summarizeToolCall(tool: string, args?: Record<string, unknown>):
     case "browser.open": return a.url ? `打开浏览器 ${clip(String(a.url).replace(/^https?:\/\//, ""), 36)}` : "打开内置浏览器";
     case "browser.goto": return `访问 ${clip(String(a.url ?? "").replace(/^https?:\/\//, ""), 40)}`;
     case "browser.snapshot": return "扫描页面可交互元素";
-    case "browser.click": return a.x != null && a.y != null ? `点击页面坐标 (${a.x}, ${a.y})` : `点击元素 ${clip(a.ref ?? a.selector, 24)}`;
+    case "browser.click": return a.x != null && a.y != null ? `点击页面坐标 (${a.x}, ${a.y})` : `${a.button === "right" ? "右键" : "点击"}元素 ${clip(a.ref ?? a.selector, 24)}`;
+    case "browser.drag": return `拖拽元素 ${clip(a.fromRef ?? a.fromSelector ?? `(${a.fromX},${a.fromY})`, 16)} → ${clip(a.toRef ?? a.toSelector ?? `(${a.toX},${a.toY})`, 16)}`;
     case "browser.type": return `输入内容到 ${clip(a.ref ?? a.selector, 24)}`;
     case "browser.hover": return `悬停元素 ${clip(a.ref ?? a.selector, 24)}`;
     case "browser.select": return `选择下拉项 ${clip(a.label ?? a.value, 24)}`;
@@ -489,7 +581,8 @@ export function summarizeToolCall(tool: string, args?: Record<string, unknown>):
     case "browser.clearSession": return "清除浏览器登录态";
     case "browser.stop": return "关闭内置浏览器";
     case "browser.read": return "读取当前网页正文";
-    case "browser.screenshot": return "截取当前网页画面";
+    case "browser.screenshot": return a.annotate ? "截取带 SoM 编号标记的网页画面" : "截取当前网页画面";
+    case "browser.pdf": return "导出当前网页为 PDF";
     case "cli.agent": return `派工 ${a.cli || "Coding CLI"}：${clip(a.task, 32)}`;
     case "bot.ask": return `询问 ${clip(a.to, 20)}`;
     case "memory.add": return `记住：${clip(a.content, 30)}`;

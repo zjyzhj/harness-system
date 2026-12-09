@@ -23,6 +23,7 @@ export function LiveFleetWallView({ fleetCheckpoints }: { fleetCheckpoints?: Che
   const botStatuses = useAppStore((s) => s.botStatuses);
   const consents = useAppStore((s) => s.consents);
   const b2bRelays = useAppStore((s) => s.b2bRelays);
+  const missionDispatch = useAppStore((s) => s.missionDispatch);
   const soundEnabled = useAppStore((s) => s.soundEnabled);
   const selectBot = useAppStore((s) => s.selectBot);
   const openStage = useAppStore((s) => s.openStage);
@@ -52,7 +53,11 @@ export function LiveFleetWallView({ fleetCheckpoints }: { fleetCheckpoints?: Che
   const spotlightScreen = spotlightBotId ? fleetScreens[spotlightBotId] : null;
 
   return (
-    <div className="holo-dot-grid relative flex-1 overflow-y-auto px-6 pb-32 pt-5">
+    <div
+      className={`holo-dot-grid relative flex-1 overflow-y-auto px-6 pt-5 ${
+        missionDispatch ? "pb-80" : "pb-36"
+      }`}
+    >
       {/* 作战墙顶栏 */}
       <div className="mx-auto mb-5 flex max-w-7xl flex-wrap items-center justify-between gap-3">
         <div className="glass-panel flex items-center gap-2.5 rounded-2xl border border-[var(--border-subtle)] px-3.5 py-2 shadow-xs">
@@ -160,7 +165,7 @@ export function LiveFleetWallView({ fleetCheckpoints }: { fleetCheckpoints?: Che
                     type="button"
                     onClick={async () => {
                       await selectBot(bot.id);
-                      openStage(scr?.kind === "browser" ? "browser" : "diffs");
+                      openStage(scr?.kind === "browser" ? "browser" : scr?.kind === "terminal" ? "terminal" : "diffs");
                     }}
                     className="cursor-pointer font-medium text-[var(--accent)] hover:underline"
                   >
@@ -205,7 +210,13 @@ export function LiveFleetWallView({ fleetCheckpoints }: { fleetCheckpoints?: Che
                     const id = spotlightBot.id;
                     setSpotlightBotId(null);
                     await selectBot(id);
-                    openStage(spotlightScreen?.kind === "browser" ? "browser" : "timeline");
+                    openStage(
+                      spotlightScreen?.kind === "browser"
+                        ? "browser"
+                        : spotlightScreen?.kind === "terminal"
+                          ? "terminal"
+                          : "timeline",
+                    );
                   }}
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white"
                 >

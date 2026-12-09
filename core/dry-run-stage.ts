@@ -6,6 +6,8 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { computeLineDiff } from "./file-checkpoint";
 import { summarizeToolCall } from "./runtime/native-schemas";
 
@@ -41,7 +43,14 @@ export class DryRunStage {
   }): DryRunItem {
     const id = `dry_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
     const args = { ...(input.args ?? {}) };
-    const path = typeof args.path === "string" && args.path.trim() ? args.path.trim() : undefined;
+    const rawPath = typeof args.path === "string" && args.path.trim() ? args.path.trim() : undefined;
+    const path = rawPath
+      ? rawPath === "~"
+        ? homedir()
+        : rawPath.startsWith("~/")
+          ? join(homedir(), rawPath.slice(2))
+          : rawPath
+      : undefined;
     let previewDiff: string | undefined;
     let added: number | undefined;
     let removed: number | undefined;

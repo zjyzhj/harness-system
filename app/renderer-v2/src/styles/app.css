@@ -505,6 +505,9 @@ html[data-density="comfortable"] {
     0 22px 48px -12px rgba(0, 0, 0, 0.45),
     0 0 28px -6px var(--accent-glow);
 }
+.specular-card[data-no-lift="true"]:hover {
+  transform: none;
+}
 
 /* 金属棱镜主按钮与激活胶囊 */
 .btn-apex-primary {

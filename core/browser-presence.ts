@@ -31,7 +31,10 @@ export interface BrowserState {
   url: string;
   title: string;
   phase: BrowserPhase;
+  open?: boolean;
   loading: boolean;
+  takeover?: boolean;
+  takeoverReason?: string;
   canGoBack?: boolean;
   canGoForward?: boolean;
   activeTabId?: string;
@@ -57,6 +60,7 @@ export interface BrowserNetworkEntry {
   resourceType?: string;
   error?: string;
   failed: boolean;
+  responseBody?: string;
   at: number;
 }
 
@@ -111,6 +115,28 @@ export interface BrowserClickTarget {
   x?: number;
   y?: number;
   doubleClick?: boolean;
+  button?: "left" | "right" | "middle";
+}
+
+export interface BrowserDragTarget {
+  fromRef?: string;
+  fromSelector?: string;
+  fromX?: number;
+  fromY?: number;
+  toRef?: string;
+  toSelector?: string;
+  toX?: number;
+  toY?: number;
+  steps?: number;
+}
+
+export interface BrowserScreenshotOptions {
+  annotate?: boolean;
+}
+
+export interface BrowserPdfOptions {
+  filename?: string;
+  landscape?: boolean;
 }
 
 export interface BrowserScrollOptions {
@@ -242,8 +268,12 @@ export interface BrowserHost {
   type(botId: string, target: { ref?: string; selector?: string; text: string; submit?: boolean; clear?: boolean }): Promise<{ ok: true; detail: string } | { ok: false; error: string }>;
   keys(botId: string, keys: string): Promise<{ ok: true; detail: string } | { ok: false; error: string }>;
   read(botId: string): Promise<{ ok: true; result: BrowserReadResult } | { ok: false; error: string }>;
-  /** 截取当前可视画面（JPEG dataUrl，供多模态模型直接看页面） */
-  screenshot?(botId: string): Promise<{ ok: true; dataUrl: string; url: string; title: string } | { ok: false; error: string }>;
+  /** 截取当前可视画面（JPEG dataUrl，供多模态模型直接看页面；annotate=true 叠加 [e1]/[e2] 视觉框） */
+  screenshot?(botId: string, opts?: BrowserScreenshotOptions): Promise<{ ok: true; dataUrl: string; url: string; title: string; annotatedSummary?: string } | { ok: false; error: string }>;
+  /** 拖拽元素或坐标（滑块 / 看板排序 / Canvas） */
+  drag?(botId: string, target: BrowserDragTarget): Promise<{ ok: true; detail: string } | { ok: false; error: string }>;
+  /** 将当前网页导出为本地 PDF 文件 */
+  pdf?(botId: string, opts?: BrowserPdfOptions): Promise<{ ok: true; path: string; url: string; title: string } | { ok: false; error: string }>;
   /** 滚屏或滚动指定容器 */
   scroll?(botId: string, opts: BrowserScrollOptions): Promise<{ ok: true; detail: string; scroll?: { y: number; max: number; pct: number } } | { ok: false; error: string }>;
   /** 等待页面稳定 / 元素出现 / 文本出现 / 固定毫秒 */
@@ -265,8 +295,8 @@ export interface BrowserHost {
   downloads?(botId: string): Promise<{ ok: true; items: BrowserDownloadEntry[] } | { ok: false; error: string }>;
   /** 获取前端控制台日志与未捕获异常 */
   consoleLogs?(botId: string, opts?: { level?: "all" | "error" | "warn"; limit?: number; clear?: boolean }): Promise<{ ok: true; items: BrowserConsoleEntry[] } | { ok: false; error: string }>;
-  /** 获取页面网络请求与 4xx/5xx/失败日志 */
-  networkLogs?(botId: string, opts?: { failedOnly?: boolean; filter?: string; limit?: number; clear?: boolean }): Promise<{ ok: true; items: BrowserNetworkEntry[] } | { ok: false; error: string }>;
+  /** 获取页面网络请求与 4xx/5xx/失败日志（includeBody=true 附带捕获的接口响应摘要） */
+  networkLogs?(botId: string, opts?: { failedOnly?: boolean; filter?: string; limit?: number; clear?: boolean; includeBody?: boolean }): Promise<{ ok: true; items: BrowserNetworkEntry[] } | { ok: false; error: string }>;
   /** 清除该 bot 分区的 Cookie / localStorage / 缓存 */
   clearSession?(botId: string): Promise<{ ok: true } | { ok: false; error: string }>;
   /** 关掉视图；分区 cookie 默认保留 */
@@ -459,6 +489,65 @@ export const BROWSER_SNAPSHOT_SCRIPT = `(() => {
   };
 })()`;
 
+/**
+ * Set-of-Marks (SoM) 视觉标记叠加层脚本：
+ * 根据最新 window.__hbRefs 在页面上绘制高对比度 [e1]..[eN] 边框与角标，供多模态模型一眼对准 ref。
+ */
+export const BROWSER_SOM_OVERLAY_SCRIPT = `(() => {
+  try {
+    const old = document.getElementById('__hb_som_overlay__');
+    if (old) old.remove();
+    const refs = window.__hbRefs;
+    if (!refs || typeof refs !== 'object') return 0;
+    const host = document.createElement('div');
+    host.id = '__hb_som_overlay__';
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    let count = 0;
+    for (const [ref, rec] of Object.entries(refs)) {
+      if (count >= 85) break;
+      const el = rec && rec.el;
+      if (!el || !el.isConnected) continue;
+      const r = el.getBoundingClientRect();
+      let ox = 0, oy = 0;
+      if (rec.frameEl && rec.frameEl.getBoundingClientRect) {
+        const fr = rec.frameEl.getBoundingClientRect();
+        ox = fr.left; oy = fr.top;
+      }
+      const left = Math.round(ox + r.left);
+      const top = Math.round(oy + r.top);
+      const width = Math.round(r.width);
+      const height = Math.round(r.height);
+      if (width < 4 || height < 4 || left + width < 0 || top + height < 0 || left > vw || top > vh) continue;
+      const tag = (el.tagName || '').toLowerCase();
+      const color = tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable
+        ? '#f59e0b'
+        : tag === 'a'
+          ? '#0ea5e9'
+          : '#10b981';
+      const box = document.createElement('div');
+      box.style.cssText = 'position:fixed;left:' + left + 'px;top:' + top + 'px;width:' + width + 'px;height:' + height + 'px;border:2px solid ' + color + ';background:' + color + '14;border-radius:4px;box-sizing:border-box;';
+      const badge = document.createElement('span');
+      badge.textContent = ref;
+      const badgeTop = top >= 18 ? (top - 16) : Math.max(0, top);
+      badge.style.cssText = 'position:fixed;left:' + Math.max(0, left) + 'px;top:' + badgeTop + 'px;background:' + color + ';color:#fff;font:700 10px/14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:0 4px;border-radius:3px;box-shadow:0 1px 3px rgba(0,0,0,0.45);letter-spacing:0.2px;';
+      host.appendChild(box);
+      host.appendChild(badge);
+      count++;
+    }
+    (document.documentElement || document.body).appendChild(host);
+    return count;
+  } catch { return 0; }
+})()`;
+
+export const BROWSER_SOM_CLEANUP_SCRIPT = `(() => {
+  try {
+    const old = document.getElementById('__hb_som_overlay__');
+    if (old) old.remove();
+  } catch {}
+})()`;
+
 /** 注入页面：智能提取主干正文（优先 main/article，过滤 nav/footer/script 噪声）+ 关键链接 + 滚动进度 */
 export const BROWSER_READ_SCRIPT = `(() => {
   const vh = window.innerHeight || 800;
@@ -571,14 +660,39 @@ export class BrowserPresence {
     return { ok: true };
   }
 
+  /** 标记/解除该 Bot 浏览器等待人工接管状态，供前端画布与舞台实时联动 */
+  setTakeover(botId: string, reason?: string): BrowserState {
+    return this.touch(botId, {
+      takeover: true,
+      takeoverReason: reason || "需要人工完成登录或验证码校验",
+    });
+  }
+
+  clearTakeover(botId: string): BrowserState | undefined {
+    const prev = this.slots.get(botId);
+    if (!prev || !prev.takeover) return prev;
+    return this.touch(botId, { takeover: false, takeoverReason: undefined });
+  }
+
   private touch(botId: string, patch: Partial<BrowserState>): BrowserState {
     const prev = this.slots.get(botId);
+    const phase = patch.phase ?? prev?.phase ?? "ready";
+    const closed = phase === "closed";
     const next: BrowserState = {
       botId,
       url: patch.url ?? prev?.url ?? "",
       title: patch.title ?? prev?.title ?? "",
-      phase: patch.phase ?? prev?.phase ?? "ready",
+      phase,
+      open: !closed,
       loading: patch.loading ?? prev?.loading ?? false,
+      takeover: closed ? false : patch.takeover !== undefined ? patch.takeover : prev?.takeover,
+      takeoverReason: closed
+        ? undefined
+        : patch.takeover === false
+          ? undefined
+          : patch.takeoverReason !== undefined
+            ? patch.takeoverReason
+            : prev?.takeoverReason,
       canGoBack: patch.canGoBack ?? prev?.canGoBack,
       canGoForward: patch.canGoForward ?? prev?.canGoForward,
       activeTabId: patch.activeTabId !== undefined ? patch.activeTabId : prev?.activeTabId,
@@ -610,6 +724,9 @@ export class BrowserPresence {
   }
 
   async open(botId: string, url?: string): Promise<{ ok: true; state: BrowserState; output: string } | { ok: false; error: string }> {
+    if (url && /^(?:file|javascript|vbscript):/i.test(url.trim())) {
+      return { ok: false, error: "出于安全隔离限制，浏览器禁止直接访问 file:// 或脚本伪协议，请改用 fs.read 读取授权文件" };
+    }
     const slot = await this.ensureSlot(botId);
     if (!slot.ok) return slot;
     this.touch(botId, { phase: "starting", loading: true, error: undefined });
@@ -620,14 +737,15 @@ export class BrowserPresence {
       return { ok: false, error: r.error };
     }
     const state = this.touch(botId, { phase: "ready", loading: false, url: r.url, title: r.title, error: undefined });
-    this.host.show?.(botId, true);
-    this.host.focus?.(botId);
     return { ok: true, state, output: `已打开 bot 浏览器${r.url ? `：${r.title || r.url}` : "（空白页，可用 browser.goto）"}` };
   }
 
   async goto(botId: string, url: string): Promise<{ ok: true; state: BrowserState; output: string } | { ok: false; error: string }> {
     const u = String(url || "").trim();
     if (!u) return { ok: false, error: "browser.goto 需要 url" };
+    if (/^(?:file|javascript|vbscript):/i.test(u)) {
+      return { ok: false, error: "出于安全隔离限制，浏览器禁止直接访问 file:// 或脚本伪协议，请改用 fs.read 读取授权文件" };
+    }
     const opened = this.slots.get(botId);
     if (!opened || opened.phase === "closed") {
       const o = await this.open(botId, u);
@@ -642,7 +760,6 @@ export class BrowserPresence {
     }
     this.refs.delete(botId);
     const state = this.touch(botId, { phase: "ready", loading: false, url: r.url, title: r.title });
-    this.host.show?.(botId, true);
     return { ok: true, state, output: `已前往 ${r.title || r.url}` };
   }
 
@@ -666,7 +783,12 @@ export class BrowserPresence {
     const chk = this.ensureOpen(botId);
     if (!chk.ok) return chk;
     if (typeof target.x === "number" && typeof target.y === "number" && Number.isFinite(target.x) && Number.isFinite(target.y)) {
-      const r = await this.host.click(botId, { x: target.x, y: target.y, doubleClick: target.doubleClick });
+      const r = await this.host.click(botId, {
+        x: target.x,
+        y: target.y,
+        doubleClick: target.doubleClick,
+        button: target.button,
+      });
       if (!r.ok) return r;
       return { ok: true, output: r.detail || `已点击坐标 (${Math.round(target.x)}, ${Math.round(target.y)})` };
     }
@@ -676,9 +798,32 @@ export class BrowserPresence {
       ref: resolved.ref,
       selector: resolved.selector,
       doubleClick: target.doubleClick,
+      button: target.button,
     });
     if (!r.ok) return r;
     return { ok: true, output: r.detail || "已点击" };
+  }
+
+  async drag(botId: string, target: BrowserDragTarget): Promise<{ ok: true; output: string } | { ok: false; error: string }> {
+    const chk = this.ensureOpen(botId);
+    if (!chk.ok) return chk;
+    if (!this.host.drag) return { ok: false, error: "当前宿主不支持拖拽操作" };
+    const resolved: BrowserDragTarget = { ...target };
+    if (target.fromRef || target.fromSelector) {
+      const rFrom = this.resolveTarget(botId, { ref: target.fromRef, selector: target.fromSelector });
+      if (rFrom.error) return { ok: false, error: `拖拽起点：${rFrom.error}` };
+      resolved.fromRef = rFrom.ref;
+      resolved.fromSelector = rFrom.selector;
+    }
+    if (target.toRef || target.toSelector) {
+      const rTo = this.resolveTarget(botId, { ref: target.toRef, selector: target.toSelector });
+      if (rTo.error) return { ok: false, error: `拖拽终点：${rTo.error}` };
+      resolved.toRef = rTo.ref;
+      resolved.toSelector = rTo.selector;
+    }
+    const r = await this.host.drag(botId, resolved);
+    if (!r.ok) return r;
+    return { ok: true, output: r.detail || "已完成拖拽" };
   }
 
   async type(botId: string, target: { ref?: string; selector?: string; text: string; submit?: boolean; clear?: boolean }): Promise<{ ok: true; output: string } | { ok: false; error: string }> {
@@ -791,16 +936,36 @@ export class BrowserPresence {
     return { ok: true, output: parts.join("\n") };
   }
 
-  async screenshot(botId: string): Promise<{ ok: true; dataUrl: string; url: string; title: string; output: string } | { ok: false; error: string }> {
+  async screenshot(botId: string, opts?: BrowserScreenshotOptions): Promise<{ ok: true; dataUrl: string; url: string; title: string; output: string } | { ok: false; error: string }> {
     const chk = this.ensureOpen(botId);
     if (!chk.ok) return chk;
     if (!this.host.screenshot) {
       return { ok: false, error: "当前宿主不支持浏览器截屏（请改用 browser.snapshot / browser.read）" };
     }
-    const r = await this.host.screenshot(botId);
+    let snapSummary = "";
+    if (opts?.annotate) {
+      const snap = await this.takeSnapshot(botId);
+      if (snap.ok) {
+        snapSummary = snap.output.split("\n").slice(0, 45).join("\n");
+      }
+    }
+    const r = await this.host.screenshot(botId, opts);
     if (!r.ok) return r;
     this.touch(botId, { url: r.url, title: r.title, phase: "ready", loading: false });
-    return { ...r, output: `已截取当前网页画面：${r.title || r.url}` };
+    const extra = r.annotatedSummary || snapSummary;
+    const output = opts?.annotate
+      ? `已截取带 [e1]/[e2] 视觉标记（Set-of-Marks）的网页画面：${r.title || r.url}${extra ? `\n${extra}` : ""}`
+      : `已截取当前网页画面：${r.title || r.url}`;
+    return { ...r, output };
+  }
+
+  async pdf(botId: string, opts?: BrowserPdfOptions): Promise<{ ok: true; path: string; output: string } | { ok: false; error: string }> {
+    const chk = this.ensureOpen(botId);
+    if (!chk.ok) return chk;
+    if (!this.host.pdf) return { ok: false, error: "当前宿主不支持导出 PDF" };
+    const r = await this.host.pdf(botId, opts);
+    if (!r.ok) return r;
+    return { ok: true, path: r.path, output: `已将网页「${r.title || r.url}」导出为 PDF：${r.path}` };
   }
 
   async back(botId: string): Promise<{ ok: true; output: string } | { ok: false; error: string }> {
@@ -943,7 +1108,7 @@ export class BrowserPresence {
 
   async networkLogs(
     botId: string,
-    opts?: { failedOnly?: boolean; filter?: string; limit?: number; clear?: boolean },
+    opts?: { failedOnly?: boolean; filter?: string; limit?: number; clear?: boolean; includeBody?: boolean },
   ): Promise<{ ok: true; items: BrowserNetworkEntry[]; output: string } | { ok: false; error: string }> {
     const chk = this.ensureOpen(botId);
     if (!chk.ok) return chk;
@@ -954,7 +1119,8 @@ export class BrowserPresence {
     const lines = r.items.map((n) => {
       const st = n.error ? `ERR:${n.error}` : String(n.statusCode);
       const rt = n.resourceType ? ` [${n.resourceType}]` : "";
-      return `${n.failed ? "❌" : "✓"} ${n.method} ${st}${rt} ${n.url}`;
+      const bodyLine = opts?.includeBody && n.responseBody ? `\n    body: ${n.responseBody.replace(/\s+/g, " ").slice(0, 600)}` : "";
+      return `${n.failed ? "❌" : "✓"} ${n.method} ${st}${rt} ${n.url}${bodyLine}`;
     });
     return { ok: true, items: r.items, output: lines.join("\n") };
   }

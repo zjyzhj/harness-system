@@ -35,7 +35,7 @@ import { pathToFileURL } from "node:url";
 const APP_ROOT = app.getAppPath();
 const DIST_DIR = join(APP_ROOT, "dist");
 import { Store } from "../core/store";
-import { AgentRegistry } from "../core/agent-registry";
+import { AgentRegistry, buildSystemPrompt, inferArchetypeColor, ruleParse } from "../core/agent-registry";
 import { seedBotWelcome } from "../core/bot-onboard";
 import { seedGroupWelcome } from "../core/group-onboard";
 import { detectChoiceOffer } from "../core/choice-offer";
@@ -264,9 +264,40 @@ app.on("child-process-gone", (_e, d) => { if (d.reason !== "clean-exit") console
 const store = new Store(home);
 const assetsDir = join(home, "assets");
 const petSkins = new PetSkinRegistry(assetsDir);
-const registry = new AgentRegistry(store);
-const bus = new MessageBus(store);
 const providers = new ProviderCenter(store);
+const registry = new AgentRegistry(store, {
+  parseCreate: async (text) => {
+    const fastProv =
+      [providers.getDefault(), ...providers.list()].find(
+        (p): p is NonNullable<typeof p> => !!p && p.kind !== "cli" && !!p.apiKey,
+      ) ?? null;
+    if (!fastProv) return null;
+    const base = ruleParse(text);
+    const r = await providers.complete(fastProv, {
+      system:
+        '你负责把用户创建智能体的一句话解析为严格 JSON（不要代码块和多余文字）：{"name":"简短名称(2~12字或英文名)","role":"精准专业头衔","persona":"3~4个核心特质词与职责短语","systemPrompt":"完整专业的第二人称中文系统提示词(含角色定位、核心职责、工作原则)"}。忠实保留用户指定的名字与业务领域。',
+      user: text.slice(0, 500),
+      signal: AbortSignal.timeout(4_500),
+    });
+    const raw = (r.text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+    const start = raw.indexOf("{");
+    const end = raw.lastIndexOf("}");
+    if (start < 0 || end <= start) return null;
+    const obj = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>;
+    const name = String(obj.name ?? "").trim();
+    const role = String(obj.role ?? "").trim();
+    if (!name || !role) return null;
+    return {
+      name: name.slice(0, 24),
+      role: role.slice(0, 32),
+      persona: String(obj.persona ?? "").trim().slice(0, 80) || base.persona,
+      systemPrompt: String(obj.systemPrompt ?? "").trim().slice(0, 800) || undefined,
+      model: base.model,
+      petEnabled: base.petEnabled,
+    };
+  },
+});
+const bus = new MessageBus(store);
 const persona = new PersonaGenerator(store, assetsDir);
 
 const system = new SystemKit({
@@ -368,6 +399,9 @@ function copyGatewayMsgToken(): { ok: boolean; token?: string; error?: string; i
   if (!gw?.port || !gw.token || gw.token.length < 16) {
     return { ok: false, error: "网关未启用或尚无令牌", info: gatewaySnapshot() };
   }
+  try {
+    clipboard.writeText(gw.token);
+  } catch { /* ignore headless clipboard errors */ }
   return { ok: true, token: gw.token, info: gatewaySnapshot() };
 }
 async function stopGateway() {
@@ -475,6 +509,7 @@ const codingPresence = new CodingPresence({
 });
 let browserPresence!: BrowserPresence;
 const browserHost = new ElectronBrowserHost({
+  home,
   getMainWindow: () => mainWin,
   onState: (botId, patch) => {
     browserPresence?.applyHostState(botId, patch as any);
@@ -1119,6 +1154,7 @@ ipcMain.handle("usage:summary", () => usage.summary());
 ipcMain.handle("embedding:get", () => semantic.getConfig());
 ipcMain.handle("embedding:set", (_e, value: EmbeddingConfig) => semantic.setConfig(value));
 ipcMain.handle("embedding:status", () => semantic.status());
+ipcMain.handle("embedding:syncNow", () => semantic.syncNow());
 
 const projects = new ProjectRegistry(home);
 migration.attachExtras({ env, secrets, projects, consent });
@@ -2642,10 +2678,11 @@ const ELECTRON_APP_PATH = process.platform === "darwin"
   : "";
 function tccStatus() {
   if (process.platform !== "darwin") {
-    return { accessibility: false, screen: false, electronAppPath: "", hint: undefined as string | undefined };
+    return { accessibility: false, screen: false, microphone: false, electronAppPath: "", hint: undefined as string | undefined };
   }
   const accessibility = systemPreferences.isTrustedAccessibilityClient(false);
   const screen = systemPreferences.getMediaAccessStatus("screen") === "granted";
+  const microphone = systemPreferences.getMediaAccessStatus("microphone") === "granted";
   let hint: string | undefined;
   if (!accessibility) {
     // 必须以 execPath 判断：app.getAppPath() 在开发态常是项目目录，外置盘项目会误报。
@@ -2654,7 +2691,7 @@ function tccStatus() {
       ? "当前 Electron 在外置盘上，macOS 辅助功能经常勾了也不认。请复制到 /Applications 或 ~/Library/Application Support/harness-bot/runtime/ 后再启动，删掉旧条目，用「+」添加这份，打开开关并完全退出再开。"
       : `系统列表开着也可能不是当前这份（重签后 CDHash 会变）。请删掉「Harness-Electron / Electron」，用「+」添加：${ELECTRON_APP_PATH || "当前 Electron.app"}，打开开关后完全退出再开。`;
   }
-  return { accessibility, screen, electronAppPath: ELECTRON_APP_PATH, hint };
+  return { accessibility, screen, microphone, electronAppPath: ELECTRON_APP_PATH, hint };
 }
 
 function createMainWindow() {
@@ -3746,10 +3783,41 @@ ipcMain.handle("bots:create", async (_e, text: string, opts?: { name?: string; r
   for (let i = 2; taken.has(name); i++) name = `${(opts?.name?.trim() || bot.name)} ${i}`;
   const patch: Partial<Bot> = {};
   if (name !== bot.name) patch.name = name;
-  if (opts?.avatar) patch.avatar = opts.avatar;
   if (opts?.role?.trim()) patch.role = opts.role.trim();
   if (opts?.persona?.trim()) patch.persona = opts.persona.trim();
-  if (opts?.systemPrompt?.trim()) patch.systemPrompt = opts.systemPrompt.trim();
+  if (opts?.systemPrompt?.trim()) {
+    patch.systemPrompt = opts.systemPrompt.trim();
+  } else if ((patch.role || patch.persona) && bot.systemPrompt === "你是通用助手，回答简洁准确，默认中文。") {
+    patch.systemPrompt = buildSystemPrompt({
+      name,
+      role: patch.role || bot.role,
+      persona: patch.persona || bot.persona,
+    });
+  }
+  if (opts?.avatar) {
+    patch.avatar = opts.avatar;
+  } else {
+    const archColor = inferArchetypeColor(`${name} ${patch.role || bot.role} ${patch.persona || bot.persona}`);
+    if (archColor && bot.avatar && bot.avatar.color !== archColor) {
+      patch.avatar = { ...bot.avatar, color: archColor };
+    }
+  }
+  // 若一句话里提到了具体引擎/模型（如 claude / codex / agy / deepseek），自动关联本机已配置的匹配供应商
+  if (bot.model) {
+    const kw = bot.model.toLowerCase();
+    const matchedProv = providers.list().find(
+      (p) =>
+        (p.cliName && p.cliName.toLowerCase() === kw) ||
+        p.name.toLowerCase().includes(kw) ||
+        (p.model && p.model.toLowerCase() === kw),
+    );
+    if (matchedProv) {
+      patch.providerId = matchedProv.id;
+      if (matchedProv.kind === "cli" && matchedProv.cliName?.toLowerCase() === kw) {
+        patch.model = undefined;
+      }
+    }
+  }
   if (Object.keys(patch).length) bot = registry.updateBot(bot.id, patch) ?? bot;
   bus.register(bot.id, defaultHandler);
   const welcomeSessionId = seedBotWelcome(store, bot);
@@ -4411,8 +4479,14 @@ async function suggestFollowUps(sid: string, botId: string, question: string, an
   }
   if (offer?.kind === "hard") return; // 应已走 ui.ask；勿再挂软条干扰
   const bound = providers.get(store.getBot(botId)?.providerId ?? "");
-  const p = bound?.kind === "openai-compat" ? bound : providers.list().find((x) => x.kind === "openai-compat" && x.isDefault) ?? providers.list().find((x) => x.kind === "openai-compat");
-  if (!p) return; // CLI-only：无兼容端点时宁可不造追问，避免乱猜
+  const isLocalP = (x?: { baseUrl?: string }) =>
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(x?.baseUrl || "");
+  const candidates = providers.list().filter((x) => x.kind === "openai-compat" && (!budgetGovernor.get().airGapMode || isLocalP(x)));
+  const p =
+    bound?.kind === "openai-compat" && (!budgetGovernor.get().airGapMode || isLocalP(bound))
+      ? bound
+      : candidates.find((x) => x.isDefault) ?? candidates[0];
+  if (!p) return; // CLI-only 或飞行模式下无本地模型：不外发云端追问请求
   try {
     const r = await providers.complete(p, {
       system: "根据这轮对话，站在用户角度写 3 个最可能的下一步追问，每个不超过 22 个字，具体、不重复、不要客套。用对话的语言。只输出 JSON 字符串数组。不要复述回答里已经列过的方案选项。",
@@ -4771,6 +4845,7 @@ ipcMain.handle("systemWatch:status", (_e, botId: string) => {
 const PREF_PANES: Record<string, string> = {
   accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
   screen: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+  microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
   automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
   notifications: "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
 };
@@ -5223,6 +5298,19 @@ g12p2Api = registerG12P2Ipc({
   consentRespond: (id, decision) => {
     const wait = pendingConsent.get(id);
     if (!wait) return { ok: false, error: "此同意已失效或不在当前进程（重启后需 bot 重新申请）" };
+    const risk = pendingConsentRisk.get(id);
+    if (decision !== "deny" && risk?.strong && budgetGovernor.get().requireTouchIdHighRisk) {
+      audit.append({
+        botId: "user",
+        cap: "touchid",
+        action: "pair:consentRespond",
+        args: id,
+        granted: false,
+        ok: false,
+        detail: "已开启高危操作 Touch ID 保护，拒绝远程绕过放行",
+      });
+      return { ok: false, error: "此高危操作受 Mac Touch ID 保护，请在本机桌面指纹确认" };
+    }
     wait(decision as ConsentDecision);
     return { ok: true };
   },
@@ -5232,7 +5320,60 @@ g12p2Api = registerG12P2Ipc({
     const sess = store.getSession(sessionId);
     if (!sess || sess.botId !== botId) throw new Error("会话与 bot 不匹配");
     // 与桌面同源：走 bus.chat（非流式）；手机端随后刷新消息列表
-    return bus.chat(bot, text, sessionId);
+    const res = await bus.chat(bot, text, sessionId);
+    sendUi("app:changed", "messages");
+    return res;
+  },
+  createThread: (botId, title) => {
+    const bot = store.getBot(botId);
+    if (!bot) throw new Error("bot 不存在");
+    const s = store.createUserThread(botId, { title: title?.trim() || "手机远程对话" });
+    sendUi("threads:changed", { botId });
+    return { id: s.id, title: s.title };
+  },
+  listBoard: () => ({
+    issues: issueBoard.list().map((iss) => {
+      const bot = iss.assigneeBotId ? store.getBot(iss.assigneeBotId) : null;
+      const lastLog = [...(iss.comments || [])].reverse().find((c) => c.kind === "run_log" || c.kind === "review" || c.kind === "comment");
+      return {
+        id: iss.id,
+        title: iss.title,
+        status: iss.status,
+        priority: iss.priority,
+        assigneeBotId: iss.assigneeBotId || "",
+        assigneeName: bot?.name || "",
+        lastSummary: lastLog ? String(lastLog.body || "").replace(/```[\s\S]*?```/g, "").trim().slice(0, 140) : (iss.description || "").slice(0, 120),
+        updatedAt: iss.updatedAt,
+      };
+    }),
+  }),
+  reviewIssue: (id, decision, note) => {
+    const r = issueBoard.review(String(id || ""), { decision, note });
+    if (r.ok && decision === "request_changes" && r.issue.assigneeBotId) {
+      const bot = store.getBot(r.issue.assigneeBotId);
+      if (bot) {
+        const sid = r.issue.sessionId || store.createUserThread(bot.id, { title: `${r.issue.id} 返工` }).id;
+        void bus.chat(bot, `手机伴侣审阅打回（${r.issue.id} · ${r.issue.title}），请按以下意见修改：\n${note || "请完善实现"}`, sid).then(() => {
+          sendUi("app:changed", "issues");
+        });
+      }
+    }
+    refreshInboxBadge();
+    sendUi("app:changed", "issues");
+    return r;
+  },
+  transcribeAudio: async (audioBase64, mime) => {
+    const { transcribeAudioBuffer } = await import("../core/local-voice");
+    const asr = store.readConfig().asr as { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string } | undefined;
+    const buf = Buffer.from(audioBase64, "base64");
+    return transcribeAudioBuffer(buf, mime || "audio/wav", asr ? { ...asr, apiKey: asr.apiKey ? openStoredKey(asr.apiKey) : "" } : { mode: "local" });
+  },
+  synthesizeSpeech: async (text) => {
+    const { synthesizeSpeechDataUrl } = await import("../core/local-voice");
+    const tts = store.readConfig().tts as
+      | { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string; voice?: string; localVoice?: string; localRate?: number }
+      | undefined;
+    return synthesizeSpeechDataUrl(text, tts ? { ...tts, apiKey: tts.apiKey ? openStoredKey(tts.apiKey) : "" } : { mode: "local" });
   },
   answerChoice: (sessionId, msgId, choiceId, answer) => {
     const msg = store.updateMessage(sessionId, msgId, (m) => ({
@@ -5644,8 +5785,9 @@ const { channelBridges } = registerPowerToolsIpc({
   sendUi,
 });
 channelBridgesRef = channelBridges;
-// 出站消息渠道桥全部走主链路 DLP 脱敏
+// 出站消息渠道桥 & 云端 LLM Prompt 全部走主链路 DLP 脱敏
 channelBridges.setOutboundScrubber((text) => dlpGuard.scrub(text).text);
+providers.setOutboundScrubber((text) => dlpGuard.scrub(text).text);
 
 const { pipelines: eventPipelines } = registerIntegrationsAndPipelinesIpc({
   home,

@@ -120,10 +120,11 @@ export class MigrationV2 {
     const usedNames = new Set(this.store.listBots().map((b) => b.name.toLowerCase()));
     let importedBots = 0, importedPets = 0, importedMemories = 0, importedSkills = 0, importedTasks = 0, importedGroups = 0;
 
-    // providers
+    // providers（若同步包已对 apiKey 做了 **** 脱敏，导入新机时清空占位掩码避免误发假 Key）
     for (const p of payload.providers ?? []) {
       if (this.store.listProviders().some((e) => e.id === p.id)) continue;
-      this.store.saveProvider({ ...p, apiKey: p.apiKey, isDefault: false });
+      const cleanKey = typeof p.apiKey === "string" && p.apiKey.includes("****") ? "" : p.apiKey;
+      this.store.saveProvider({ ...p, apiKey: cleanKey, isDefault: false });
     }
     const providerIds = new Set(this.store.listProviders().map((p) => p.id));
 

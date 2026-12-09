@@ -152,6 +152,12 @@ export function AutomationPipelinesPanel() {
 
   useEffect(() => {
     void load();
+    const unsub = getBridge()?.onAppChanged?.((what) => {
+      if (what === "pipelines") void load();
+    });
+    return () => {
+      unsub?.();
+    };
   }, []);
 
   const pickBotByHint = (hint: string) => {
@@ -263,11 +269,12 @@ export function AutomationPipelinesPanel() {
       if (triggerKind === "webhook_inbound" && !gwRunning) {
         await getBridge()?.connect?.setGateway?.({ enabled: true, port: gwPort, host: "127.0.0.1" }).catch(() => {});
       }
+      const existing = editingId ? list.find((x) => x.id === editingId) : undefined;
       await getBridge()?.pipelines?.upsert({
         ...(editingId ? { id: editingId } : {}),
         name: name.trim(),
         description: desc.trim() || undefined,
-        enabled: true,
+        enabled: existing ? existing.enabled : true,
         trigger: {
           kind: triggerKind,
           watchPath: watchPath.trim() || undefined,

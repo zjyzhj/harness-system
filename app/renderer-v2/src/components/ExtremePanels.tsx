@@ -79,12 +79,22 @@ export function ExtremeGovernancePanel() {
 
   useEffect(() => {
     void load();
+    const onSync = () => void load();
+    window.addEventListener("harness:governor-updated", onSync);
+    const unsub = getBridge()?.onAppChanged?.((what) => {
+      if (what === "governor" || what === "snapshots") void load();
+    });
+    return () => {
+      window.removeEventListener("harness:governor-updated", onSync);
+      unsub?.();
+    };
   }, []);
 
   const updateGov = async (patch: Partial<GovernorState>, label?: string) => {
     const next = (await getBridge()?.extreme.governorSet(patch)) as GovernorState | undefined;
     if (next) {
       setGov(next);
+      window.dispatchEvent(new CustomEvent("harness:governor-updated"));
       if (label) pushToast({ tone: "success", title: label });
     }
   };

@@ -4,8 +4,9 @@
  */
 import { ipcMain, app, shell } from "electron";
 import { dirname, join } from "node:path";
-import { networkInterfaces } from "node:os";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { networkInterfaces, tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import {
   COMPOSIO_TOOLKIT_CATALOG,
   canAddAccount,
@@ -25,6 +26,7 @@ import {
 } from "../../core/composio-client";
 import { PairStore } from "../../core/pair-session";
 import { PairServer } from "../../core/pair-server";
+import QRCode from "qrcode";
 import { createHash, randomBytes } from "node:crypto";
 import {
   canManageBot,
@@ -58,14 +60,122 @@ function writeJson(path: string, data: unknown) {
   writeFileSync(path, JSON.stringify(data, null, 2), { mode: 0o600 });
 }
 
-function lanBase(port: number): string {
+function collectExternalIps(): { primary: string; tailscaleIp: string | null; allIps: string[] } {
   const nets = networkInterfaces();
-  for (const list of Object.values(nets)) {
+  let lanIp = "";
+  let fallbackLanIp = "";
+  let tailscaleIp = "";
+  const all = new Set<string>(["127.0.0.1"]);
+  const isVirtualIface = (name: string) => /^(?:utun|tun|tap|bridge|vmenet|vmnet|docker|awdl|llw|lo)/i.test(name);
+  for (const [iface, list] of Object.entries(nets)) {
     for (const n of list || []) {
-      if (n.family === "IPv4" && !n.internal) return `http://${n.address}:${port}`;
+      if (n.family !== "IPv4" || n.internal) continue;
+      if (n.address.startsWith("169.254.") || n.address.startsWith("198.18.") || n.address.startsWith("198.19.")) continue;
+      all.add(n.address);
+      const parts = n.address.split(".").map(Number);
+      if (parts[0] === 100 && parts[1] !== undefined && parts[1] >= 64 && parts[1] <= 127) {
+        if (!tailscaleIp) tailscaleIp = n.address;
+      } else if (!isVirtualIface(iface)) {
+        if (!lanIp) lanIp = n.address;
+      } else if (!fallbackLanIp) {
+        fallbackLanIp = n.address;
+      }
     }
   }
-  return `http://127.0.0.1:${port}`;
+  return {
+    primary: lanIp || tailscaleIp || fallbackLanIp || "127.0.0.1",
+    tailscaleIp: tailscaleIp || null,
+    allIps: Array.from(all).sort(),
+  };
+}
+
+function detectNetBases(port: number, httpsPort = 0): {
+  lanBase: string;
+  httpsLanBase: string | null;
+  tailscaleBase: string | null;
+  tailscaleHttpsBase: string | null;
+} {
+  const { primary, tailscaleIp } = collectExternalIps();
+  return {
+    lanBase: `http://${primary}:${port}`,
+    httpsLanBase: httpsPort > 0 ? `https://${primary}:${httpsPort}` : null,
+    tailscaleBase: tailscaleIp ? `http://${tailscaleIp}:${port}` : null,
+    tailscaleHttpsBase: tailscaleIp && httpsPort > 0 ? `https://${tailscaleIp}:${httpsPort}` : null,
+  };
+}
+
+function execFilePromise(bin: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout: 15_000 }, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+async function ensureLocalPairTls(home: string): Promise<{ key: string; cert: string } | null> {
+  const tlsPath = join(home, "pair-tls.json");
+  const { allIps } = collectExternalIps();
+  const cached = readJson<{ key?: string; cert?: string; ips?: string[]; createdAt?: number }>(tlsPath, {});
+  const ageDays = cached.createdAt ? (Date.now() - cached.createdAt) / 86_400_000 : 9999;
+  const ipsMatch = Array.isArray(cached.ips) && allIps.every((ip) => cached.ips!.includes(ip));
+  if (cached.key && cached.cert && ipsMatch && ageDays < 300) {
+    return { key: cached.key, cert: cached.cert };
+  }
+
+  const id = randomBytes(6).toString("hex");
+  const cfgFile = join(tmpdir(), `harness-pair-openssl-${id}.cnf`);
+  const keyFile = join(tmpdir(), `harness-pair-key-${id}.pem`);
+  const certFile = join(tmpdir(), `harness-pair-cert-${id}.pem`);
+  const sanEntries = ["DNS:localhost", ...allIps.map((ip) => `IP:${ip}`)].join(",");
+  const opensslCfg = [
+    "[req]",
+    "default_bits = 2048",
+    "prompt = no",
+    "default_md = sha256",
+    "x509_extensions = v3_req",
+    "distinguished_name = dn",
+    "[dn]",
+    "CN = Harness OS Local Companion",
+    "[v3_req]",
+    "basicConstraints = CA:FALSE",
+    "keyUsage = digitalSignature, keyEncipherment",
+    "extendedKeyUsage = serverAuth",
+    `subjectAltName = ${sanEntries}`,
+  ].join("\n");
+
+  try {
+    writeFileSync(cfgFile, opensslCfg, "utf8");
+    const bins = ["openssl", "/opt/homebrew/bin/openssl", "/usr/bin/openssl"];
+    let ok = false;
+    for (const bin of bins) {
+      if (bin.startsWith("/") && !existsSync(bin)) continue;
+      try {
+        await execFilePromise(bin, [
+          "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+          "-keyout", keyFile, "-out", certFile,
+          "-days", "825", "-config", cfgFile,
+        ]);
+        if (existsSync(keyFile) && existsSync(certFile)) {
+          ok = true;
+          break;
+        }
+      } catch {
+        // try next openssl binary
+      }
+    }
+    if (!ok) return null;
+    const key = readFileSync(keyFile, "utf8");
+    const cert = readFileSync(certFile, "utf8");
+    writeJson(tlsPath, { key, cert, ips: allIps, createdAt: Date.now() });
+    return { key, cert };
+  } catch {
+    return null;
+  } finally {
+    for (const f of [cfgFile, keyFile, certFile]) {
+      try { if (existsSync(f)) unlinkSync(f); } catch {}
+    }
+  }
 }
 
 export type G12P2Deps = {
@@ -78,6 +188,11 @@ export type G12P2Deps = {
   consentRespond: (id: string, decision: string) => unknown;
   /** 配对网页发消息：走主进程 chat:send 同源路径 */
   sendChat?: (botId: string, sessionId: string, text: string) => Promise<unknown>;
+  createThread?: (botId: string, title?: string) => { id: string; title?: string };
+  listBoard?: () => unknown;
+  reviewIssue?: (id: string, decision: "approve" | "request_changes", note?: string) => unknown;
+  transcribeAudio?: (audioBase64: string, mime: string) => Promise<{ text: string; engine?: string }>;
+  synthesizeSpeech?: (text: string) => Promise<{ ok: boolean; dataUrl?: string; engine?: string; error?: string }>;
   answerChoice?: (sessionId: string, msgId: number, choiceId: string, answer: string) => unknown;
   markDone?: (id: string) => unknown;
   mcpAdd?: (input: { id?: string; name: string; url: string; headers?: Record<string, string> }) => Promise<{ id: string; name: string; tools?: number; error?: string }>;
@@ -92,9 +207,18 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
   let composioCfg: ComposioConfig = readJson(cfgPath, {});
   const saveComposio = () => writeJson(cfgPath, composioCfg);
 
+  const initialPairsFile = readJson<{ pairs?: unknown; port?: number; httpsPort?: number }>(pairsPath, {});
+  let savedPairPort = typeof initialPairsFile.port === "number" && initialPairsFile.port > 0 ? initialPairsFile.port : 58082;
+  let savedHttpsPort = typeof initialPairsFile.httpsPort === "number" && initialPairsFile.httpsPort > 0 ? initialPairsFile.httpsPort : 58443;
+  let latestPairRows: unknown = initialPairsFile.pairs ?? [];
+  const persistPairsFile = (rows?: unknown) => {
+    if (rows !== undefined) latestPairRows = rows;
+    writeJson(pairsPath, { port: savedPairPort, httpsPort: savedHttpsPort, pairs: latestPairRows });
+  };
+
   const pairStore = new PairStore(
-    (rows) => writeJson(pairsPath, { pairs: rows }),
-    readJson<{ pairs?: unknown }>(pairsPath, {}).pairs as never,
+    (rows) => persistPairsFile(rows),
+    initialPairsFile.pairs as never,
   );
 
   let pairServer: PairServer | null = null;
@@ -307,8 +431,7 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
   });
 
   // ---- Pair R ----
-  ipcMain.handle("pair:list", () => pairStore.list());
-  ipcMain.handle("pair:create", async (_e, label?: string) => {
+  const ensurePairServer = async () => {
     if (!pairServer) {
       pairServer = new PairServer(pairStore, {
         listInbox: () => deps.inboxList(),
@@ -321,8 +444,8 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
         listThreads: (botId) => deps.store.listUserThreads(botId).slice(0, 30).map((s) => ({
           id: s.id, title: s.title, updatedAt: s.updatedAt, runState: deps.threadGate.stateOf(s.id),
         })),
-        listMessages: (sessionId, limit = 40) => {
-          const msgs = deps.store.listMessages(sessionId).slice(-(limit || 40));
+        listMessages: (sessionId, limit = 50) => {
+          const msgs = deps.store.listMessages(sessionId).slice(-(limit || 50));
           return msgs.map((m) => ({
             id: m.id, role: m.role, from: m.from, kind: m.kind, createdAt: m.createdAt,
             content: typeof m.content === "string" ? m.content.slice(0, 4000) : m.content,
@@ -332,6 +455,19 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
         sendChat: deps.sendChat
           ? (botId, sessionId, text) => deps.sendChat!(botId, sessionId, text)
           : undefined,
+        createThread: deps.createThread
+          ? (botId, title) => deps.createThread!(botId, title)
+          : undefined,
+        listBoard: deps.listBoard ? () => deps.listBoard!() : undefined,
+        reviewIssue: deps.reviewIssue
+          ? (id, decision, note) => deps.reviewIssue!(id, decision, note)
+          : undefined,
+        transcribeAudio: deps.transcribeAudio
+          ? (audioBase64, mime) => deps.transcribeAudio!(audioBase64, mime)
+          : undefined,
+        synthesizeSpeech: deps.synthesizeSpeech
+          ? (text) => deps.synthesizeSpeech!(text)
+          : undefined,
         answerChoice: deps.answerChoice
           ? (sessionId, msgId, choiceId, answer) => deps.answerChoice!(sessionId, msgId, choiceId, answer)
           : undefined,
@@ -339,16 +475,86 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
           ? (id) => deps.markDone!(id)
           : undefined,
       });
-      await pairServer.start("0.0.0.0", 0);
     }
-    const base = lanBase(pairServer.listeningPort);
-    return pairStore.create(label || "手机", base);
+    if (!pairServer.listeningPort || !pairServer.listeningHttpsPort) {
+      const tls = await ensureLocalPairTls(deps.home);
+      await pairServer.start(
+        "0.0.0.0",
+        savedPairPort,
+        tls ? { key: tls.key, cert: tls.cert, httpsPort: savedHttpsPort } : undefined,
+      );
+      let changed = false;
+      if (pairServer.listeningPort && pairServer.listeningPort !== savedPairPort) {
+        savedPairPort = pairServer.listeningPort;
+        changed = true;
+      }
+      if (pairServer.listeningHttpsPort && pairServer.listeningHttpsPort !== savedHttpsPort) {
+        savedHttpsPort = pairServer.listeningHttpsPort;
+        changed = true;
+      }
+      if (changed) persistPairsFile();
+    }
+    return pairServer;
+  };
+
+  // 若已有未吊销的授权手机伴侣，桌面端启动时自动在固定端口拉起 HTTP + HTTPS 双栈伴侣服务
+  if (pairStore.list().some((p) => p.active)) {
+    void ensurePairServer().catch(() => {});
+  }
+
+  const getPairStatus = () => {
+    const port = pairServer?.listeningPort || savedPairPort;
+    const httpsPort = pairServer?.listeningHttpsPort || savedHttpsPort;
+    const nets = detectNetBases(port, pairServer?.listeningHttpsPort || 0);
+    const all = pairStore.list();
+    return {
+      listening: !!pairServer?.listeningPort,
+      httpsListening: !!pairServer?.listeningHttpsPort,
+      port,
+      httpsPort,
+      active: all.filter((p) => p.active).length,
+      revoked: all.filter((p) => !p.active).length,
+      ...nets,
+    };
+  };
+
+  ipcMain.handle("pair:list", () => pairStore.list());
+  ipcMain.handle("pair:create", async (_e, label?: string) => {
+    const srv = await ensurePairServer();
+    const { lanBase, httpsLanBase, tailscaleBase, tailscaleHttpsBase } = detectNetBases(srv.listeningPort, srv.listeningHttpsPort);
+    const created = pairStore.create(label || "手机", lanBase);
+    const qrOpts = {
+      width: 220,
+      margin: 2,
+      errorCorrectionLevel: "M" as const,
+      color: { dark: "#0f172a", light: "#ffffff" },
+    };
+    const tokParam = encodeURIComponent(created.token);
+    const qrDataUrl = await QRCode.toDataURL(created.pairUrl, qrOpts);
+    const httpsUrl = httpsLanBase ? `${httpsLanBase}/pair?t=${tokParam}` : undefined;
+    const httpsQrDataUrl = httpsUrl ? await QRCode.toDataURL(httpsUrl, qrOpts) : undefined;
+    const tailscaleUrl = (tailscaleHttpsBase || tailscaleBase)
+      ? `${tailscaleHttpsBase || tailscaleBase}/pair?t=${tokParam}`
+      : undefined;
+    const tailscaleQrDataUrl = tailscaleUrl ? await QRCode.toDataURL(tailscaleUrl, qrOpts) : undefined;
+    return {
+      ...created,
+      qrDataUrl,
+      httpsUrl,
+      httpsQrDataUrl,
+      tailscaleUrl,
+      tailscaleQrDataUrl,
+      port: srv.listeningPort,
+      httpsPort: srv.listeningHttpsPort,
+    };
   });
   ipcMain.handle("pair:revoke", (_e, id: string) => pairStore.revoke(String(id)));
-  ipcMain.handle("pair:status", () => ({
-    port: pairServer?.listeningPort || 0,
-    active: pairStore.list().filter((p) => p.active).length,
-  }));
+  ipcMain.handle("pair:pruneRevoked", () => pairStore.pruneRevoked());
+  ipcMain.handle("pair:ensureServer", async () => {
+    await ensurePairServer();
+    return getPairStatus();
+  });
+  ipcMain.handle("pair:status", () => getPairStatus());
 
   // ---- Sections / Chief S ----
   ipcMain.handle("sections:rename", (_e, from: string, to: string) => {

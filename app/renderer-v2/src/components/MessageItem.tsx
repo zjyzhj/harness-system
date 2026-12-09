@@ -31,6 +31,7 @@ import {
   ClipboardList,
   CalendarClock,
   Volume2,
+  Square,
   Sparkles,
   Trash2,
   Webhook,
@@ -40,7 +41,8 @@ import {
   ArrowUpRight,
 } from "lucide-react";
 import { highlightSearchHtml, renderSafeMarkdown } from "../lib/markdown";
-import { getBridge } from "../lib/bridge";
+import { getBridge, formatError } from "../lib/bridge";
+import { toggleSpeechPlayback } from "../lib/voiceRecorder";
 import { useAppStore, type ChatMsg, type ArtifactItem, type BotItem } from "../store/appStore";
 
 const MarkdownBlock = React.memo(function MarkdownBlock({
@@ -490,8 +492,10 @@ function ToolGroup({ blocks }: { blocks: any[] }) {
 }
 
 function SecretInputCard({ block, sessionId, msgId }: { block: any; sessionId: string; msgId?: number }) {
+  const sendMessage = useAppStore((s) => s.sendMessage);
   const [val, setVal] = useState("");
   const [saved, setSaved] = useState(!!block.saved);
+  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
   if (saved) {
@@ -505,13 +509,24 @@ function SecretInputCard({ block, sessionId, msgId }: { block: any; sessionId: s
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!val.trim() || !msgId) return;
+    if (!val.trim() || busy) return;
+    setBusy(true);
+    setErr("");
     try {
-      await getBridge()?.secrets.save(sessionId, msgId, block.name, val.trim(), block.label);
+      const api = getBridge();
+      if (msgId != null) {
+        await api?.secrets.save(sessionId, msgId, block.name, val.trim(), block.label);
+      } else {
+        await api?.secrets.set({ name: block.name, value: val.trim(), label: block.label });
+      }
       setVal("");
       setSaved(true);
+      // 密钥入库后自动唤醒挂起的智能体继续执行
+      await sendMessage(`已在加密框里填好「${block.label || block.name}」，请继续。`);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -542,6 +557,8 @@ function SecretInputCard({ block, sessionId, msgId }: { block: any; sessionId: s
 /** 浏览器人工接管卡片（G11：登录 / 验证码 / SSO 完成后交还智能体） */
 function TakeoverCard({ block, sessionId, msgId }: { block: any; sessionId: string; msgId?: number }) {
   const openStage = useAppStore((s) => s.openStage);
+  const selectBot = useAppStore((s) => s.selectBot);
+  const activeBotId = useAppStore((s) => s.activeBotId);
   const sendMessage = useAppStore((s) => s.sendMessage);
   const [answered, setAnswered] = useState<string | undefined>(block.answer);
   const [busy, setBusy] = useState(false);
@@ -579,7 +596,12 @@ function TakeoverCard({ block, sessionId, msgId }: { block: any; sessionId: stri
         <div className="mt-2.5 flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => openStage("browser")}
+            onClick={async () => {
+              if (block.botId && block.botId !== activeBotId) {
+                await selectBot(block.botId);
+              }
+              openStage("browser");
+            }}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
           >
             <Globe className="h-3.5 w-3.5" />
@@ -1256,6 +1278,7 @@ export const MessageItem = React.memo(function MessageItem({
   const refreshIssues = useAppStore((s) => s.refreshIssues);
   const pushToast = useAppStore((s) => s.pushToast);
   const [copiedMsg, setCopiedMsg] = useState(false);
+  const [speechState, setSpeechState] = useState<"idle" | "loading" | "playing">("idle");
   const [userExpanded, setUserExpanded] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -1538,6 +1561,30 @@ export const MessageItem = React.memo(function MessageItem({
           >
             {copiedMsg ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
             <span>{copiedMsg ? "已复制" : "复制"}</span>
+          </button>
+        )}
+        {!isUser && joinedText.trim() && (
+          <button
+            type="button"
+            onClick={() => {
+              const playKey = `msg-${msg.sessionId}-${msg.id ?? msg.createdAt}`;
+              void toggleSpeechPlayback(playKey, joinedText, setSpeechState).catch((err) => {
+                pushToast({ tone: "error", title: "语音播报失败", detail: formatError(err) });
+              });
+            }}
+            title={speechState === "playing" ? "停止语音朗读" : "语音朗读该条回复（本机原生/云端 TTS）"}
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-elevated)] ${
+              speechState === "playing" ? "text-[var(--accent)]" : "hover:text-[var(--fg-primary)]"
+            }`}
+          >
+            {speechState === "loading" ? (
+              <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
+            ) : speechState === "playing" ? (
+              <Square className="h-3 w-3 fill-current text-[var(--accent)]" />
+            ) : (
+              <Volume2 className="h-3 w-3" />
+            )}
+            <span>{speechState === "loading" ? "合成…" : speechState === "playing" ? "停止" : "朗读"}</span>
           </button>
         )}
         {joinedText.trim() && onQuote && (

@@ -13,5 +13,5 @@
       "@core/*": ["../../core/*"]
     }
   },
-  "include": ["src", "../../shared"]
+  "include": ["src", "../../shared", "../../core/bot-draft-parse.ts"]
 }

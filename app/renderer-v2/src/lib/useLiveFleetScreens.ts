@@ -31,8 +31,14 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
         }
       }
 
-      // 2. 并行拉取最多前 8 个活跃/重点 Bot 的真实截屏与终端 PTY 画面
-      const targets = bots.slice(0, 12);
+      // 2. 优先拉取活跃/打开浏览器的 Bot（最多 24 个）的真实截屏与终端 PTY 画面
+      const targets = [...bots]
+        .sort((a, b) => {
+          const aScore = (botStatuses[a.id]?.state === "running" ? 2 : 0) + (browserByBot.has(a.id) ? 1 : 0);
+          const bScore = (botStatuses[b.id]?.state === "running" ? 2 : 0) + (browserByBot.has(b.id) ? 1 : 0);
+          return bScore - aScore;
+        })
+        .slice(0, 24);
       await Promise.all(
         targets.map(async (bot) => {
           const st = botStatuses[bot.id];
@@ -44,9 +50,15 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
             .join("\n")
             .slice(-280);
 
-          let browserInfo = browserByBot.get(bot.id);
+          const browserInfo = browserByBot.get(bot.id);
+          const browserOpen = Boolean(
+            browserInfo &&
+              (browserInfo.open !== undefined
+                ? browserInfo.open
+                : browserInfo.phase && browserInfo.phase !== "closed"),
+          );
           let screenshotUrl: string | undefined;
-          if (browserInfo?.open && api?.browser?.screenshot) {
+          if (browserOpen && api?.browser?.screenshot) {
             const shot = (await api.browser.screenshot(bot.id).catch(() => null)) as any;
             if (typeof shot === "string" && shot.startsWith("data:image")) screenshotUrl = shot;
             else if (typeof shot?.dataUrl === "string") screenshotUrl = shot.dataUrl;
@@ -54,13 +66,20 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
           }
 
           let terminalInfo: { active?: boolean; cwd?: string; program?: string; text?: string } | undefined;
-          if (!browserInfo?.open && api?.coding?.presence) {
+          if (!browserOpen && api?.coding?.presence) {
             const pres = (await api.coding.presence(bot.id).catch(() => null)) as any;
-            if (pres && (pres.alive || pres.running || pres.screen || pres.cwd)) {
+            const termAlive = Boolean(
+              pres && (pres.phase ? pres.phase !== "closed" : pres.alive || pres.running),
+            );
+            if (pres && (termAlive || pres.screenTail || pres.screen)) {
+              const progLabel =
+                typeof pres.program === "string"
+                  ? pres.program
+                  : pres.program?.cli || pres.program?.kind || pres.cli || "Coding CLI";
               terminalInfo = {
-                active: !!(pres.alive || pres.running),
+                active: termAlive,
                 cwd: pres.cwd,
-                program: pres.program || pres.cli || "Coding CLI",
+                program: String(progLabel),
                 text: pres.screenTail || pres.screen || "",
               };
             }
@@ -70,7 +89,7 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
             botId: bot.id,
             browser: browserInfo
               ? {
-                  open: !!browserInfo.open,
+                  open: browserOpen,
                   url: browserInfo.url,
                   title: browserInfo.title,
                   takeover: !!browserInfo.takeover,

@@ -52,6 +52,7 @@ import {
   BookOpen,
   Upload,
   FileText,
+  Terminal,
 } from "lucide-react";
 import { useAppStore, type StageTab } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
@@ -60,6 +61,7 @@ import { RunTraceWaterfall } from "./stage/RunTraceWaterfall";
 import { TimeTravelReplayPanel } from "./stage/TimeTravelReplayPanel";
 import { GenerativeWidgetHost, parseGenerativeWidget } from "./stage/GenerativeWidgetHost";
 import { BrowserStageTab } from "./stage/BrowserStageTab";
+import { TerminalStageTab } from "./stage/TerminalStageTab";
 import {
   ArtifactPreview,
   canVisualPreview,
@@ -77,6 +79,7 @@ import type { RawInspectorEvent } from "../lib/timelineBuilder";
 const TABS: Array<{ id: StageTab; label: string; tooltip: string; Icon: React.ComponentType<{ className?: string }> }> = [
   { id: "diffs", label: "Diff", tooltip: "代码 Diff 审阅与回滚", Icon: FileDiff },
   { id: "browser", label: "浏览器", tooltip: "Bot 专属活体浏览器", Icon: Globe },
+  { id: "terminal", label: "终端", tooltip: "Coding CLI / Shell PTY 实时终端接管", Icon: Terminal },
   { id: "artifact", label: "画布", tooltip: "实时交互预览与编辑画布", Icon: Code2 },
   { id: "timeline", label: "时间轴", tooltip: "执行轨迹瀑布流与安全审计", Icon: History },
 ];
@@ -1347,7 +1350,7 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
           })}
         </div>
         <div className="flex shrink-0 items-center gap-0.5 titlebar-no-drag">
-          {!standalone && stageTab !== "browser" && (
+          {!standalone && stageTab !== "browser" && stageTab !== "terminal" && (
             <button
               type="button"
               onClick={() =>
@@ -1706,6 +1709,8 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
 
       {/* Tab 2: 活体浏览器 */}
       {stageTab === "browser" && <BrowserStageTab />}
+
+      {stageTab === "terminal" && <TerminalStageTab />}
 
       {/* Tab 3: Artifact 实时预览与编辑画布（打通代码块 + 落盘文件 + 截图） */}
       {stageTab === "artifact" && (

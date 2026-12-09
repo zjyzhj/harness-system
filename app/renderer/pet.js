@@ -1443,7 +1443,15 @@ async function init() {
     petEl.classList.remove("drop-over");
     const files = Array.from(e.dataTransfer?.files || []);
     if (!files.length) return;
-    const paths = files.map((f) => f.path || f.name).filter(Boolean);
+    const paths = files
+      .map((f) => {
+        try {
+          return api.files?.pathOf?.(f) || f.path || f.name;
+        } catch {
+          return f.path || f.name;
+        }
+      })
+      .filter(Boolean);
     playFx({ overlay: "spark", color: "#34a862", label: "收到文件!", durationMs: 1400 });
     bounce();
     openQuickChat();

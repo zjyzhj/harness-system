@@ -30,6 +30,7 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
   const botStatuses = useAppStore((s) => s.botStatuses);
   const consents = useAppStore((s) => s.consents);
   const b2bRelays = useAppStore((s) => s.b2bRelays);
+  const missionDispatch = useAppStore((s) => s.missionDispatch);
   const soundEnabled = useAppStore((s) => s.soundEnabled);
   const selectBot = useAppStore((s) => s.selectBot);
   const sendMessage = useAppStore((s) => s.sendMessage);
@@ -69,10 +70,14 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
   };
 
   return (
-    <div className="holo-dot-grid relative flex-1 overflow-y-auto overflow-x-hidden pb-32">
-      {/* 顶部控制条 */}
-      <div className="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 px-6 pt-5">
-        <div className="specular-card flex items-center gap-3 rounded-2xl px-4 py-2.5">
+    <div
+      className={`holo-dot-grid relative flex-1 overflow-y-auto overflow-x-hidden ${
+        missionDispatch ? "pb-80" : "pb-36"
+      }`}
+    >
+      {/* 顶部控制条（独立磨砂顶栏，滚动时下方舱室从底边穿过，不与按钮重叠遮挡） */}
+      <div className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/88 px-6 py-3 backdrop-blur-xl">
+        <div className="flex items-center gap-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-500/15 text-[var(--holo-cyan)] ring-1 ring-sky-400/30">
             <Building2 className="h-4 w-4" />
           </div>
@@ -117,13 +122,13 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
         </div>
       </div>
 
-      {/* 2.5D 建筑空间舞台 */}
-      <div className="relative mx-auto max-w-6xl px-8 pt-7" style={{ perspective: "1500px" }}>
+      {/* 2.5D 建筑空间舞台（扁平透视合成，避免 preserve-3d + backdrop-blur 导致的 3D 命中测试失效） */}
+      <div className="relative mx-auto max-w-6xl px-8 pt-6" style={{ perspective: "2000px" }}>
         <div
           className="relative grid grid-cols-1 gap-7 transition-transform duration-500 ease-out lg:grid-cols-12"
           style={{
-            transform: tilt ? "rotateX(10deg) rotateY(-3.5deg)" : "none",
-            transformStyle: "preserve-3d",
+            transform: tilt ? "rotateX(4deg) rotateY(-1.5deg)" : "none",
+            transformOrigin: "50% 0%",
           }}
         >
           {/* 地板发光 PCB 光纤总线（把左侧玻璃实验室与右侧算力反应堆/全渠道网关连通） */}
@@ -190,7 +195,7 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
                   }}
                   onDragLeave={() => setDropRoomId((cur) => (cur === room.id ? null : cur))}
                   onDrop={(e) => void handleRoomDrop(e, room.name, leadId)}
-                  className={`iso-glass-slab relative overflow-hidden rounded-[30px] border bg-gradient-to-br bg-[var(--bg-surface)]/80 p-5 backdrop-blur-2xl transition-all duration-300 hover:-translate-y-1 ${accent.border} ${accent.glow} ${
+                  className={`iso-glass-slab relative overflow-hidden rounded-[30px] border bg-gradient-to-br bg-[var(--bg-surface)]/80 p-5 backdrop-blur-2xl transition-colors duration-300 ${accent.border} ${accent.glow} ${
                     isDrop ? "scale-[1.01] ring-2 ring-sky-400" : ""
                   }`}
                 >
@@ -248,14 +253,19 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
                       const pulse = resolveLivingPulse(bot.id, botStatuses, consents, b2bRelays);
                       const screen = fleetScreens[bot.id];
                       const botConsent = consents.find((c) => c.botId === bot.id);
+                      const hasIntervention = Boolean(botConsent || screen?.takeover);
                       return (
                         <div
                           key={bot.id}
-                          onClick={() => {
+                          data-no-lift={hasIntervention ? "true" : undefined}
+                          onClick={(e) => {
+                            if ((e.target as HTMLElement | null)?.closest("[data-canvas-interactive='true']")) return;
                             playSound("tick", soundEnabled);
                             void selectBot(bot.id);
                           }}
-                          className="specular-card group cursor-pointer rounded-2xl p-3"
+                          className={`specular-card group cursor-pointer rounded-2xl p-3 ${
+                            hasIntervention ? "border-amber-500/45" : ""
+                          }`}
                         >
                           <div className="flex items-center gap-2.5">
                             <BotEmblem bot={bot} size="sm" pulse={pulse} />
@@ -363,7 +373,12 @@ export function IsometricGlassStudio({ externalNodes }: IsometricGlassStudioProp
                   <button
                     key={ch.id}
                     type="button"
-                    onClick={() => setSpace("capabilities", "mcp")}
+                    onClick={() =>
+                      setSpace(
+                        /飞书|discord|slack|群聊|渠道/i.test(ch.label) ? "automation" : "capabilities",
+                        /飞书|discord|slack|群聊|渠道/i.test(ch.label) ? "channels" : "mcp",
+                      )
+                    }
                     className="flex w-full cursor-pointer items-center justify-between rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-3 py-2.5 text-left transition-colors hover:border-[var(--accent)]"
                   >
                     <div className="min-w-0">

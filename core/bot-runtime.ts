@@ -188,6 +188,7 @@ export class BotRuntime {
       }
     }
     const userContent: string | ContentBlock[] = input.content ?? text;
+    this.deps.browserPresence?.clearTakeover?.(bot.id);
     const rawOnBlock = opts.onBlock;
     const liveKey = this.openLive(bot.id, sessionId, input.from, userContent, !!opts.skipUserRecord);
     opts = { ...opts, skipUserRecord: true, onBlock: (b) => { rawOnBlock(b); this.absorbLive(liveKey, b); } };
@@ -981,7 +982,13 @@ export class BotRuntime {
         return { output: `❌ 隐私飞行模式（Air-Gap）已开启，已拦截外部 MCP 工具调用（${t.tool}）。` };
       }
     }
-    if (activeGov?.dryRunMode && !turn.bypassDryRun && /^(?:fs\.write|fs\.edit|fs\.delete|fs\.move|shell\.exec|bash\.run|cli\.agent|desktop\.(?:click|type|key))/.test(t.tool)) {
+    if (
+      activeGov?.dryRunMode &&
+      !turn.bypassDryRun &&
+      /^(?:fs\.(?:write|edit|delete|move|mkdir)|shell\.exec|bash\.run|cli\.(?:agent|term)|term\.(?:open|write|keys)|sys\.purge|webhook\.post|apple\.|mcp:|desktop\.(?:click|type|key))/.test(
+        t.tool,
+      )
+    ) {
       if (this.deps.dryRunStage) {
         const staged = this.deps.dryRunStage.stage({
           sessionId: sessionId || turn.sessionId || "default",
@@ -1309,8 +1316,9 @@ export class BotRuntime {
     R.register("browser.open", "打开这个 bot 的内部浏览器面板（登录态按 bot 隔离）。参数: url?", (ctx) => this.browserTool(ctx.bot, "open", ctx.args, turn(ctx)));
     R.register("browser.goto", "在 bot 浏览器里打开网址。参数: url", (ctx) => this.browserTool(ctx.bot, "goto", ctx.args, turn(ctx)));
     R.register("browser.snapshot", "看当前页可交互元素（穿透 Shadow DOM 与同源 iframe，带 e1/e2… ref，供 click/type/hover/select）；密码框 value 已脱敏", (ctx) => this.browserTool(ctx.bot, "snapshot", ctx.args, turn(ctx)));
-    R.register("browser.click", "真实点击页面元素或坐标。参数: ref（来自 snapshot）| selector | (x, y), doubleClick?", (ctx) => this.browserTool(ctx.bot, "click", ctx.args, turn(ctx)));
-    R.register("browser.type", "往输入框打字。参数: text, ref|selector, submit?；已批准时可用 {{secret:名字}}", (ctx) => this.browserTool(ctx.bot, "type", ctx.args, turn(ctx)));
+    R.register("browser.click", "真实点击页面元素或坐标（支持左键/右键/双击）。参数: ref（来自 snapshot）| selector | (x, y), doubleClick?, button?（left|right|middle）", (ctx) => this.browserTool(ctx.bot, "click", ctx.args, turn(ctx)));
+    R.register("browser.drag", "在网页内拖拽元素或滑块/看板卡片。参数: fromRef|fromSelector|(fromX,fromY), toRef|toSelector|(toX,toY), steps?", (ctx) => this.browserTool(ctx.bot, "drag", ctx.args, turn(ctx)));
+    R.register("browser.type", "往输入框或富文本编辑器打字（支持 React 受控框与 Notion/飞书等富文本）。参数: text, ref|selector, clear?（默认 true）, submit?；已批准时可用 {{secret:名字}}", (ctx) => this.browserTool(ctx.bot, "type", ctx.args, turn(ctx)));
     R.register("browser.hover", "鼠标悬停在页面元素上（展开下拉菜单/Tooltip）。参数: ref|selector", (ctx) => this.browserTool(ctx.bot, "hover", ctx.args, turn(ctx)));
     R.register("browser.select", "选择原生下拉框 <select> 选项。参数: ref|selector, value? | label?", (ctx) => this.browserTool(ctx.bot, "select", ctx.args, turn(ctx)));
     R.register("browser.scroll", "滚动页面或指定容器。参数: direction?（down/up/top/bottom）, amount?, ref?, selector?", (ctx) => this.browserTool(ctx.bot, "scroll", ctx.args, turn(ctx)));
@@ -1320,7 +1328,8 @@ export class BotRuntime {
     R.register("browser.takeover", "验证码/SSO/passkey 时请用户接管浏览器。参数: reason?", (ctx) => this.browserTool(ctx.bot, "takeover", ctx.args, turn(ctx)));
     R.register("browser.keys", "送按键或组合快捷键（支持 Cmd+A / Ctrl+C / Shift+Enter / Tab / Escape 等）。参数: keys", (ctx) => this.browserTool(ctx.bot, "keys", ctx.args, turn(ctx)));
     R.register("browser.read", "智能提取当前页主干正文（自动滤除导航/页脚噪声）、滚动进度与关键链接", (ctx) => this.browserTool(ctx.bot, "read", ctx.args, turn(ctx)));
-    R.register("browser.screenshot", "截取当前网页可视画面（图片回传，适合视觉理解与坐标点击）", (ctx) => this.browserTool(ctx.bot, "screenshot", ctx.args, turn(ctx)));
+    R.register("browser.screenshot", "截取当前网页可视画面（传 annotate:true 可在图上叠加 [e1]/[e2] 视觉编号框，看图即可精准点击）", (ctx) => this.browserTool(ctx.bot, "screenshot", ctx.args, turn(ctx)));
+    R.register("browser.pdf", "将当前网页完整导出为本地 PDF 文件。参数: filename?, landscape?", (ctx) => this.browserTool(ctx.bot, "pdf", ctx.args, turn(ctx)));
     R.register("browser.back", "浏览器后退一页", (ctx) => this.browserTool(ctx.bot, "back", ctx.args, turn(ctx)));
     R.register("browser.forward", "浏览器前进一页", (ctx) => this.browserTool(ctx.bot, "forward", ctx.args, turn(ctx)));
     R.register("browser.reload", "刷新当前网页", (ctx) => this.browserTool(ctx.bot, "reload", ctx.args, turn(ctx)));
@@ -1331,7 +1340,7 @@ export class BotRuntime {
     R.register("browser.upload", "向页面文件上传框 <input type=file> 注入真实本地文件。参数: files（路径数组或单路径）, ref?, selector?", (ctx) => this.browserTool(ctx.bot, "upload", ctx.args, turn(ctx)));
     R.register("browser.downloads", "查看该 bot 浏览器最近的网页下载记录与本地保存路径", (ctx) => this.browserTool(ctx.bot, "downloads", ctx.args, turn(ctx)));
     R.register("browser.console", "读取当前标签页控制台日志与未捕获前端异常（排查前端 Bug）。参数: level?（all/error/warn）, limit?, clear?", (ctx) => this.browserTool(ctx.bot, "console", ctx.args, turn(ctx)));
-    R.register("browser.network", "读取当前标签页网络请求与 4xx/5xx/失败记录（排查接口 Bug）。参数: failedOnly?, filter?, limit?, clear?", (ctx) => this.browserTool(ctx.bot, "network", ctx.args, turn(ctx)));
+    R.register("browser.network", "读取当前标签页网络请求、4xx/5xx 记录与接口响应正文（传 includeBody:true 可查看 JSON/文本响应）。参数: failedOnly?, filter?, includeBody?, limit?, clear?", (ctx) => this.browserTool(ctx.bot, "network", ctx.args, turn(ctx)));
     R.register("browser.clearSession", "清除当前 bot 浏览器的 Cookie 与本地存储（重新登录时用）", (ctx) => this.browserTool(ctx.bot, "clearSession", ctx.args, turn(ctx)));
     R.register("browser.stop", "关掉浏览器面板（登录态仍保留）", (ctx) => this.browserTool(ctx.bot, "stop", ctx.args, turn(ctx)));
     R.register("vault.login.list", "列出保险库登录项（无密码）。无参数", () => {
@@ -1379,6 +1388,14 @@ export class BotRuntime {
       builtin("webhook.add", "登记一个出站 Webhook（写入 Connect，立刻可用 webhook.post）。参数: name, url（http/https）, note?, headers?（对象；Token 写 {{secret:名字}}，勿塞明文密钥）。禁止用 bash 改 connectors.json。");
       builtin("webhook.remove", "移除已登记的出站 Webhook。参数: name 或 id");
       builtin("webhook.post", "把 JSON 结果 POST 到已登记的出站 Webhook。参数: to（名称或 id）, body?（对象，默认 {}）");
+    }
+    if (process.platform === "darwin" && this.deps.executor) {
+      builtin("macos.notes", "读写 macOS 备忘录（Apple Notes）。参数: action(list|search|create), query?, title?, body?, folder?");
+      builtin("macos.reminders", "读写 macOS 提醒事项（Reminders）。参数: action(list|create|complete), title?, list?, due?");
+      builtin("macos.calendar", "读写 macOS 日历（Calendar）。参数: action(list|create), days?, title?, start?, end?, calendar?");
+      builtin("macos.shortcuts", "列出或运行 macOS 快捷指令（Shortcuts）。参数: action(list|run), name?, input?");
+      builtin("macos.mail", "查阅或草拟 macOS 邮件（Mail）。参数: action(list|search|draft), query?, to?, subject?, body?");
+      builtin("macos.spotlight", "用 macOS 聚焦索引（Spotlight / mdfind）高速检索本机文件。参数: action(search), query, dir?, limit?");
     }
     R.registerPrefix("mcp:", "调用已连接的 MCP 工具 mcp:<server>/<tool>", async (ctx) => {
       if (!this.deps.mcp) return { output: "MCP 未启用" };
@@ -2433,8 +2450,19 @@ export class BotRuntime {
         this.inflightAsks.delete(askKey);
       }
     }
-    if (["fs.read", "fs.write", "fs.edit", "fs.list", "fs.glob", "fs.search", "fs.mkdir", "fs.delete", "bash.run", "web.fetch", "notify"].includes(t.tool)) {
+    if ([
+      "fs.read", "fs.write", "fs.edit", "fs.list", "fs.glob", "fs.search", "fs.mkdir", "fs.delete",
+      "bash.run", "web.fetch", "notify",
+      "macos.notes", "macos.reminders", "macos.calendar", "macos.shortcuts", "macos.mail", "macos.spotlight",
+    ].includes(t.tool)) {
       if (!this.deps.executor) return { output: `工具 ${t.tool} 未启用（executor 未注入）` };
+      if (t.tool.startsWith("macos.")) {
+        const modId = t.tool.replace(".", "_");
+        const enabledMods = (this.deps.store.readConfig() as Record<string, unknown> | undefined)?.macosNativeModules;
+        if (Array.isArray(enabledMods) && !enabledMods.includes(modId)) {
+          return { output: `❌ 原生能力 ${t.tool} 当前已停用，请在「能力中心 → macOS 原生集成」中启用后再试。` };
+        }
+      }
       if (t.tool === "notify" && this.deps.consent) {
         if (this.deps.consent.commandRule(bot.id, "notify") === "deny") {
           return { output: "❌ 系统通知已被权限规则禁止" };
@@ -2552,7 +2580,8 @@ export class BotRuntime {
       const q = String(args.query ?? args.q ?? "").trim();
       if (!q) return { output: "❌ kb.search 需要 query" };
       const lim = Math.min(Math.max(Number(args.limit ?? 6) || 6, 1), 12);
-      const hits = this.deps.knowledgeBase.search(q, { limit: lim });
+      const sessProject = sessionId ? this.deps.store.getSession(sessionId)?.projectId : undefined;
+      const hits = this.deps.knowledgeBase.search(q, { limit: lim, projectId: sessProject });
       return { output: this.deps.knowledgeBase.formatHitsForPrompt(hits) };
     }
     if (t.tool === "recall" || t.tool === "memory.search") {
@@ -3008,12 +3037,30 @@ export class BotRuntime {
     if (action === "click") {
       const x = args.x != null && args.x !== "" ? Number(args.x) : undefined;
       const y = args.y != null && args.y !== "" ? Number(args.y) : undefined;
+      const rawBtn = String(args.button ?? (args.rightClick ? "right" : "left")).toLowerCase();
+      const button = (rawBtn === "right" || rawBtn === "middle" ? rawBtn : "left") as "left" | "right" | "middle";
       const r = await presence.click(bot.id, {
         ref: typeof args.ref === "string" ? args.ref : undefined,
         selector: typeof args.selector === "string" ? args.selector : undefined,
         x: x != null && Number.isFinite(x) ? x : undefined,
         y: y != null && Number.isFinite(y) ? y : undefined,
         doubleClick: args.doubleClick === true || args.doubleClick === "true",
+        button,
+      });
+      return { output: r.ok ? r.output : `❌ ${r.error}` };
+    }
+    if (action === "drag") {
+      const num = (v: unknown) => (v != null && v !== "" && Number.isFinite(Number(v)) ? Number(v) : undefined);
+      const r = await presence.drag(bot.id, {
+        fromRef: typeof args.fromRef === "string" ? args.fromRef : undefined,
+        fromSelector: typeof args.fromSelector === "string" ? args.fromSelector : undefined,
+        fromX: num(args.fromX),
+        fromY: num(args.fromY),
+        toRef: typeof args.toRef === "string" ? args.toRef : undefined,
+        toSelector: typeof args.toSelector === "string" ? args.toSelector : undefined,
+        toX: num(args.toX),
+        toY: num(args.toY),
+        steps: num(args.steps),
       });
       return { output: r.ok ? r.output : `❌ ${r.error}` };
     }
@@ -3099,6 +3146,21 @@ export class BotRuntime {
           : typeof args.path === "string"
             ? [args.path]
             : [];
+      if (!rawFiles.length) return { output: "browser.upload 需要至少一个本地文件路径 files" };
+      // 安全边界：向外部网页上传本机文件必须经过权限中心确认，防止恶意网页通过 Prompt 注入窃取本机私密文件
+      if (this.deps.consent) {
+        const curUrl = presence.snapshot(bot.id)?.url || "当前网页";
+        const gate = await this.deps.consent.request(
+          bot.id,
+          "fs",
+          `将本机文件上传至外部网页（${curUrl}）：\n${rawFiles.join("\n")}`,
+          { unattended: !!turn.unattended, tool: "browser.upload", args, requiresStrongConsent: true },
+        );
+        if (!gate.granted) {
+          this.deps.audit?.append({ botId: bot.id, cap: "fs", action: "browser.upload", args: rawFiles.join(", ").slice(0, 200), granted: false });
+          return { output: "❌ 用户拒绝将该本机文件上传至网页" };
+        }
+      }
       const r = await presence.upload(bot.id, {
         ref: typeof args.ref === "string" ? args.ref : undefined,
         selector: typeof args.selector === "string" ? args.selector : undefined,
@@ -3124,6 +3186,7 @@ export class BotRuntime {
       const r = await presence.networkLogs(bot.id, {
         failedOnly: args.failedOnly === true || args.failedOnly === "true",
         filter: typeof args.filter === "string" ? args.filter : undefined,
+        includeBody: args.includeBody === true || args.includeBody === "true",
         limit: args.limit != null ? Number(args.limit) : undefined,
         clear: args.clear === true || args.clear === "true",
       });
@@ -3136,10 +3199,12 @@ export class BotRuntime {
     if (action === "type") {
       const text = String(args.text ?? args.data ?? "");
       if (!text) return { output: "browser.type 需要 text" };
+      const clear = args.clear === undefined ? true : !(args.clear === false || args.clear === "false");
       const r = await presence.type(bot.id, {
         text,
         ref: typeof args.ref === "string" ? args.ref : undefined,
         selector: typeof args.selector === "string" ? args.selector : undefined,
+        clear,
         submit: args.submit === true || args.submit === "true",
       });
       const redacted = text.includes("{{secret:") || /password|secret|token/i.test(String(args.ref ?? args.selector ?? ""));
@@ -3191,6 +3256,7 @@ export class BotRuntime {
     if (action === "takeover") {
       const reason = String(args.reason ?? args.why ?? "需要你完成验证码 / SSO / passkey 等敏感步骤").trim();
       const id = `takeover-${Date.now().toString(36)}`;
+      presence.setTakeover(bot.id, reason);
       return {
         output: `请用户接管浏览器：${reason}。完成后点「我做完了，继续」。`,
         blocks: [{ type: "takeover", id, botId: bot.id, reason }],
@@ -3204,12 +3270,20 @@ export class BotRuntime {
       return { output: r.ok ? r.output : `❌ ${r.error}` };
     }
     if (action === "screenshot") {
-      const r = await presence.screenshot(bot.id);
+      const annotate = args.annotate === true || args.annotate === "true";
+      const r = await presence.screenshot(bot.id, { annotate });
       if (!r.ok) return { output: `❌ ${r.error}` };
       return {
         output: r.output,
         blocks: [{ type: "image", dataUrl: r.dataUrl, alt: r.title || r.url }],
       };
+    }
+    if (action === "pdf") {
+      const r = await presence.pdf(bot.id, {
+        filename: typeof args.filename === "string" ? args.filename : undefined,
+        landscape: args.landscape === true || args.landscape === "true",
+      });
+      return { output: r.ok ? r.output : `❌ ${r.error}` };
     }
     return { output: "browser 支持 open / goto / snapshot / click / type / fillLogin / takeover / keys / read / screenshot / stop" };
   }

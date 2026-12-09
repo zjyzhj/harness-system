@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "ele
 const api = {
   skins: {
     list: () => ipcRenderer.invoke("skins:list"),
+    download: (input: { id: string; name: string; url: string; rows?: number; cols?: number }) => ipcRenderer.invoke("skins:download", input),
     setMeta: (id: string, meta: { cellW: number; cellH: number }) => ipcRenderer.invoke("skins:setMeta", id, meta),
     recommended: () => ipcRenderer.invoke("skins:recommended"),
     catalog: (query: string) => ipcRenderer.invoke("skins:catalog", query),
@@ -15,7 +16,7 @@ const api = {
     create: (text: string, opts?: { name?: string; role?: string; persona?: string; systemPrompt?: string; avatar?: { shape: string; color: string } }) => ipcRenderer.invoke("bots:create", text, opts),
     remove: (id: string) => ipcRenderer.invoke("bots:delete", id),
     update: (id: string, patch: {
-      name?: string; role?: string; persona?: string; providerId?: string; isMaster?: boolean; order?: number;
+      name?: string; role?: string; persona?: string; providerId?: string; model?: string; isMaster?: boolean; order?: number;
       pinned?: boolean; hidden?: boolean; section?: string | null; disabledSkills?: string[] | null;
       avatar?: { shape: string; color: string }; reasoning?: string; agentCwd?: string | null; dropAgentCwd?: string | null;
       agentCli?: string | null; agentResume?: "auto" | "always" | "once" | null;
@@ -137,8 +138,13 @@ const api = {
     consoleLogs: (botId: string, opts?: any) => ipcRenderer.invoke("browser:console", botId, opts),
     networkLogs: (botId: string, opts?: any) => ipcRenderer.invoke("browser:network", botId, opts),
     downloads: (botId: string) => ipcRenderer.invoke("browser:downloads", botId),
-    screenshot: (botId: string) => ipcRenderer.invoke("browser:screenshot", botId),
+    screenshot: (botId: string, opts?: { annotate?: boolean }) => ipcRenderer.invoke("browser:screenshot", botId, opts),
+    pdf: (botId: string, opts?: { filename?: string; landscape?: boolean }) => ipcRenderer.invoke("browser:pdf", botId, opts),
     clearSession: (botId: string) => ipcRenderer.invoke("browser:clearSession", botId),
+    cdpStatus: () => ipcRenderer.invoke("browser:cdpStatus"),
+    cdpConnect: (opts?: { port?: number; launch?: boolean; browser?: "chrome" | "edge" | "brave" | "arc"; url?: string }) =>
+      ipcRenderer.invoke("browser:cdpConnect", opts),
+    cdpDisconnect: () => ipcRenderer.invoke("browser:cdpDisconnect"),
     openExternal: (url: string) => ipcRenderer.invoke("browser:openExternal", url),
   },
   audit: {
@@ -333,6 +339,8 @@ const api = {
     list: () => ipcRenderer.invoke("pair:list"),
     create: (label?: string) => ipcRenderer.invoke("pair:create", label),
     revoke: (id: string) => ipcRenderer.invoke("pair:revoke", id),
+    pruneRevoked: () => ipcRenderer.invoke("pair:pruneRevoked"),
+    ensureServer: () => ipcRenderer.invoke("pair:ensureServer"),
     status: () => ipcRenderer.invoke("pair:status"),
   },
   sections: {
@@ -415,11 +423,20 @@ const api = {
     removeWebhook: (id: string) => ipcRenderer.invoke("connectors:removeWebhook", id),
   },
   voice: {
-    config: (cfg?: { baseUrl: string; apiKey: string; model: string }) => ipcRenderer.invoke("voice:config", cfg),
-    ttsConfig: (cfg?: { baseUrl: string; apiKey: string; model: string; voice: string }) => ipcRenderer.invoke("voice:ttsConfig", cfg),
-    synthesize: (text: string) => ipcRenderer.invoke("voice:synthesize", text) as Promise<{ ok: boolean; dataUrl?: string; fallback?: boolean; error?: string }>,
-    micAccess: () => ipcRenderer.invoke("voice:micAccess"),
-    transcribe: (audio: ArrayBuffer, mime: string) => ipcRenderer.invoke("voice:transcribe", audio, mime),
+    status: () => ipcRenderer.invoke("voice:status") as Promise<{
+      localWhisperCached: boolean;
+      macosSayAvailable: boolean;
+      sttMode: "local" | "api";
+      ttsMode: "local" | "api";
+      activeSttEngine: string;
+      activeTtsEngine: string;
+    }>,
+    config: (cfg?: { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string }) => ipcRenderer.invoke("voice:config", cfg),
+    ttsConfig: (cfg?: { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string; voice?: string; localVoice?: string; localRate?: number }) =>
+      ipcRenderer.invoke("voice:ttsConfig", cfg),
+    synthesize: (text: string) => ipcRenderer.invoke("voice:synthesize", text) as Promise<{ ok: boolean; dataUrl?: string; engine?: string; fallback?: boolean; error?: string }>,
+    micAccess: () => ipcRenderer.invoke("voice:micAccess") as Promise<boolean>,
+    transcribe: (audio: ArrayBuffer, mime: string) => ipcRenderer.invoke("voice:transcribe", audio, mime) as Promise<string>,
     pickAudio: () => ipcRenderer.invoke("voice:pickAudio") as Promise<string | null>,
     transcribeFile: (filePath: string) => ipcRenderer.invoke("voice:transcribeFile", filePath) as Promise<{ ok: boolean; text: string; fileName: string; engine: string }>,
   },
@@ -563,6 +580,7 @@ const api = {
     get: () => ipcRenderer.invoke("embedding:get"),
     set: (value: unknown) => ipcRenderer.invoke("embedding:set", value),
     status: () => ipcRenderer.invoke("embedding:status"),
+    syncNow: () => ipcRenderer.invoke("embedding:syncNow"),
   },
   config: {
     get: (key: string) => ipcRenderer.invoke("config:get", key),

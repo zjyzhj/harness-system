@@ -9,7 +9,44 @@ import { completeCli, detectCli, type CliName } from "./adapters/cli";
  * 提供 complete() 统一入口（cli 失败自动降级到同 provider 的 api 配置）。
  */
 export class ProviderCenter {
+  private outboundScrubber?: (text: string) => string;
   constructor(private store: Store) {}
+
+  /** 注入出站 DLP 脱敏函数（对所有发往非本机云端模型的系统/用户/历史文本自动清洗） */
+  setOutboundScrubber(fn: (text: string) => string) {
+    this.outboundScrubber = fn;
+  }
+
+  private isLocalEndpoint(p: Provider): boolean {
+    if (p.kind === "cli" && !p.baseUrl) return true;
+    const url = (p.baseUrl || "").toLowerCase();
+    return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/.test(url);
+  }
+
+  private scrubContent<T extends string | import("./types").ContentBlock[] | undefined>(content: T): T {
+    if (!this.outboundScrubber || content === undefined) return content;
+    if (typeof content === "string") return this.outboundScrubber(content) as T;
+    if (Array.isArray(content)) {
+      return content.map((b) =>
+        b.type === "text" && typeof b.text === "string"
+          ? { ...b, text: this.outboundScrubber!(b.text) }
+          : b,
+      ) as T;
+    }
+    return content;
+  }
+
+  private scrubRequest<T extends CompletionRequest>(p: Provider, req: T): T {
+    if (!this.outboundScrubber || this.isLocalEndpoint(p)) return req;
+    return {
+      ...req,
+      system: typeof req.system === "string" ? this.outboundScrubber(req.system) : req.system,
+      user: this.scrubContent(req.user),
+      history: Array.isArray(req.history)
+        ? req.history.map((m) => ({ ...m, content: this.scrubContent(m.content) }))
+        : req.history,
+    };
+  }
 
   addProvider(input: {
     kind: "openai-compat" | "cli";
@@ -85,43 +122,45 @@ export class ProviderCenter {
   }
 
   async streamComplete(p: Provider, req: CompletionRequest & { _onChunk: (b: import("./types").ContentBlock) => void }): Promise<CompletionResult> {
+    const safeReq = this.scrubRequest(p, req);
     if (p.kind === "cli" && !p.baseUrl) {
       const r = await completeCli(
         p,
-        contentText(req.user ?? ""),
-        req.system,
-        req.history,
-        (t) => req._onChunk({ type: "text", text: t }),
-        req.signal,
-        (t) => req._onChunk({ type: "thinking", text: t }),
+        contentText(safeReq.user ?? ""),
+        safeReq.system,
+        safeReq.history,
+        (t) => safeReq._onChunk({ type: "text", text: t }),
+        safeReq.signal,
+        (t) => safeReq._onChunk({ type: "thinking", text: t }),
       );
       return { text: r, content: [{ type: "text", text: r }] };
     }
     if (p.kind === "openai-compat") {
-      return completeOpenAICompat(p, { ...req, stream: true });
+      return completeOpenAICompat(p, { ...safeReq, stream: true });
     }
     try {
-      return await completeOpenAICompat({ ...p, kind: "openai-compat" }, { ...req, stream: true });
+      return await completeOpenAICompat({ ...p, kind: "openai-compat" }, { ...safeReq, stream: true });
     } catch (e) {
-      if (req.signal?.aborted) throw e;
-      const r = await completeCli(p, contentText(req.user ?? ""), req.system, req.history, undefined, req.signal);
-      req._onChunk({ type: "text", text: r });
+      if (safeReq.signal?.aborted) throw e;
+      const r = await completeCli(p, contentText(safeReq.user ?? ""), safeReq.system, safeReq.history, undefined, safeReq.signal);
+      safeReq._onChunk({ type: "text", text: r });
       return { text: r, content: [{ type: "text", text: r }] };
     }
   }
 
   async complete(p: Provider, req: CompletionRequest): Promise<CompletionResult> {
+    const safeReq = this.scrubRequest(p, req);
     if (p.kind === "openai-compat") {
-      return completeOpenAICompat(p, req);
+      return completeOpenAICompat(p, safeReq);
     }
     // CLI 适配；失败则降级到同 provider 的 API 配置（若有 baseUrl/apiKey）
     try {
-      const text = await completeCli(p, contentText(req.user ?? ""), req.system, req.history, undefined, req.signal);
+      const text = await completeCli(p, contentText(safeReq.user ?? ""), safeReq.system, safeReq.history, undefined, safeReq.signal);
       return { text };
     } catch (e) {
-      if (p.baseUrl && p.apiKey && !req.signal?.aborted) {
+      if (p.baseUrl && p.apiKey && !safeReq.signal?.aborted) {
         const fallback: Provider = { ...p, kind: "openai-compat" };
-        return completeOpenAICompat(fallback, req);
+        return completeOpenAICompat(fallback, safeReq);
       }
       throw e;
     }

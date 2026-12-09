@@ -221,15 +221,17 @@ export function registerIntegrationsAndPipelinesIpc(deps: IntegrationsPipelinesD
         store.listBots().find((b) => b.isMaster) ??
         store.listBots()[0];
       if (!bot) throw new Error("本机尚未配置可用的智能体");
-      const sessionId = `pipe-${pipelineId}-${bot.id}`;
-      store.ensureSession(sessionId, bot.id, `流水线 · ${pipelineName}`);
+      // 每次流水线步骤使用独立隔离的 sessionId，避免跨次触发、并发触发或同 Bot 多步骤互相污染上下文
+      const runSuffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const sessionId = `pipe-${pipelineId}-${step.id || bot.id}-${runSuffix}`;
+      store.ensureSession(sessionId, bot.id, `流水线 · ${pipelineName} · ${step.title || step.id || bot.name}`);
       const r = await runtime.handleStream(
         {
           bot,
           from: "user",
           text: prompt,
           sessionId,
-          history: store.listMessages(sessionId).filter((m) => m.kind !== "event").slice(-20),
+          history: [],
         },
         { onBlock: () => {}, unattended: true },
       );

@@ -228,8 +228,10 @@ function SectionModels() {
     }
   };
 
+  const [editingKind, setEditingKind] = useState<string>("openai-compat");
   const resetForm = () => {
     setEditingId(null);
+    setEditingKind("openai-compat");
     setName("");
     setBaseUrl("https://api.openai.com/v1");
     setApiKey("");
@@ -238,8 +240,9 @@ function SectionModels() {
 
   const startEdit = (p: ProviderRow) => {
     setEditingId(p.id);
+    setEditingKind(p.kind || "openai-compat");
     setName(p.name || "");
-    setBaseUrl(p.baseUrl || "https://api.openai.com/v1");
+    setBaseUrl(p.kind === "cli" ? (p.baseUrl || "") : (p.baseUrl || "https://api.openai.com/v1"));
     setModel(p.model || "");
     setApiKey("");
     setMsg({ tone: "info", text: `正在编辑「${p.name}」（API Key 留空则保持原密钥不变）` });
@@ -249,14 +252,18 @@ function SectionModels() {
     if (!baseUrl.trim() || !model.trim() || testingNew) return;
     setTestingNew(true);
     try {
-      const r = await getBridge()?.providers.testConfig({
+      const r = (await getBridge()?.providers.testConfig({
         kind: "openai-compat",
         name: name.trim() || "测试配置",
         baseUrl: baseUrl.trim(),
         apiKey: apiKey.trim(),
         model: model.trim(),
-      });
-      setMsg(r?.ok ? { tone: "ok", text: "连接测试通过，可放心保存" } : { tone: "err", text: `连接失败：${r?.error || "未知错误"}` });
+      })) as { ok?: boolean; detail?: string; error?: string } | undefined;
+      setMsg(
+        r?.ok
+          ? { tone: "ok", text: r?.detail || "连接测试通过，可放心保存" }
+          : { tone: "err", text: `连接失败：${r?.detail || r?.error || "未知错误"}` },
+      );
     } catch (err) {
       setMsg({ tone: "err", text: formatError(err) });
     } finally {
@@ -269,9 +276,10 @@ function SectionModels() {
     if (!name.trim() || !model.trim()) return;
     try {
       if (editingId) {
+        const cleanUrl = baseUrl.trim();
         await getBridge()?.providers.update(editingId, {
           name: name.trim(),
-          baseUrl: baseUrl.trim(),
+          ...(editingKind === "cli" ? (cleanUrl ? { baseUrl: cleanUrl } : {}) : { baseUrl: cleanUrl }),
           model: model.trim(),
           ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         });
@@ -473,8 +481,14 @@ function SectionModels() {
                   onClick={async () => {
                     setTestingId(p.id);
                     try {
-                      const r = await getBridge()?.providers.test(p.id);
-                      setMsg(r?.ok ? { tone: "ok", text: `${p.name} 连通正常` } : { tone: "err", text: `${p.name} 失败：${r?.error || "未知"}` });
+                      const r = (await getBridge()?.providers.test(p.id)) as
+                        | { ok?: boolean; detail?: string; error?: string }
+                        | undefined;
+                      setMsg(
+                        r?.ok
+                          ? { tone: "ok", text: `${p.name} 连通正常${r?.detail ? `（${r.detail}）` : ""}` }
+                          : { tone: "err", text: `${p.name} 失败：${r?.detail || r?.error || "未知错误"}` },
+                      );
                     } finally {
                       setTestingId(null);
                     }
@@ -514,24 +528,136 @@ function SectionModels() {
 }
 
 function SectionTasks() {
+  const bots = useAppStore((s) => s.bots);
   const pushToast = useAppStore((s) => s.pushToast);
   const setSpace = useAppStore((s) => s.setSpace);
   const notifyStatus = useAppStore((s) => s.notifyStatus);
   const [tasks, setTasks] = useState<RoutineTaskRow[]>([]);
-  const load = async () => setTasks(((await getBridge()?.tasks.list()) as RoutineTaskRow[]) ?? []);
+  const [calendarRev, setCalendarRev] = useState(0);
+  const [showCreate, setShowCreate] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newCron, setNewCron] = useState("0 9 * * *");
+  const [newPrompt, setNewPrompt] = useState("");
+  const [newBotId, setNewBotId] = useState("");
+  const [creating, setCreating] = useState(false);
+
+  const load = async () => {
+    setTasks(((await getBridge()?.tasks.list()) as RoutineTaskRow[]) ?? []);
+    setCalendarRev((n) => n + 1);
+  };
   useEffect(() => { void load(); }, []);
+
+  const handleCreateTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim() || !newPrompt.trim() || creating) return;
+    const targetBotId = newBotId || bots.find((b) => b.isMaster)?.id || bots[0]?.id;
+    if (!targetBotId) {
+      pushToast({ tone: "warn", title: "请先创建至少一个智能体" });
+      return;
+    }
+    setCreating(true);
+    try {
+      await getBridge()?.tasks.create({
+        botId: targetBotId,
+        name: newName.trim(),
+        cron: newCron.trim() || "0 9 * * *",
+        prompt: newPrompt.trim(),
+      });
+      setNewName("");
+      setNewPrompt("");
+      setShowCreate(false);
+      await load();
+      pushToast({ tone: "success", title: "已创建例行定时任务" });
+    } catch (err) {
+      pushToast({ tone: "error", title: "创建失败", detail: formatError(err) });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleCopyWebhook = async (taskId: string) => {
+    try {
+      const r = (await getBridge()?.tasks.ensureWebhook?.(taskId)) as { url?: string; token?: string; error?: string } | undefined;
+      const url = r?.url;
+      if (!url) {
+        pushToast({ tone: "warn", title: r?.error || "请先在「能力中心 → 网关」启动本地入站网关" });
+        return;
+      }
+      await navigator.clipboard?.writeText?.(url);
+      pushToast({ tone: "success", title: "已复制入站 Webhook URL", detail: url });
+    } catch (err) {
+      pushToast({ tone: "error", title: "生成 Webhook 失败", detail: formatError(err) });
+    }
+  };
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-base font-semibold">例行定时任务</h2>
           <p className="mt-0.5 text-xs text-[var(--fg-muted)]">无人值守自动执行并汇报，敏感操作停在批准点。</p>
         </div>
-        <button type="button" onClick={() => void load()} className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs hover:bg-[var(--bg-elevated)]">
-          <RefreshCw className="h-3.5 w-3.5" /> 刷新
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowCreate((v) => !v)}
+            className="btn-apex-primary inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium"
+          >
+            <Plus className="h-3.5 w-3.5" /> 新建例行
+          </button>
+          <button type="button" onClick={() => void load()} className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs hover:bg-[var(--bg-elevated)]">
+            <RefreshCw className="h-3.5 w-3.5" /> 刷新
+          </button>
+        </div>
       </div>
+
+      {showCreate && (
+        <form onSubmit={(e) => void handleCreateTask(e)} className="craft-card space-y-2.5 rounded-2xl p-4 text-xs">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <input
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="任务名称（如：每日代码巡检）"
+              required
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]"
+            />
+            <input
+              value={newCron}
+              onChange={(e) => setNewCron(e.target.value)}
+              placeholder="Cron（如 0 9 * * *）"
+              required
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono outline-none focus:border-[var(--accent)]"
+            />
+            <select
+              value={newBotId}
+              onChange={(e) => setNewBotId(e.target.value)}
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none"
+            >
+              <option value="">默认主控智能体</option>
+              {bots.map((b) => (
+                <option key={b.id} value={b.id}>{b.name}</option>
+              ))}
+            </select>
+          </div>
+          <textarea
+            rows={2}
+            value={newPrompt}
+            onChange={(e) => setNewPrompt(e.target.value)}
+            placeholder="到点后要智能体执行什么指令？"
+            required
+            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)]"
+          />
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setShowCreate(false)} className="cursor-pointer rounded-lg px-3 py-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]">
+              取消
+            </button>
+            <button type="submit" disabled={creating} className="btn-apex-primary cursor-pointer rounded-lg px-3.5 py-1 font-medium disabled:opacity-45">
+              {creating ? "创建中…" : "保存并启用"}
+            </button>
+          </div>
+        </form>
+      )}
+
       {notifyStatus?.state === "blocked" && !notifyStatus.muted && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs">
           <span className="text-[var(--fg-primary)]">
@@ -547,6 +673,7 @@ function SectionTasks() {
         </div>
       )}
       <RoutineCalendar
+        key={calendarRev}
         onRunTask={async (taskId) => {
           await getBridge()?.tasks.runNow(taskId);
           await load();
@@ -560,35 +687,54 @@ function SectionTasks() {
           </div>
           <p className="mt-3 text-xs font-semibold text-[var(--fg-primary)]">让智能体每天按时替你巡检与汇报</p>
           <p className="mt-1 max-w-md text-[11px] leading-relaxed text-[var(--fg-muted)]">
-            在对话里直接说「每天早 9 点帮我巡检 GitHub Issues 并生成日报」，或在任务运行后用 Webhook 接入外部事件触发。
+            点击右上角「新建例行」或在对话里直接说「每天早 9 点帮我巡检 GitHub Issues 并生成日报」。
           </p>
           <button
             type="button"
-            onClick={() => setSpace("chat")}
+            onClick={() => setShowCreate(true)}
             className="mt-4 cursor-pointer rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
           >
-            前往对话一句话创建例行 →
+            立即创建例行任务
           </button>
         </div>
       ) : (
         <div className="space-y-2">
-          {tasks.map((t) => (
+          {tasks.map((t: any) => (
             <div key={t.id} className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-xs">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 font-semibold">
                   <span>{t.name}</span>
-                  <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]">{t.cron || "单次"}</span>
+                  <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]">
+                    {t.kind === "once" ? "单次提醒" : t.cron || "单次"}
+                  </span>
                 </div>
                 <div className="mt-0.5 truncate text-[11px] text-[var(--fg-muted)]">{t.prompt}</div>
               </div>
-              <div className="ml-3 flex items-center gap-1.5">
-                <button type="button" onClick={async () => { await getBridge()?.tasks.update(t.id, { enabled: !t.enabled }); await load(); }} className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ${t.enabled ? "bg-emerald-500/15 text-emerald-600" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
+              <div className="ml-3 flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyWebhook(t.id)}
+                  title="复制该任务的入站 Webhook URL"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)]"
+                >
+                  <Copy className="h-3 w-3" />
+                  Webhook
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await (getBridge()?.tasks.setEnabled?.(t.id, !t.enabled) ??
+                      getBridge()?.tasks.update(t.id, { enabled: !t.enabled }));
+                    await load();
+                  }}
+                  className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-medium ${t.enabled ? "bg-emerald-500/15 text-emerald-600" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}
+                >
                   {t.enabled ? "已启用" : "已暂停"}
                 </button>
-                <button type="button" onClick={async () => { await getBridge()?.tasks.runNow(t.id); await load(); }} title="立即运行" className="rounded-lg border border-[var(--border-subtle)] p-1.5 hover:bg-[var(--bg-elevated)]">
+                <button type="button" onClick={async () => { await getBridge()?.tasks.runNow(t.id); await load(); }} title="立即运行" className="cursor-pointer rounded-lg border border-[var(--border-subtle)] p-1.5 hover:bg-[var(--bg-elevated)]">
                   <Play className="h-3.5 w-3.5" />
                 </button>
-                <button type="button" onClick={async () => { await getBridge()?.tasks.remove(t.id); await load(); }} className="rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10">
+                <button type="button" onClick={async () => { await getBridge()?.tasks.remove(t.id); await load(); }} title="删除任务" className="cursor-pointer rounded-lg p-1.5 text-rose-500 hover:bg-rose-500/10">
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -1252,8 +1398,9 @@ function SectionSimpleList({ kind }: { kind: "memory" | "skills" | "mcp" | "env"
                   <button
                     type="button"
                     onClick={async () => {
-                      const cur = ((await getBridge()?.mcp.servers()) as GenericHubRow[]) ?? [];
-                      await getBridge()?.mcp.saveServers(cur.filter((x) => x.id !== r.id));
+                      const all = ((await (getBridge()?.mcp.serversAll?.() ?? getBridge()?.mcp.servers())) as GenericHubRow[]) ?? [];
+                      const userServers = all.filter((x) => !x.builtin && x.id !== r.id);
+                      await getBridge()?.mcp.saveServers(userServers);
                       await load();
                       pushToast({ tone: "info", title: `已移除 MCP 服务 ${r.name || r.id}` });
                     }}
@@ -1292,8 +1439,12 @@ function SectionSimpleList({ kind }: { kind: "memory" | "skills" | "mcp" | "env"
                     type="button"
                     disabled={installed}
                     onClick={async () => {
-                      const cur = ((await getBridge()?.mcp.servers()) as GenericHubRow[]) ?? [];
-                      await getBridge()?.mcp.saveServers([...cur, { id: preset.id, name: preset.name, command: preset.command, args: preset.args, enabled: true }]);
+                      const all = ((await (getBridge()?.mcp.serversAll?.() ?? getBridge()?.mcp.servers())) as GenericHubRow[]) ?? [];
+                      const userServers = all.filter((x) => !x.builtin);
+                      await getBridge()?.mcp.saveServers([
+                        ...userServers,
+                        { id: preset.id, name: preset.name, command: preset.command, args: preset.args, enabled: true },
+                      ]);
                       await load();
                       pushToast({ tone: "success", title: `已接入 MCP：${preset.name}` });
                     }}

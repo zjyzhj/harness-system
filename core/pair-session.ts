@@ -22,6 +22,12 @@ export type PairCreateResult = {
   token: string;
   /** 扫码用：局域网 base + token */
   pairUrl: string;
+  /** 离线生成的二维码 PNG DataURL（无需外网） */
+  qrDataUrl?: string;
+  /** 若检测到本机 Tailscale 100.64.0.0/10 异地组网网卡，同时返回异地直连地址与二维码 */
+  tailscaleUrl?: string;
+  tailscaleQrDataUrl?: string;
+  port?: number;
   createdAt: number;
 };
 
@@ -53,7 +59,7 @@ export class PairStore {
 
   create(label: string, lanBase: string): PairCreateResult {
     const token = newPairToken();
-    const id = `pair_${Date.now().toString(36)}`;
+    const id = `pair_${Date.now().toString(36)}_${randomBytes(2).toString("hex")}`;
     const createdAt = Date.now();
     const row: PairRecord = {
       id,
@@ -80,6 +86,14 @@ export class PairStore {
     row.revokedAt = Date.now();
     this.save();
     return true;
+  }
+
+  /** 清理已吊销的历史记录 */
+  pruneRevoked(): number {
+    const before = this.pairs.length;
+    this.pairs = this.pairs.filter((p) => !p.revokedAt);
+    if (this.pairs.length !== before) this.save();
+    return before - this.pairs.length;
   }
 
   /** 校验 Bearer / query token；成功则刷新 lastSeen */

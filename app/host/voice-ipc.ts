@@ -1,104 +1,160 @@
-/* 语音输入 / 拟真语音合成（OpenAI/Kokoro/Edge-TTS 兼容）/ 会议录音转写 */
+/* 零配置本地 + 云端双模语音中心（离线 ONNX Whisper STT + macOS 原生神经语音 / OpenAI 兼容 TTS） */
 import { dialog, ipcMain, systemPreferences } from "electron";
-import { execFile } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, extname } from "node:path";
-import { apiFetch } from "../../core/image-tool";
 import type { Store } from "../../core/store";
+import {
+  isLocalWhisperCached,
+  synthesizeSpeechDataUrl,
+  transcribeAudioBuffer,
+} from "../../core/local-voice";
 
 const AUDIO_MIMES: Record<string, string> = {
   ".mp3": "audio/mpeg",
   ".m4a": "audio/mp4",
   ".mp4": "audio/mp4",
+  ".mov": "video/quicktime",
   ".wav": "audio/wav",
   ".webm": "audio/webm",
   ".ogg": "audio/ogg",
   ".flac": "audio/flac",
 };
 
-function runLocalWhisper(filePath: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile("whisper", [filePath, "--output_format", "txt", "--output_dir", "/tmp"], { timeout: 120_000 }, (err, stdout) => {
-      if (err) return resolve(null);
-      const out = String(stdout || "").trim();
-      resolve(out || null);
-    });
-  });
-}
-
-export function registerVoiceIpc(deps: { store: Store; keyCipher: { encrypt(s: string): string }; openStoredKey: (v: unknown) => string }) {
+export function registerVoiceIpc(deps: {
+  store: Store;
+  keyCipher: { encrypt(s: string): string };
+  openStoredKey: (v: unknown) => string;
+}) {
   const { store, keyCipher, openStoredKey } = deps;
-  /** 语音输入：录音交给 OpenAI 兼容的 /audio/transcriptions（如 SiliconFlow SenseVoice、OpenAI Whisper） */
-  ipcMain.handle("voice:config", (_e, cfg?: { baseUrl: string; apiKey: string; model: string }) => {
+
+  const resolveAsr = () => {
+    const asr = store.readConfig().asr as { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string } | undefined;
+    if (!asr) return { mode: "local" as const };
+    const apiKey = asr.apiKey ? openStoredKey(asr.apiKey) : "";
+    const inferredMode = asr.mode ?? (asr.baseUrl && (apiKey || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(asr.baseUrl)) ? "api" : "local");
+    return {
+      mode: inferredMode,
+      baseUrl: asr.baseUrl,
+      apiKey,
+      model: asr.model,
+    };
+  };
+
+  const resolveTts = () => {
+    const tts = store.readConfig().tts as
+      | { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string; voice?: string; localVoice?: string; localRate?: number }
+      | undefined;
+    if (!tts) return { mode: "local" as const, localVoice: "auto", localRate: 195 };
+    const apiKey = tts.apiKey ? openStoredKey(tts.apiKey) : "";
+    const inferredMode = tts.mode ?? (tts.baseUrl && (apiKey || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(tts.baseUrl)) ? "api" : "local");
+    return {
+      mode: inferredMode,
+      baseUrl: tts.baseUrl,
+      apiKey,
+      model: tts.model,
+      voice: tts.voice,
+      localVoice: tts.localVoice || "auto",
+      localRate: typeof tts.localRate === "number" ? tts.localRate : 195,
+    };
+  };
+
+  ipcMain.handle("voice:status", () => {
+    const asr = resolveAsr();
+    const tts = resolveTts();
+    const useCloudStt = asr.mode === "api" && !!asr.baseUrl && (!!asr.apiKey || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(asr.baseUrl));
+    const useCloudTts = tts.mode === "api" && !!tts.baseUrl && (!!tts.apiKey || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(tts.baseUrl));
+    return {
+      localWhisperCached: isLocalWhisperCached(),
+      macosSayAvailable: process.platform === "darwin" && existsSync("/usr/bin/say"),
+      sttMode: useCloudStt ? "api" : "local",
+      ttsMode: useCloudTts ? "api" : "local",
+      activeSttEngine: useCloudStt ? `${asr.model || "whisper-1"}（云端/自建）` : "本机离线 Whisper Base",
+      activeTtsEngine: useCloudTts ? `${tts.model || "tts-1"}（云端/自建）` : `macOS 原生语音（${tts.localVoice === "auto" ? "自动婷婷" : tts.localVoice}）`,
+    };
+  });
+
+  ipcMain.handle("voice:config", (_e, cfg?: { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string }) => {
     const all = store.readConfig();
-    const asr = all.asr as { baseUrl: string; apiKey: string; model: string } | undefined;
+    const asr = all.asr as { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string } | undefined;
     if (cfg) {
-      const next = { ...cfg, apiKey: cfg.apiKey === "__keep__" ? asr?.apiKey ?? "" : cfg.apiKey ? keyCipher.encrypt(cfg.apiKey) : "" };
+      const next = {
+        mode: cfg.mode ?? asr?.mode ?? "local",
+        baseUrl: cfg.baseUrl !== undefined ? cfg.baseUrl.trim() : (asr?.baseUrl ?? ""),
+        model: cfg.model !== undefined ? (cfg.model.trim() || "whisper-1") : (asr?.model ?? "whisper-1"),
+        apiKey:
+          cfg.apiKey === undefined || cfg.apiKey === "__keep__"
+            ? (asr?.apiKey ?? "")
+            : cfg.apiKey
+              ? keyCipher.encrypt(cfg.apiKey)
+              : "",
+      };
       store.writeConfig({ ...all, asr: next });
       return { ...next, apiKey: next.apiKey ? "***" : "" };
     }
-    return asr ? { ...asr, apiKey: asr.apiKey ? "***" : "" } : null;
+    const resolved = resolveAsr();
+    return { mode: resolved.mode, baseUrl: resolved.baseUrl ?? "", model: resolved.model ?? "whisper-1", apiKey: resolved.apiKey ? "***" : "" };
   });
 
-  /** 拟真语音合成配置（支持 OpenAI /audio/speech、SiliconFlow CosyVoice、本地 Kokoro / Edge-TTS 兼容接口） */
-  ipcMain.handle("voice:ttsConfig", (_e, cfg?: { baseUrl: string; apiKey: string; model: string; voice: string }) => {
-    const all = store.readConfig();
-    const tts = all.tts as { baseUrl: string; apiKey: string; model: string; voice: string } | undefined;
-    if (cfg) {
-      const next = {
-        baseUrl: String(cfg.baseUrl || "").trim(),
-        model: String(cfg.model || "tts-1").trim(),
-        voice: String(cfg.voice || "alloy").trim(),
-        apiKey: cfg.apiKey === "__keep__" ? tts?.apiKey ?? "" : cfg.apiKey ? keyCipher.encrypt(cfg.apiKey) : "",
+  ipcMain.handle(
+    "voice:ttsConfig",
+    (_e, cfg?: { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string; voice?: string; localVoice?: string; localRate?: number }) => {
+      const all = store.readConfig();
+      const tts = all.tts as
+        | { mode?: "local" | "api"; baseUrl?: string; apiKey?: string; model?: string; voice?: string; localVoice?: string; localRate?: number }
+        | undefined;
+      if (cfg) {
+        const next = {
+          mode: cfg.mode ?? tts?.mode ?? "local",
+          baseUrl: cfg.baseUrl !== undefined ? String(cfg.baseUrl).trim() : (tts?.baseUrl ?? ""),
+          model: cfg.model !== undefined ? (String(cfg.model).trim() || "tts-1") : (tts?.model ?? "tts-1"),
+          voice: cfg.voice !== undefined ? (String(cfg.voice).trim() || "alloy") : (tts?.voice ?? "alloy"),
+          localVoice: cfg.localVoice !== undefined ? String(cfg.localVoice).trim() || "auto" : (tts?.localVoice ?? "auto"),
+          localRate: typeof cfg.localRate === "number" ? cfg.localRate : (tts?.localRate ?? 195),
+          apiKey:
+            cfg.apiKey === undefined || cfg.apiKey === "__keep__"
+              ? (tts?.apiKey ?? "")
+              : cfg.apiKey
+                ? keyCipher.encrypt(cfg.apiKey)
+                : "",
+        };
+        store.writeConfig({ ...all, tts: next });
+        return { ...next, apiKey: next.apiKey ? "***" : "" };
+      }
+      const resolved = resolveTts();
+      return {
+        mode: resolved.mode,
+        baseUrl: resolved.baseUrl ?? "",
+        model: resolved.model ?? "tts-1",
+        voice: resolved.voice ?? "alloy",
+        localVoice: resolved.localVoice,
+        localRate: resolved.localRate,
+        apiKey: resolved.apiKey ? "***" : "",
       };
-      store.writeConfig({ ...all, tts: next });
-      return { ...next, apiKey: next.apiKey ? "***" : "" };
-    }
-    return tts ? { ...tts, apiKey: tts.apiKey ? "***" : "" } : null;
-  });
+    },
+  );
 
-  /** 单句流式合成语音（未配置云/本地 TTS 时返回 fallback:true 由前端用系统语音无缝兜底） */
+  /** 单句合成语音（优先配置的云端/本地 TTS，否则零配置走 macOS 原生神经语音直出 .m4a） */
   ipcMain.handle("voice:synthesize", async (_e, text: string) => {
-    const clean = String(text || "").trim();
-    if (!clean) return { ok: false, fallback: true };
-    const tts = store.readConfig().tts as { baseUrl?: string; apiKey?: string; model?: string; voice?: string } | undefined;
-    if (!tts?.baseUrl) return { ok: false, fallback: true };
-    try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      const key = openStoredKey(tts.apiKey);
-      if (key) headers.Authorization = `Bearer ${key}`;
-      const res = await apiFetch(`${tts.baseUrl.replace(/\/$/, "")}/audio/speech`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ model: tts.model || "tts-1", voice: tts.voice || "alloy", input: clean.slice(0, 800), response_format: "mp3" }),
-      });
-      if (!res.ok) return { ok: false, fallback: true, error: `TTS ${res.status}` };
-      const buf = Buffer.from(await res.arrayBuffer());
-      return { ok: true, dataUrl: `data:audio/mpeg;base64,${buf.toString("base64")}` };
-    } catch (e) {
-      return { ok: false, fallback: true, error: e instanceof Error ? e.message : String(e) };
-    }
+    return synthesizeSpeechDataUrl(text, resolveTts());
   });
 
-  ipcMain.handle("voice:micAccess", async () => (process.platform === "darwin" ? systemPreferences.askForMediaAccess("microphone") : true));
-  ipcMain.handle("voice:transcribe", async (_e, audio: ArrayBuffer, mime: string) => {
-    const asr = store.readConfig().asr as { baseUrl: string; apiKey: string; model: string } | undefined;
-    if (!asr?.baseUrl) throw new Error("未配置语音识别");
-    const form = new FormData();
-    form.append("file", new Blob([audio], { type: mime }), `voice.${mime.includes("mp4") ? "m4a" : "webm"}`);
-    form.append("model", asr.model || "whisper-1");
-    const res = await apiFetch(`${asr.baseUrl.replace(/\/$/, "")}/audio/transcriptions`, { method: "POST", headers: { Authorization: `Bearer ${openStoredKey(asr.apiKey)}` }, body: form });
-    if (!res.ok) throw new Error(`语音识别失败 ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    const j = await res.json() as { text?: string };
-    return (j.text ?? "").trim();
+  ipcMain.handle("voice:micAccess", async () =>
+    process.platform === "darwin" ? systemPreferences.askForMediaAccess("microphone") : true,
+  );
+
+  /** 实时麦克风录音转文字（优先云端 Whisper，否则零配置走本地离线 ONNX Whisper Base） */
+  ipcMain.handle("voice:transcribe", async (_e, audio: ArrayBuffer | Uint8Array, mime: string) => {
+    const buf = audio instanceof Uint8Array ? Buffer.from(audio) : Buffer.from(audio);
+    const out = await transcribeAudioBuffer(buf, mime || "audio/wav", resolveAsr());
+    return out.text;
   });
 
-  /** 会议录音文件选择与自动转写（优先使用已配 STT API，否则尝试本机 whisper CLI） */
+  /** 会议录音文件选择与自动转写 */
   ipcMain.handle("voice:pickAudio", async () => {
     const r = await dialog.showOpenDialog({
-      title: "选择会议录音文件",
+      title: "选择语音或会议录音文件",
       properties: ["openFile"],
-      filters: [{ name: "音频文件", extensions: ["mp3", "m4a", "wav", "webm", "ogg", "flac", "mp4"] }],
+      filters: [{ name: "音频文件", extensions: ["mp3", "m4a", "wav", "webm", "ogg", "flac", "mp4", "mov"] }],
     });
     return r.canceled ? null : (r.filePaths[0] ?? null);
   });
@@ -107,25 +163,11 @@ export function registerVoiceIpc(deps: { store: Store; keyCipher: { encrypt(s: s
     const p = String(filePath || "").trim();
     if (!p || !existsSync(p)) throw new Error("录音文件不存在");
     const st = statSync(p);
-    if (st.size > 40 * 1024 * 1024) throw new Error("音频文件超过 40MB，请分段后再转写");
+    if (st.size > 45 * 1024 * 1024) throw new Error("音频文件超过 45MB，请分段后再转写");
     const ext = extname(p).toLowerCase();
-    const mime = AUDIO_MIMES[ext] || "audio/mpeg";
-    const asr = store.readConfig().asr as { baseUrl?: string; apiKey?: string; model?: string } | undefined;
-    if (asr?.baseUrl) {
-      const buf = readFileSync(p);
-      const form = new FormData();
-      form.append("file", new Blob([buf], { type: mime }), basename(p));
-      form.append("model", asr.model || "whisper-1");
-      const headers: Record<string, string> = {};
-      const key = openStoredKey(asr.apiKey);
-      if (key) headers.Authorization = `Bearer ${key}`;
-      const res = await apiFetch(`${asr.baseUrl.replace(/\/$/, "")}/audio/transcriptions`, { method: "POST", headers, body: form });
-      if (!res.ok) throw new Error(`转写失败 ${res.status}: ${(await res.text()).slice(0, 200)}`);
-      const j = (await res.json()) as { text?: string };
-      return { ok: true, text: (j.text ?? "").trim(), fileName: basename(p), engine: asr.model || "whisper-1" };
-    }
-    const local = await runLocalWhisper(p);
-    if (local) return { ok: true, text: local, fileName: basename(p), engine: "local-whisper" };
-    throw new Error("未配置语音识别接口（右键麦克风按钮可配置 OpenAI Whisper / SiliconFlow SenseVoice），且本机未检测到 whisper CLI。");
+    const mime = AUDIO_MIMES[ext] || "audio/mp4";
+    const buf = readFileSync(p);
+    const out = await transcribeAudioBuffer(buf, mime, resolveAsr());
+    return { ok: true, text: out.text, fileName: basename(p), engine: out.engine };
   });
 }

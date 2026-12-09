@@ -9,7 +9,7 @@
  * 并在执行完毕后自动回推到指定消息渠道（飞书/钉钉/企微/Slack/Telegram/Discord）。
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { readJsonSafe, writeJsonAtomic } from "./atomic-fs";
 
@@ -350,20 +350,31 @@ export class EventPipelineManager {
     const rawPath = (p.trigger.watchPath || "").replace(/^~(?=\/|$)/, process.env.HOME || "");
     if (!rawPath) return;
 
-    const gitHeadLog = join(rawPath, ".git", "logs", "HEAD");
-    const gitRefsDir = join(rawPath, ".git", "refs", "heads");
+    let gitDir = join(rawPath, ".git");
+    if (p.trigger.kind === "git_change" && existsSync(gitDir)) {
+      try {
+        const rawDotGit = readFileSync(gitDir, "utf8").trim();
+        const m = rawDotGit.match(/^gitdir:\s*(.+)$/i);
+        if (m?.[1]) gitDir = m[1].startsWith("/") ? m[1].trim() : join(rawPath, m[1].trim());
+      } catch { /* normal .git directory */ }
+    }
+    const gitHeadLog = join(gitDir, "logs", "HEAD");
+    const gitRefsDir = join(gitDir, "refs", "heads");
     const targetPath =
       p.trigger.kind === "git_change"
         ? existsSync(gitHeadLog)
           ? gitHeadLog
-          : gitRefsDir
+          : existsSync(gitRefsDir)
+            ? gitRefsDir
+            : gitDir
         : rawPath;
     if (!existsSync(targetPath)) return;
 
     const allowedExts = (p.trigger.extensions || "")
       .split(",")
       .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
+      .filter(Boolean)
+      .map((x) => (x.startsWith(".") ? x : `.${x}`));
 
     try {
       const watchOpts: { persistent: boolean; recursive?: boolean } = {
@@ -375,19 +386,25 @@ export class EventPipelineManager {
         if (p.trigger.kind === "folder_watch") {
           if (!fname || fname.startsWith(".")) return;
           if (allowedExts.length > 0 && !allowedExts.some((ext) => fname.toLowerCase().endsWith(ext))) return;
+          // 忽略文件被删除（unlink）触发的 rename 事件
+          if (!existsSync(join(rawPath, fname))) return;
         }
         const prev = this.debounceTimers.get(p.id);
         if (prev) clearTimeout(prev);
         const waitMs = Math.max(500, p.trigger.debounceMs ?? 2500);
         const timer = setTimeout(() => {
           this.debounceTimers.delete(p.id);
+          const triggerFile = p.trigger.kind === "git_change" ? rawPath : fname ? join(rawPath, fname) : rawPath;
           void this.triggerPipeline(p.id, {
-            payload: `${eventType}: ${fname || targetPath}`,
-            file: fname ? join(rawPath, fname) : rawPath,
+            payload: p.trigger.kind === "git_change" ? `git ${eventType}: ${rawPath}` : `${eventType}: ${fname || targetPath}`,
+            file: triggerFile,
             path: rawPath,
           });
         }, waitMs);
         this.debounceTimers.set(p.id, timer);
+      });
+      watcher.on("error", () => {
+        this.stopWatcher(p.id);
       });
       this.watchers.set(p.id, watcher);
     } catch {

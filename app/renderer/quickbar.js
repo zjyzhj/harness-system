@@ -191,7 +191,7 @@
       const r = api.chat.sendStream
         ? await api.chat.sendStream(botId, contentPayload, sid, { think: false })
         : await api.chat.send(botId, payloadText, sid);
-      const finalText = r?.reply || r?.text || streamingText || "（已完成）";
+      const finalText = r?.result?.text || r?.reply || r?.text || streamingText || "（已完成）";
       streamingText = finalText;
       bodyEl.innerHTML = `<div class="bubble">${renderMarkdown(esc(finalText))}</div>`;
       statusEl.textContent = "已完成";

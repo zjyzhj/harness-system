@@ -35,8 +35,10 @@ import {
   ListOrdered,
   Monitor,
   Mic,
+  FileAudio,
   Camera,
 } from "lucide-react";
+import { startMicRecording, type ActiveMicRecording } from "../lib/voiceRecorder";
 import { useAppStore, type BotItem, type ChatMsg, type StreamDraft } from "../store/appStore";
 import { handleRichContentClick, MessageBlocksView, MessageItem, resolveImageBlock, summarizeToolArgs } from "./MessageItem";
 import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
@@ -252,6 +254,25 @@ export function ChatWorkspace() {
   const [input, setInput] = useState("");
   const [thinkMode, setThinkMode] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
+  const [micRecording, setMicRecording] = useState(false);
+  const [micSec, setMicSec] = useState(0);
+  const activeMicRef = useRef<ActiveMicRecording | null>(null);
+
+  useEffect(() => {
+    if (!micRecording) {
+      setMicSec(0);
+      return;
+    }
+    const timer = window.setInterval(() => setMicSec((s) => s + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [micRecording]);
+
+  useEffect(() => {
+    return () => {
+      activeMicRef.current?.cancel();
+      activeMicRef.current = null;
+    };
+  }, []);
   const [demoCron, setDemoCron] = useState("");
   const [demoTestNow, setDemoTestNow] = useState(false);
   const [demoBarCollapsed, setDemoBarCollapsed] = useState(false);
@@ -564,8 +585,8 @@ export function ChatWorkspace() {
     prevBusyRef.current = isBusy;
     if (wasBusy && !isBusy && activeSessionId && sessionQueue.length > 0) {
       const next = shiftQueuedPrompt(activeSessionId);
-      if (next?.text) {
-        void sendMessage(next.text, { think: thinkMode });
+      if (next && (next.text || next.attachments?.length)) {
+        void sendMessage(next.text, { think: thinkMode, attachments: next.attachments });
       }
     }
   }, [isBusy, activeSessionId, sessionQueue.length, shiftQueuedPrompt, sendMessage, thinkMode]);
@@ -624,19 +645,35 @@ export function ChatWorkspace() {
   const handleSend = async (override?: string) => {
     const text = (override ?? input).trim();
     if (isBusy && !override) {
-      if (!text || !activeSessionId) return;
+      if ((!text && attachments.length === 0) || !activeSessionId) return;
       if (activeGroup) {
         // 群聊进行中直接走真实 groups.interject 动态插话，精准插入圆桌队列！
+        const pendingAtts = attachments.map((a) => ({
+          type: a.type,
+          path: a.path,
+          name: a.name,
+          dataUrl: a.dataUrl,
+          size: a.size,
+        }));
         setInput("");
+        setAttachments([]);
         playSound("tick", soundEnabled);
         flashNotice("已向正在进行的圆桌接力注入实时插话");
-        await sendMessage(text, { think: thinkMode });
+        await sendMessage(text, { think: thinkMode, attachments: pendingAtts });
         textareaRef.current?.focus();
         return;
       }
-      // M4 四态默认：运行中 Enter 安全入队，零打断（⌘Enter 或点按钮走仅纠偏主控）
-      enqueuePrompt(activeSessionId, text);
+      // M4 四态默认：运行中 Enter 安全入队，零打断（⌘Enter 或点按钮走仅纠偏主控），同时保留附件
+      const pendingAtts = attachments.map((a) => ({
+        type: a.type,
+        path: a.path,
+        name: a.name,
+        dataUrl: a.dataUrl,
+        size: a.size,
+      }));
+      enqueuePrompt(activeSessionId, text, pendingAtts.length ? pendingAtts : undefined);
       setInput("");
+      setAttachments([]);
       playSound("tick", soundEnabled);
       flashNotice("已加入待办队列（本轮结束后自动执行，不打断当前与子 Bot 任务）");
       textareaRef.current?.focus();
@@ -1867,13 +1904,14 @@ export function ChatWorkspace() {
                   void respondConsent(c.id, "allow-once");
                 }}
                 onAllowAlways={
-                  !c.onceOnly && !c.requiresStrongConsent
+                  !c.onceOnly && (Boolean(c.rememberPath) || !c.requiresStrongConsent)
                     ? () => {
                         playSound("approve", soundEnabled);
-                        void respondConsent(c.id, "allow-always");
+                        void respondConsent(c.id, c.rememberPath ? "allow-command" : "allow");
                       }
                     : undefined
                 }
+                allowAlwaysLabel={c.rememberPath ? "始终允许此目录" : "始终允许"}
               />
             ))}
           </div>
@@ -2469,35 +2507,112 @@ export function ChatWorkspace() {
                 <Sparkles className="h-3.5 w-3.5 shrink-0" />
                 <span>深度思考</span>
               </button>
-              <button
-                type="button"
-                disabled={voiceBusy}
-                onClick={async () => {
-                  const api = getBridge();
-                  if (!api?.voice) return;
-                  setVoiceBusy(true);
-                  try {
-                    const fp = await api.voice.pickAudio();
-                    if (!fp) return;
-                    const r = await api.voice.transcribeFile(fp);
-                    if (r?.ok && r.text) {
-                      setInput((prev) => (prev.trim() ? `${prev}\n${r.text}` : r.text));
-                      flashNotice(`已转写语音文件「${r.fileName}」并填入输入框`);
-                    } else {
-                      flashNotice("未获取到转写结果，可在「设置 → 语音、向量与项目」配置 Whisper");
-                    }
-                  } catch (e) {
-                    flashNotice(`语音转写失败：${formatError(e)}`);
-                  } finally {
-                    setVoiceBusy(false);
-                  }
-                }}
-                title="选择录音/会议音频文件一键转文字填入指令栏"
-                className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] disabled:opacity-45"
-              >
-                {voiceBusy ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" /> : <Mic className="h-3.5 w-3.5 shrink-0" />}
-                <span>语音转写</span>
-              </button>
+              {micRecording ? (
+                <div className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/45 bg-rose-500/14 px-2 py-0.5 text-xs text-rose-400">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const rec = activeMicRef.current;
+                      activeMicRef.current = null;
+                      setMicRecording(false);
+                      if (!rec) return;
+                      setVoiceBusy(true);
+                      try {
+                        const { buffer, mime } = await rec.stop();
+                        const text = await getBridge()?.voice?.transcribe(buffer, mime);
+                        if (text && text.trim()) {
+                          setInput((prev) => (prev.trim() ? `${prev} ${text.trim()}` : text.trim()));
+                          flashNotice("语音已离线转写并填入输入框");
+                          requestAnimationFrame(() => textareaRef.current?.focus());
+                        } else {
+                          flashNotice("未识别到清晰语音，请靠近麦克风重试");
+                        }
+                      } catch (e) {
+                        flashNotice(`语音识别失败：${formatError(e)}`);
+                      } finally {
+                        setVoiceBusy(false);
+                      }
+                    }}
+                    title="点击结束录音并自动转文字"
+                    className="inline-flex cursor-pointer items-center gap-1.5 font-medium"
+                  >
+                    <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+                    <span className="font-mono tabular-nums">
+                      {Math.floor(micSec / 60)}:{String(micSec % 60).padStart(2, "0")}
+                    </span>
+                    <span>完成转写</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      activeMicRef.current?.cancel();
+                      activeMicRef.current = null;
+                      setMicRecording(false);
+                    }}
+                    title="放弃本次录音"
+                    aria-label="放弃本次录音"
+                    className="ml-0.5 cursor-pointer rounded p-0.5 text-rose-300/80 hover:bg-rose-500/20 hover:text-rose-200"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={voiceBusy}
+                    onClick={async () => {
+                      if (voiceBusy) return;
+                      try {
+                        const rec = await startMicRecording();
+                        activeMicRef.current = rec;
+                        setMicRecording(true);
+                      } catch (e) {
+                        flashNotice(`无法启动麦克风：${formatError(e)}`);
+                      }
+                    }}
+                    title="点击开始实时麦克风说话输入（本机离线 Whisper 识别，无需 API Key）"
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] disabled:opacity-45"
+                  >
+                    {voiceBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                    ) : (
+                      <Mic className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>{voiceBusy ? "识别中…" : "语音输入"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={voiceBusy}
+                    onClick={async () => {
+                      const api = getBridge();
+                      if (!api?.voice) return;
+                      setVoiceBusy(true);
+                      try {
+                        const fp = await api.voice.pickAudio();
+                        if (!fp) return;
+                        const r = await api.voice.transcribeFile(fp);
+                        if (r?.ok && r.text) {
+                          setInput((prev) => (prev.trim() ? `${prev}\n${r.text}` : r.text));
+                          flashNotice(`已转写音频「${r.fileName}」并填入输入框`);
+                          requestAnimationFrame(() => textareaRef.current?.focus());
+                        } else {
+                          flashNotice("音频中未识别出有效人声内容");
+                        }
+                      } catch (e) {
+                        flashNotice(`音频转写失败：${formatError(e)}`);
+                      } finally {
+                        setVoiceBusy(false);
+                      }
+                    }}
+                    title="选择本地录音或会议音频文件（mp3/m4a/wav）离线转成文字"
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] disabled:opacity-45"
+                  >
+                    <FileAudio className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden @[640px]/chat:inline">音频转字</span>
+                  </button>
+                </>
+              )}
               <span className="ml-1 hidden truncate whitespace-nowrap text-[10.5px] text-[var(--fg-muted)]/75 @[580px]/chat:inline">
                 Enter 发送 · Shift+Enter 换行
               </span>

@@ -150,7 +150,7 @@ export function InboxTriageView() {
       });
     }
 
-    for (const n of inbox.needs as any[]) {
+    for (const n of (inbox.needs as any[]).filter((x) => x.kind !== "consent")) {
       out.push({
         key: `need-${n.id}`,
         tab: "needs",
@@ -267,8 +267,9 @@ export function InboxTriageView() {
       }
       if (current.issueId && current.issue?.worktreePath && api.issues?.worktreeDiff) {
         const wt = (await api.issues.worktreeDiff(current.issueId).catch(() => null)) as any;
-        if (!cancelled && wt?.ok && wt.stat) {
-          setWtSummary(String(wt.stat).trim().slice(0, 600));
+        const text = wt?.summary || wt?.stat;
+        if (!cancelled && text) {
+          setWtSummary(String(text).trim().slice(0, 600));
         }
       }
     })();
@@ -280,10 +281,20 @@ export function InboxTriageView() {
       if (!item.sessionId || item.msgId == null || !item.choiceId) return;
       setSubmitting(true);
       try {
-        await getBridge()?.messages?.answer?.(item.sessionId, item.msgId, item.choiceId, option);
+        const api = getBridge();
+        await api?.messages?.answer?.(item.sessionId, item.msgId, item.choiceId, option);
+        // 真正唤醒挂起的智能体或群聊继续执行，而不是只落盘答案
+        if (item.sessionId.startsWith("group-")) {
+          const g = useAppStore.getState().groups.find(
+            (x) => item.sessionId === `group-${x.id}` || item.sessionId!.startsWith(`group-${x.id}-`),
+          );
+          if (g) void api?.groups?.chat?.(g.id, option, item.sessionId);
+        } else if (item.botId) {
+          void api?.chat?.sendStream?.(item.botId, option, item.sessionId);
+        }
         await refreshInbox();
         playSound("approve", soundEnabled);
-        pushToast({ tone: "success", title: `已回复选项「${option}」` });
+        pushToast({ tone: "success", title: `已回复选项「${option}」并继续执行` });
       } finally {
         setSubmitting(false);
       }

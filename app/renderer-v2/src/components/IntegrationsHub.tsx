@@ -119,6 +119,8 @@ export function IntegrationsHub() {
   // Gateway, Webhooks, Composio & Share Bridge state
   const [gateway, setGateway] = useState<any>(null);
   const [gwPort, setGwPort] = useState("8787");
+  const [composioKeyInput, setComposioKeyInput] = useState("");
+  const [savingComposioKey, setSavingComposioKey] = useState(false);
   const [webhooks, setWebhooks] = useState<Array<{ id: string; name: string; url: string; note?: string }>>([]);
   const [whName, setWhName] = useState("");
   const [whUrl, setWhUrl] = useState("");
@@ -305,11 +307,24 @@ export function IntegrationsHub() {
     if (!api?.computerUse) return;
     setCuBusy(true);
     try {
-      const r = await api.computerUse.doctor();
+      const r = (await api.computerUse.doctor()) as any;
+      const ok = Boolean(
+        r?.ok ??
+          (r?.platformOk && r?.runtimeReady && r?.permissions?.accessibility && r?.permissions?.screen),
+      );
+      const missing: string[] = [];
+      if (r?.platformOk === false) missing.push("仅支持 macOS");
+      if (r?.runtimeReady === false) missing.push("运行时未就绪");
+      if (r?.permissions && !r.permissions.accessibility) missing.push("缺少辅助功能权限");
+      if (r?.permissions && !r.permissions.screen) missing.push("缺少屏幕录制权限");
+      const detail =
+        typeof r?.detail === "string"
+          ? r.detail.slice(0, 160)
+          : r?.error || (missing.length ? missing.join("、") : "辅助功能、屏幕录制与运行时均已就绪");
       pushToast({
-        tone: r?.ok ? "success" : "warn",
-        title: r?.ok ? "电脑操控引擎自检通过" : "需要补齐权限或运行时",
-        detail: typeof r?.detail === "string" ? r.detail.slice(0, 160) : JSON.stringify(r).slice(0, 160),
+        tone: ok ? "success" : "warn",
+        title: ok ? "电脑操控引擎自检通过" : "需要补齐权限或运行时",
+        detail,
       });
       await loadAll();
     } catch (e) {
@@ -747,7 +762,7 @@ export function IntegrationsHub() {
             <div className="space-y-2 text-xs">
               {[
                 { key: "accessibility", label: "辅助功能（键鼠点击与窗口树读取）", pane: "accessibility", ok: !!tcc?.accessibility },
-                { key: "screen", label: "屏幕录制（视觉看屏与作战监控）", pane: "screen", ok: !!tcc?.screenRecording },
+                { key: "screen", label: "屏幕录制（视觉看屏与作战监控）", pane: "screen", ok: !!(tcc?.screen ?? tcc?.screenRecording) },
                 { key: "mic", label: "麦克风（语音指令与语音审批）", pane: "microphone", ok: !!tcc?.microphone },
               ].map((perm) => (
                 <div
@@ -812,7 +827,16 @@ export function IntegrationsHub() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await getBridge()?.connect?.gatewayMsgToken?.();
+                      const r = (await getBridge()?.connect?.gatewayMsgToken?.()) as
+                        | { ok?: boolean; token?: string; error?: string }
+                        | undefined;
+                      if (!r?.ok || !r.token) {
+                        pushToast({ tone: "error", title: r?.error || "当前网关尚无可用令牌" });
+                        return;
+                      }
+                      try {
+                        await navigator.clipboard?.writeText?.(r.token);
+                      } catch { /* main process clipboard already wrote it */ }
                       pushToast({ tone: "success", title: "已复制网关 Bearer Token" });
                     }}
                     className="cursor-pointer rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs text-[var(--fg-primary)]"
@@ -904,9 +928,14 @@ export function IntegrationsHub() {
               <button
                 type="button"
                 onClick={async () => {
-                  await getBridge()?.composio?.syncAccounts?.();
-                  await loadAll();
-                  pushToast({ tone: "success", title: "已同步云端 OAuth 账号状态" });
+                  try {
+                    await getBridge()?.composio?.syncAccounts?.();
+                    await getBridge()?.composio?.ensureSession?.().catch(() => {});
+                    await loadAll();
+                    pushToast({ tone: "success", title: "已同步云端 OAuth 账号并刷新 Tool Router MCP" });
+                  } catch (e) {
+                    pushToast({ tone: "error", title: "同步授权失败", detail: formatError(e) });
+                  }
                 }}
                 className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--fg-primary)]"
               >
@@ -914,6 +943,41 @@ export function IntegrationsHub() {
                 同步授权
               </button>
             </div>
+            {!composio?.configured && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-2.5 text-xs">
+                <input
+                  type="password"
+                  value={composioKeyInput}
+                  onChange={(e) => setComposioKeyInput(e.target.value)}
+                  placeholder="先输入 COMPOSIO_API_KEY（存入本机加密保险库）"
+                  className="min-w-[220px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  disabled={!composioKeyInput.trim() || savingComposioKey}
+                  onClick={async () => {
+                    setSavingComposioKey(true);
+                    try {
+                      await getBridge()?.secrets?.set?.({
+                        name: "COMPOSIO_API_KEY",
+                        value: composioKeyInput.trim(),
+                        label: "Composio API Key",
+                      });
+                      setComposioKeyInput("");
+                      await loadAll();
+                      pushToast({ tone: "success", title: "已保存 COMPOSIO_API_KEY，现可一键发起 OAuth 授权" });
+                    } catch (e) {
+                      pushToast({ tone: "error", title: "保存 Key 失败", detail: formatError(e) });
+                    } finally {
+                      setSavingComposioKey(false);
+                    }
+                  }}
+                  className="btn-apex-primary cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-45"
+                >
+                  保存 Key
+                </button>
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
               {COMPOSIO_APPS.map((app) => {
                 const linked = (composio?.accounts ?? []).some((a: any) =>
@@ -945,11 +1009,16 @@ export function IntegrationsHub() {
                       <button
                         type="button"
                         onClick={async () => {
+                          if (!composio?.configured) {
+                            pushToast({ tone: "warn", title: "请先在上方填写 COMPOSIO_API_KEY" });
+                            return;
+                          }
                           try {
                             const r = (await getBridge()?.composio?.connectToolkit?.(app.id)) as any;
-                            if (r?.url) {
-                              await getBridge()?.composio?.openUrl?.(r.url);
-                              pushToast({ tone: "info", title: `请在浏览器完成 ${app.name} 授权` });
+                            if (r?.warning) {
+                              pushToast({ tone: "warn", title: `${app.name} 授权发起异常`, detail: String(r.warning) });
+                            } else if (r?.url || r?.ok) {
+                              pushToast({ tone: "info", title: `已在浏览器打开 ${app.name} 授权页`, detail: "完成后点右上角「同步授权」挂载工具" });
                             } else {
                               pushToast({ tone: "info", title: r?.message || "请先在安全保险库配置 COMPOSIO_API_KEY" });
                             }

@@ -49,8 +49,17 @@ function mockHost(): BrowserHost & { calls: string[]; snapshots: BrowserSnapshot
       return { ok: true, snapshot: snap };
     },
     async click(botId, target) {
-      calls.push(target.x != null ? `click:${botId}:${target.x},${target.y}:${!!target.doubleClick}` : `click:${botId}:${target.selector}`);
+      const btnSuffix = target.button && target.button !== "left" ? `:${target.button}` : "";
+      calls.push(
+        target.x != null
+          ? `click:${botId}:${target.x},${target.y}:${!!target.doubleClick}${btnSuffix}`
+          : `click:${botId}:${target.selector}${btnSuffix}`,
+      );
       return { ok: true, detail: target.x != null ? `已点击坐标 (${target.x}, ${target.y})` : `已点击 ${target.selector}` };
+    },
+    async drag(botId, target) {
+      calls.push(`drag:${botId}:${target.fromSelector ?? `${target.fromX},${target.fromY}`}->${target.toSelector ?? `${target.toX},${target.toY}`}`);
+      return { ok: true, detail: "已完成拖拽" };
     },
     async type(botId, target) {
       calls.push(`type:${botId}:${target.selector}:${target.text}:${!!target.submit}`);
@@ -146,11 +155,32 @@ function mockHost(): BrowserHost & { calls: string[]; snapshots: BrowserSnapshot
       };
     },
     async networkLogs(botId, opts) {
-      calls.push(`network:${botId}:${!!opts?.failedOnly}`);
+      calls.push(`network:${botId}:${!!opts?.failedOnly}:${!!opts?.includeBody}`);
       return {
         ok: true,
-        items: [{ method: "POST", url: "https://a.test/api/save", statusCode: 500, resourceType: "xhr", failed: true, at: Date.now() }],
+        items: [{
+          method: "POST",
+          url: "https://a.test/api/save",
+          statusCode: 500,
+          resourceType: "xhr",
+          failed: true,
+          responseBody: opts?.includeBody ? '{"error":"DB_LOCK_TIMEOUT"}' : undefined,
+          at: Date.now(),
+        }],
       };
+    },
+    async screenshot(botId, opts) {
+      calls.push(`screenshot:${botId}:${!!opts?.annotate}`);
+      const page = pages.get(botId) ?? { url: "about:blank", title: "" };
+      return { ok: true, dataUrl: "data:image/jpeg;base64,AAAA", url: page.url, title: page.title };
+    },
+    async pdf(botId, opts) {
+      calls.push(`pdf:${botId}:${opts?.filename ?? "default"}`);
+      const page = pages.get(botId) ?? { url: "about:blank", title: "" };
+      return { ok: true, path: `/tmp/${opts?.filename || "webpage"}.pdf`, url: page.url, title: page.title };
+    },
+    show(botId, on) {
+      calls.push(`show:${botId}:${on}`);
     },
     async keys(botId, keys) {
       calls.push(`keys:${botId}:${keys}`);
@@ -404,5 +434,62 @@ describe("browser automation upgrades", () => {
     const cl1 = await p.closeTab("b1", "t1");
     expect(cl1.ok).toBe(true);
     expect(p.snapshot("b1")?.phase).toBe("closed");
+  });
+
+  test("安全隔离、无抢屏、SoM 标注截屏、拖拽、右键、PDF 导出与网络响应体全闭环", async () => {
+    const host = mockHost();
+    const p = new BrowserPresence(host);
+
+    // 1) 拦截 file:// 与 javascript: 伪协议越权读取
+    const blocked1 = await p.open("b1", "file:///etc/passwd");
+    expect(blocked1.ok).toBe(false);
+    const blocked2 = await p.goto("b1", "javascript:alert(1)");
+    expect(blocked2.ok).toBe(false);
+
+    // 2) 后台 open / goto 不强行触发 host.show 抢占主窗口，且 state.open 为 true
+    const opened = await p.open("b1", "https://app.test");
+    expect(opened.ok).toBe(true);
+    expect(p.snapshot("b1")?.open).toBe(true);
+    expect(host.calls.some((c) => c.startsWith("show:"))).toBe(false);
+
+    // 3) 人工接管状态生命周期
+    p.setTakeover("b1", "请完成扫码登录");
+    expect(p.snapshot("b1")?.takeover).toBe(true);
+    expect(p.snapshot("b1")?.takeoverReason).toBe("请完成扫码登录");
+    p.clearTakeover("b1");
+    expect(p.snapshot("b1")?.takeover).toBe(false);
+
+    // 4) Set-of-Marks (SoM) 带编号截屏自动同步最新 snapshot refs
+    const som = await p.screenshot("b1", { annotate: true });
+    expect(som.ok).toBe(true);
+    if (som.ok) {
+      expect(som.output).toContain("Set-of-Marks");
+      expect(som.output).toContain("[e1]");
+    }
+    expect(host.calls).toContain("screenshot:b1:true");
+
+    // 5) 右键点击、元素到元素拖拽与导出 PDF
+    const rc = await p.click("b1", { ref: "e3", button: "right" });
+    expect(rc.ok).toBe(true);
+    expect(host.calls).toContain("click:b1:button.submit:right");
+
+    const dg = await p.drag("b1", { fromRef: "e1", toRef: "e3", steps: 10 });
+    expect(dg.ok).toBe(true);
+    expect(host.calls).toContain("drag:b1:#email->button.submit");
+
+    const pdf = await p.pdf("b1", { filename: "spec" });
+    expect(pdf.ok).toBe(true);
+    if (pdf.ok) expect(pdf.path).toBe("/tmp/spec.pdf");
+
+    // 6) 网络请求日志支持附带接口响应正文
+    const netWithBody = await p.networkLogs("b1", { failedOnly: true, includeBody: true });
+    expect(netWithBody.ok).toBe(true);
+    if (netWithBody.ok) expect(netWithBody.output).toContain("DB_LOCK_TIMEOUT");
+
+    // 7) 新工具 schema 注册齐全
+    expect(CORE_TOOL_META["browser.drag"]?.native).toBe(true);
+    expect(CORE_TOOL_META["browser.pdf"]?.native).toBe(true);
+    expect(summarizeToolCall("browser.screenshot", { annotate: true })).toContain("SoM");
+    expect(summarizeToolCall("browser.pdf", {})).toContain("PDF");
   });
 });

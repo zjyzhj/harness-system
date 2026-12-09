@@ -4,14 +4,17 @@ import { useAppStore } from "../store/appStore";
 
 const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
   { keys: ["⌘", "0"], label: "前往 Mission Control 作战总览" },
+  { keys: ["⌘", "I"], label: "前往收件箱统一分诊台（待办 / 审批 / 验收）" },
   { keys: ["⌘", "B"], label: "前往 Agent Board 任务看板 / DAG 依赖图" },
   { keys: ["⌘", "1"], label: "前往智能体对话与群聊工作台" },
+  { keys: ["⇧", "⌘", "F"], label: "切换全息电影作战室模式" },
   { keys: ["⌘", "\\"], label: "展开 / 收起右侧 Live Stage 实时舞台" },
   { keys: ["⌘", "K"], label: "打开全能命令面板" },
   { keys: ["⌘", ","], label: "打开设置中心（模型、主题与安全）" },
   { keys: ["⌘", "/"], label: "打开快捷键速查表" },
   { keys: ["⌥", "Space"], label: "全局呼出悬浮快问条（任意 App 内直派）" },
-  { keys: ["Enter"], label: "发送消息 / 执行中注入实时纠偏（Steer）" },
+  { keys: ["Enter"], label: "发送消息 / 执行中安全入队（零打断顺序执行）" },
+  { keys: ["⌘", "Enter"], label: "执行中向主控实时插话纠偏（Steer）" },
   { keys: ["Shift", "Enter"], label: "输入框换行" },
   { keys: ["Esc"], label: "关闭浮层或返回对话工作台" },
 ];
