@@ -59,6 +59,7 @@ import { playSound } from "../lib/soundscape";
 import { ContextMeterBar, LiveTeamTopology } from "./Visualizations";
 import { getBridge, formatError } from "../lib/bridge";
 import { collectSessionArtifacts } from "../lib/canvasArtifacts";
+import { detectScenarioArchitectIntent } from "@core/org-architect";
 
 interface SlashCmdItem {
   cmd: string;
@@ -67,6 +68,7 @@ interface SlashCmdItem {
 }
 
 const SLASH_COMMANDS: SlashCmdItem[] = [
+  { cmd: "/org ", desc: "描述业务场景，智能生成多部门编制、工具搭配并确认权限边界", badge: "架构师" },
   { cmd: "/compact", desc: "压缩早期上下文，释放模型窗口并降低成本", badge: "上下文" },
   { cmd: "/new", desc: "新建一条空白对话线程", badge: "会话" },
   { cmd: "/issue ", desc: "直接新建一条任务看板单（后接任务标题）", badge: "看板" },
@@ -261,6 +263,7 @@ export function ChatWorkspace() {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [input, setInput] = useState("");
+  const [dismissedOrgDraft, setDismissedOrgDraft] = useState<string | null>(null);
   const [thinkMode, setThinkMode] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [micRecording, setMicRecording] = useState(false);
@@ -753,6 +756,14 @@ export function ChatWorkspace() {
 
   const handleSend = async (override?: string) => {
     const text = (override ?? input).trim();
+    if (text === "/org" || text.startsWith("/org ")) {
+      const orgDesc = text.slice(4).trim();
+      setInput("");
+      useAppStore.getState().openOrgArchitect(
+        orgDesc ? { scenario: orgDesc, autoGenerate: true } : undefined,
+      );
+      return;
+    }
     if (isBusy && !override) {
       if ((!text && attachments.length === 0) || !activeSessionId) return;
       if (activeGroup) {
@@ -1218,6 +1229,9 @@ export function ChatWorkspace() {
         if (target) void selectGroup(target.id);
       } else if (type === "session" && id) {
         void selectSession(decodeSafe(id));
+      } else if (type === "org") {
+        const sc = id ? decodeSafe(id) : "";
+        useAppStore.getState().openOrgArchitect(sc ? { scenario: sc, autoGenerate: true } : undefined);
       } else if (type === "settings") {
         routeHubTarget(id || "models");
       } else {
@@ -2596,6 +2610,41 @@ export function ChatWorkspace() {
             </div>
           </div>
         )}
+
+        {/* 对话输入态联动：检测到用户描述多部门/新场景团队需求时，内联唤起部门与边界搭配确认卡 */}
+        {!isBusy &&
+          input.trim() !== dismissedOrgDraft &&
+          detectScenarioArchitectIntent(input).matched && (
+            <div className="mx-auto mb-2 flex max-w-4xl flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--accent)]/40 bg-[var(--accent-soft)]/35 px-3.5 py-2 text-xs">
+              <div className="flex min-w-0 items-center gap-2 text-[var(--fg-primary)]">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                <span className="truncate">
+                  检测到多角色/部门协作场景：可先生成<strong>多梯度部门与工具搭配</strong>，确认职责红线与沙箱边界后再一键组建
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const draftScenario = input.trim();
+                    setInput("");
+                    useAppStore.getState().openOrgArchitect({ scenario: draftScenario, autoGenerate: true });
+                  }}
+                  className="cursor-pointer rounded-xl bg-[var(--accent)] px-3 py-1 text-[11px] font-semibold text-white hover:opacity-90"
+                >
+                  智能生成部门与边界
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDismissedOrgDraft(input.trim())}
+                  title="暂不唤起，直接按普通消息发送"
+                  className="cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
         <div
           className={`mx-auto max-w-4xl rounded-2xl border p-2.5 transition-all ${

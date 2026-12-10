@@ -1,0 +1,2461 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Sparkles,
+  X,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Users,
+  Building2,
+  Plus,
+  Trash2,
+  FolderOpen,
+  Wand2,
+  Undo2,
+  Check,
+  CheckCircle2,
+  Loader2,
+  Terminal,
+  Globe,
+  Clock,
+  Workflow,
+  Blocks,
+  BookmarkPlus,
+  Crown,
+  ChevronDown,
+  ChevronRight,
+  AlertTriangle,
+  Lock,
+  Layers,
+  RotateCcw,
+  Cpu,
+} from "lucide-react";
+import {
+  attachExistingBotMatches,
+  compileMemberSystemPrompt,
+  type OrgArchitectResult,
+  type OrgBlueprintVariant,
+  type OrgComputerMode,
+  type OrgConsentMode,
+  type OrgDepartmentSpec,
+  type OrgEnvironmentContext,
+  type OrgMemberDraft,
+  type OrgMemberMergeStrategy,
+  type OrgReasoningMode,
+  type OrgVariantTier,
+} from "@core/org-architect";
+import { saveCustomPlaybook, type TeamPlaybookPackage } from "../lib/teamPlaybooks";
+import { useAppStore } from "../store/appStore";
+import { getBridge, formatError } from "../lib/bridge";
+import { playSound } from "../lib/soundscape";
+
+const SCENARIO_PRESETS: Array<{ label: string; prompt: string }> = [
+  {
+    label: "全栈研发 + 红队审阅",
+    prompt: "我们要开发并重构一套多模块全栈工程，需要架构主控拆单、执行手写代码跑单测，以及独立的红队 Diff 安全审阅与 QA 验收部门，执行与审阅严格分权。",
+  },
+  {
+    label: "跨境电商选品 · 种草 · 合规",
+    prompt: "运营一个跨境独立站与小红书内容矩阵：需要挖掘竞品差评痛点选品、产出多模态种草文案与信息卡，并配独立的广告法合规审查与网页后台草稿代办。",
+  },
+  {
+    label: "投研量化 · 回测 · 独立风控",
+    prompt: "开展量化策略因子挖掘与宏观投研：需要一手财报信源追踪、本地向量化回测脚本验证，以及拥有一票否决权的独立风控官核查未来函数与过拟合。",
+  },
+  {
+    label: "深度课题 · 红蓝对抗证伪",
+    prompt: "针对前沿技术与商业尽调课题开展深度研究：设立首席研究立论、一手文献检索、数据建模实验，以及专门唱反调找反例的独立证伪验证部门。",
+  },
+  {
+    label: "高敏合同票据 · 法务财务双审",
+    prompt: "处理企业日常采购合同与财务报销票据：只读批量提取 PDF/表格要素台账，由法务财务风控岗独立排查违约陷阱与金额差错，所有原件严禁覆写。",
+  },
+];
+
+const QUICK_REFINE_CHIPS = [
+  "增加一个独立法务与隐私合规审阅岗，禁止写文件和外网传输",
+  "全员审批边界收紧为「每次询问（最高安全护栏）」",
+  "精简为核心双人制衡搭档，去掉定时例行",
+  "补充一条工作日早上 9 点的进展与阻塞风险巡检例行",
+];
+
+const QUICK_FORBIDDEN_SNIPPETS = [
+  "严禁修改或删除工作区外任何宿主文件",
+  "严禁未经审批直接对外发布或推送远端",
+  "严禁在输出或外发消息中暴露明文密钥与隐私数据",
+  "严禁越过独立审阅岗直接宣告高风险任务完结",
+];
+
+const CONSENT_META: Record<OrgConsentMode, { label: string; desc: string; badgeClass: string }> = {
+  ask: {
+    label: "每次询问",
+    desc: "写文件、命令与敏感动作均须人工批准",
+    badgeClass: "border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-300",
+  },
+  auto: {
+    label: "安全自动",
+    desc: "授权目录内自动执行，越界/高危必问",
+    badgeClass: "border-sky-500/40 bg-sky-500/12 text-sky-600 dark:text-sky-300",
+  },
+  always: {
+    label: "高度信任",
+    desc: "除强审批红线外尽量自动放行",
+    badgeClass: "border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:text-emerald-300",
+  },
+};
+
+function variantToCustomPlaybook(variant: OrgBlueprintVariant, scenario: string): TeamPlaybookPackage {
+  const activeMembers = variant.members.filter((m) => m.enabled);
+  const enabledNames = new Set(activeMembers.map((m) => m.name));
+  return {
+    schema: "harness-team/v1",
+    id: `ai-org-${Date.now().toString(36)}`,
+    name: variant.title,
+    tagline: variant.badge,
+    description: `${variant.summary}（场景：${scenario.slice(0, 80)}）`,
+    accent: variant.accent || "#2563eb",
+    custom: true,
+    exportedAt: new Date().toISOString(),
+    recommendedPlugins: variant.recommendedPlugins,
+    members: activeMembers.map((m) => ({
+      name: m.name,
+      role: m.role,
+      persona: m.persona,
+      section: m.section,
+      systemPrompt: compileMemberSystemPrompt(m),
+      isMaster: m.isMaster,
+      chiefOfStaff: m.chiefOfStaff,
+      managedSections: m.managedSections,
+      modelHint: m.modelHint || m.boundary.agentCli,
+      computer: m.boundary.computer,
+      reasoning: m.reasoning,
+      permissionMode: m.boundary.consentMode,
+      disabledSkills: m.boundary.disabledSkills,
+    })),
+    groups: variant.groups
+      .filter((g) => g.enabled)
+      .map((g) => ({
+        name: g.name,
+        goal: g.goal,
+        memberNames: g.memberNames.filter((n) => enabledNames.has(n)),
+      }))
+      .filter((g) => g.memberNames.length >= 2),
+    routines: variant.routines
+      .filter((r) => r.enabled && enabledNames.has(r.botName))
+      .map((r) => ({
+        name: r.name,
+        botName: r.botName,
+        cron: r.cron,
+        prompt: r.prompt,
+        enabledByDefault: r.activateImmediately,
+      })),
+  };
+}
+
+export function ScenarioOrgArchitectModal() {
+  const open = useAppStore((s) => s.orgArchitectOpen);
+  const seed = useAppStore((s) => s.orgArchitectSeed);
+  const closeOrgArchitect = useAppStore((s) => s.closeOrgArchitect);
+  const bots = useAppStore((s) => s.bots);
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
+  const refreshBots = useAppStore((s) => s.refreshBots);
+  const refreshGroups = useAppStore((s) => s.refreshGroups);
+  const setSpace = useAppStore((s) => s.setSpace);
+  const setHoloViewMode = useAppStore((s) => s.setHoloViewMode);
+  const selectGroup = useAppStore((s) => s.selectGroup);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [scenario, setScenario] = useState("");
+  const [preferredCwd, setPreferredCwd] = useState("");
+  const [strictIsolation, setStrictIsolation] = useState(false);
+  const [selectedProviderId, setSelectedProviderId] = useState("");
+  const [aiError, setAiError] = useState<string | null>(null);
+
+  const [envCtx, setEnvCtx] = useState<OrgEnvironmentContext & { defaultWorkspace?: string; airGapMode?: boolean }>({});
+  const [generating, setGenerating] = useState(false);
+  const [refining, setRefining] = useState(false);
+  const [deploying, setDeploying] = useState(false);
+  const [streamProgress, setStreamProgress] = useState<{
+    mode: "generate" | "refine";
+    phase: "connecting" | "thinking" | "generating";
+    providerLabel: string;
+    thinkingChars: number;
+    outputChars: number;
+    elapsedMs: number;
+  } | null>(null);
+
+  const [archResult, setArchResult] = useState<OrgArchitectResult | null>(null);
+  const [activeTier, setActiveTier] = useState<OrgVariantTier>("balanced");
+  const [draft, setDraft] = useState<OrgBlueprintVariant | null>(null);
+  const [historyStack, setHistoryStack] = useState<OrgBlueprintVariant[]>([]);
+  const [latestChangeLog, setLatestChangeLog] = useState<string[]>([]);
+
+  const [leftTab, setLeftTab] = useState<"topology" | "combos">("topology");
+  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
+  const [refineInput, setRefineInput] = useState("");
+
+  // 边界编辑临时输入框
+  const [newRespText, setNewRespText] = useState("");
+  const [newForbidText, setNewForbidText] = useState("");
+  const [newGateText, setNewGateText] = useState("");
+  const [addingDeptName, setAddingDeptName] = useState("");
+  const [showAddDept, setShowAddDept] = useState(false);
+  const [showPromptPreview, setShowPromptPreview] = useState(false);
+
+  const existingSummaries = useMemo(
+    () =>
+      bots.map((b) => ({
+        id: b.id,
+        name: b.name,
+        role: b.role,
+        persona: b.persona,
+        section: b.section,
+        isMaster: b.isMaster,
+      })),
+    [bots],
+  );
+
+  // 打开时拉取本机真实环境（CLI、插件、MCP、技能）
+  useEffect(() => {
+    if (!open) return;
+    const api = getBridge();
+    if (!api?.orgArchitect?.environment) return;
+    void api.orgArchitect
+      .environment()
+      .then((res) => {
+        if (res && typeof res === "object") {
+          setEnvCtx(res);
+          const list = Array.isArray(res.providers) ? res.providers : [];
+          setSelectedProviderId((cur) => {
+            if (cur && list.some((p: { id: string }) => p.id === cur)) return cur;
+            const def = list.find((p: { isDefault?: boolean }) => p.isDefault) ?? list[0];
+            return def?.id ?? "";
+          });
+        }
+      })
+      .catch(() => {});
+  }, [open]);
+
+  // 订阅主进程流式生成进度
+  useEffect(() => {
+    if (!open) return;
+    const off = getBridge()?.onOrgArchitectProgress?.((ev: any) => {
+      if (ev && typeof ev === "object") {
+        setStreamProgress(ev);
+      }
+    });
+    return () => {
+      off?.();
+    };
+  }, [open]);
+
+  const runGenerate = useCallback(
+    async (customScenario?: string) => {
+      const text = String(customScenario ?? scenario).trim();
+      if (!text || generating) return;
+      const api = getBridge();
+      if (!api?.orgArchitect?.generate) {
+        setAiError("未连接到 Harness 桌面主进程，无法调用 AI 模型生成搭配。");
+        return;
+      }
+      setGenerating(true);
+      setStreamProgress(null);
+      setAiError(null);
+      setLatestChangeLog([]);
+      setHistoryStack([]);
+      try {
+        const res: OrgArchitectResult = await api.orgArchitect.generate(text, {
+          preferredCwd: preferredCwd.trim() || undefined,
+          strictIsolation,
+          providerId: selectedProviderId || undefined,
+        });
+        // 确保与前端最新 bots 列表同步冲突检测
+        const syncedVariants = res.variants.map((v) => attachExistingBotMatches(v, existingSummaries));
+        const synced: OrgArchitectResult = { ...res, variants: syncedVariants };
+        setArchResult(synced);
+        const recVar =
+          synced.variants.find((v) => v.tier === synced.recommendedTier) ??
+          synced.variants[1] ??
+          synced.variants[0] ??
+          null;
+        if (recVar) {
+          setActiveTier(recVar.tier);
+          const cloned = structuredClone(recVar);
+          setDraft(cloned);
+          setSelectedMemberId(cloned.members[0]?.id ?? null);
+        }
+        playSound("tick", soundEnabled);
+      } catch (err) {
+        const msg = formatError(err);
+        setAiError(msg);
+        pushToast({ tone: "error", title: "AI 生成部门搭配失败", detail: msg });
+      } finally {
+        setGenerating(false);
+        setStreamProgress(null);
+      }
+    },
+    [scenario, preferredCwd, strictIsolation, selectedProviderId, existingSummaries, generating, soundEnabled, pushToast],
+  );
+
+  // 响应从外部（聊天流、命令面板、Omnibar、Bot 工具）带种子场景唤起
+  useEffect(() => {
+    if (!open || !seed) return;
+    if (seed.scenario) {
+      setScenario(seed.scenario);
+      if (seed.autoGenerate) {
+        void runGenerate(seed.scenario);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, seed?.nonce]);
+
+  // Esc 关闭弹窗
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !generating && !refining && !deploying) {
+        closeOrgArchitect();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, generating, refining, deploying, closeOrgArchitect]);
+
+  const handleSwitchTier = (tier: OrgVariantTier) => {
+    if (!archResult) return;
+    const target = archResult.variants.find((v) => v.tier === tier);
+    if (!target) return;
+    if (draft) setHistoryStack((prev) => [...prev.slice(-8), structuredClone(draft)]);
+    const next = attachExistingBotMatches(structuredClone(target), existingSummaries);
+    setActiveTier(tier);
+    setDraft(next);
+    setSelectedMemberId(next.members[0]?.id ?? null);
+    setLatestChangeLog([`已切换至「${target.title}」编制基底`]);
+    playSound("tick", soundEnabled);
+  };
+
+  const commitDraftUpdate = (updater: (cur: OrgBlueprintVariant) => OrgBlueprintVariant, recordHistory = false) => {
+    setDraft((cur) => {
+      if (!cur) return cur;
+      if (recordHistory) {
+        setHistoryStack((prev) => [...prev.slice(-8), structuredClone(cur)]);
+      }
+      return attachExistingBotMatches(updater(structuredClone(cur)), existingSummaries, {
+        preserveUserChoices: true,
+      });
+    });
+  };
+
+  const selectedMember = useMemo(
+    () => draft?.members.find((m) => m.id === selectedMemberId) ?? draft?.members[0] ?? null,
+    [draft, selectedMemberId],
+  );
+
+  const updateSelectedMember = (updater: (m: OrgMemberDraft) => OrgMemberDraft) => {
+    if (!selectedMember) return;
+    const targetId = selectedMember.id;
+    commitDraftUpdate((cur) => {
+      const prevMember = cur.members.find((x) => x.id === targetId);
+      const oldName = prevMember?.name;
+      cur.members = cur.members.map((m) => {
+        if (m.id !== targetId) {
+          // 若当前成员被设为全局总主控，保持草案内部唯一主控
+          return m;
+        }
+        return updater(m);
+      });
+      const updated = cur.members.find((x) => x.id === targetId);
+      if (updated?.isMaster) {
+        cur.members = cur.members.map((m) => (m.id === targetId ? m : { ...m, isMaster: false }));
+      }
+      if (updated && oldName && oldName !== updated.name) {
+        cur.groups = cur.groups.map((g) => ({
+          ...g,
+          memberNames: g.memberNames.map((n) => (n === oldName ? updated.name : n)),
+        }));
+        cur.routines = cur.routines.map((r) => (r.botName === oldName ? { ...r, botName: updated.name } : r));
+        cur.pipelines = cur.pipelines.map((p) => ({
+          ...p,
+          steps: p.steps.map((st) => (st.botName === oldName ? { ...st, botName: updated.name } : st)),
+        }));
+      }
+      // 若修改到了新部门名，自动补齐部门容器
+      if (updated && updated.section.trim() && !cur.departments.some((d) => d.name === updated.section.trim())) {
+        cur.departments.push({
+          id: `dept-custom-${Date.now().toString(36)}`,
+          name: updated.section.trim(),
+          mission: `负责「${updated.section.trim()}」专项职责履约`,
+          boundaryNote: "遵循岗位权限与跨部门交接边界",
+          color: "#0891b2",
+        });
+      }
+      return cur;
+    });
+  };
+
+  // 从另外两套梯度方案中提取当前方案尚未包含的特色岗位，供一键“混搭吸纳”
+  const mixableCandidates = useMemo(() => {
+    if (!archResult || !draft) return [];
+    const curNames = new Set(draft.members.map((m) => m.name));
+    const pool: OrgMemberDraft[] = [];
+    for (const v of archResult.variants) {
+      if (v.tier === activeTier) continue;
+      for (const m of v.members) {
+        if (!curNames.has(m.name) && !pool.some((p) => p.name === m.name)) {
+          pool.push(m);
+        }
+      }
+    }
+    return pool;
+  }, [archResult, draft, activeTier]);
+
+  const handleAbsorbCandidate = (cand: OrgMemberDraft) => {
+    commitDraftUpdate((cur) => {
+      const cloned: OrgMemberDraft = {
+        ...structuredClone(cand),
+        id: `mem-mix-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        enabled: true,
+        isMaster: false,
+      };
+      if (!cur.departments.some((d) => d.name === cloned.section)) {
+        cur.departments.push({
+          id: `dept-mix-${Date.now().toString(36)}`,
+          name: cloned.section,
+          mission: `承担「${cloned.section}」跨方案混搭专项职责`,
+          boundaryNote: "遵循最小权限与独立交接门禁",
+          color: "#6366f1",
+        });
+      }
+      cur.members.push(cloned);
+      if (cur.groups[0]) {
+        cur.groups[0].memberNames = Array.from(new Set([...cur.groups[0].memberNames, cloned.name]));
+      }
+      setSelectedMemberId(cloned.id);
+      return cur;
+    }, true);
+    setLatestChangeLog([`已跨方案混搭吸纳岗位「${cand.name}」（隶属 ${cand.section}）`]);
+    playSound("tick", soundEnabled);
+  };
+
+  const handleAddCustomMember = (deptName: string) => {
+    const newId = `mem-manual-${Date.now().toString(36)}`;
+    commitDraftUpdate((cur) => {
+      const idx = cur.members.length + 1;
+      const name = `专项成员 ${idx}`;
+      cur.members.push({
+        id: newId,
+        enabled: true,
+        name,
+        role: "专项执行与把关专员",
+        persona: "严谨专注、边界清晰、结论可执行",
+        section: deptName,
+        reasoning: "auto",
+        basePrompt: `在「${deptName}」围绕当前场景履行专项职责，严格遵守红线禁区与人工拍板节点。`,
+        mergeStrategy: "create_new",
+        boundary: {
+          responsibilities: [`负责「${deptName}」专项任务执行与质量自检`],
+          forbidden: ["严禁越出授权范围执行不可逆写操作或外发敏感数据"],
+          humanGates: ["涉及关键决策或对外变更时请用户确认"],
+          handoffTo: cur.members[0] ? [cur.members[0].name] : [],
+          consentMode: "ask",
+          computer: "off",
+          allowBrowser: false,
+          agentCwd: preferredCwd.trim() || undefined,
+          disabledSkills: [],
+          disabledPlugins: [],
+          disabledMcpServers: [],
+        },
+      });
+      if (cur.groups[0]) {
+        cur.groups[0].memberNames = Array.from(new Set([...cur.groups[0].memberNames, name]));
+      }
+      return cur;
+    }, true);
+    setSelectedMemberId(newId);
+  };
+
+  const handleAddDepartment = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = addingDeptName.trim();
+    if (!clean || !draft) return;
+    commitDraftUpdate((cur) => {
+      if (!cur.departments.some((d) => d.name === clean)) {
+        cur.departments.push({
+          id: `dept-${Date.now().toString(36)}`,
+          name: clean,
+          mission: `承担「${clean}」专业职能与协同把关`,
+          boundaryNote: "默认最小权限隔离，跨部门事项按契约交接",
+          color: "#059669",
+        });
+      }
+      return cur;
+    }, true);
+    setAddingDeptName("");
+    setShowAddDept(false);
+    handleAddCustomMember(clean);
+  };
+
+  const handleAiRefine = async (overrideInstruction?: string) => {
+    const instruction = String(overrideInstruction ?? refineInput).trim();
+    if (!instruction || !draft || refining) return;
+    const api = getBridge();
+    if (!api?.orgArchitect?.refine) {
+      pushToast({ tone: "error", title: "无法调用 AI 优化", detail: "桌面主进程未就绪" });
+      return;
+    }
+    setRefining(true);
+    setStreamProgress(null);
+    setAiError(null);
+    try {
+      const prevSnapshot = structuredClone(draft);
+      const res = await api.orgArchitect.refine({
+        scenario: scenario || archResult?.scenario || "",
+        instruction,
+        currentVariant: draft,
+        strictIsolation,
+        providerId: selectedProviderId || undefined,
+      });
+
+      setHistoryStack((prev) => [...prev.slice(-8), prevSnapshot]);
+      const nextDraft = attachExistingBotMatches(res.variant, existingSummaries, {
+        preserveUserChoices: true,
+      });
+      setDraft(nextDraft);
+      setLatestChangeLog(res.changeLog || []);
+      if (!overrideInstruction) setRefineInput("");
+      if (!nextDraft.members.some((m) => m.id === selectedMemberId)) {
+        setSelectedMemberId(nextDraft.members.find((m) => m.enabled)?.id ?? nextDraft.members[0]?.id ?? null);
+      }
+      playSound("tick", soundEnabled);
+    } catch (err) {
+      const msg = formatError(err);
+      setAiError(msg);
+      pushToast({ tone: "error", title: "AI 优化调整失败", detail: msg });
+    } finally {
+      setRefining(false);
+      setStreamProgress(null);
+    }
+  };
+
+  const handleUndoHistory = () => {
+    if (historyStack.length === 0) return;
+    const prev = historyStack[historyStack.length - 1]!;
+    setHistoryStack((s) => s.slice(0, -1));
+    setDraft(prev);
+    setLatestChangeLog(["已撤销上一轮修改，恢复至先前版本"]);
+    playSound("tick", soundEnabled);
+  };
+
+  const handleSaveAsPlaybook = () => {
+    if (!draft) return;
+    const activeCount = draft.members.filter((m) => m.enabled).length;
+    if (activeCount === 0) {
+      pushToast({ tone: "warn", title: "请至少保留 1 位启用成员后再保存剧本" });
+      return;
+    }
+    const pkg = variantToCustomPlaybook(draft, scenario || archResult?.scenario || draft.title);
+    saveCustomPlaybook(pkg);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("harness:playbooks-changed"));
+    }
+    playSound("chime", soundEnabled);
+    pushToast({
+      tone: "success",
+      title: `已保存至组织剧本画廊：「${pkg.name}」`,
+      detail: `含 ${pkg.members.length} 位成员护栏提示词与编排，可随时复用或导出 .harness-team.json`,
+      action: {
+        label: "前往剧本画廊",
+        onClick: () => {
+          closeOrgArchitect();
+          setSpace("capabilities", "playbooks");
+        },
+      },
+    });
+  };
+
+  const handleDeploy = async () => {
+    const api = getBridge();
+    if (!api || !draft || deploying) return;
+    const activeMembers = draft.members.filter((m) => m.enabled);
+    if (activeMembers.length === 0) {
+      pushToast({ tone: "warn", title: "请至少勾选 1 位要部署的部门成员" });
+      return;
+    }
+
+    setDeploying(true);
+    try {
+      const currentBots = useAppStore.getState().bots;
+      // 仅记录本次草案已启用并实际落盘/复用的岗位，绝不将未勾选成员的同名存量 Bot 静默卷入群聊或流水线
+      const deployedIdByName = new Map<string, string>();
+
+      let createdBots = 0;
+      let alignedBots = 0;
+      let reusedKeptBots = 0;
+      let syncedGroups = 0;
+      let createdRoutines = 0;
+      let createdPipelines = 0;
+      let installedPlugins = 0;
+
+      const syncBrowserCapability = async (botId: string, allowBrowser: boolean) => {
+        try {
+          if (allowBrowser) {
+            await api.consent?.grant?.(botId, "browser:open", { note: "org-architect:browser" });
+          } else {
+            await api.consent?.revoke?.(botId, "browser:open");
+          }
+        } catch {
+          /* ignore */
+        }
+      };
+
+      const computeEffectiveDisabledMcps = (m: OrgMemberDraft): string[] => {
+        const set = new Set(m.boundary.disabledMcpServers);
+        if (m.boundary.computer === "off") {
+          set.add("computer");
+        } else {
+          set.delete("computer");
+        }
+        return Array.from(set);
+      };
+
+      for (const m of activeMembers) {
+        const compiledPrompt = compileMemberSystemPrompt(m);
+        const matchedBot =
+          m.matchedExistingBotId ? currentBots.find((b) => b.id === m.matchedExistingBotId) : undefined;
+
+        let targetBotId: string | undefined;
+
+        if (matchedBot && m.mergeStrategy === "reuse_keep") {
+          targetBotId = matchedBot.id;
+          deployedIdByName.set(m.name, targetBotId);
+          reusedKeptBots++;
+          continue;
+        }
+
+        const effectiveDisabledMcps = computeEffectiveDisabledMcps(m);
+
+        if (matchedBot && m.mergeStrategy === "reuse_align") {
+          targetBotId = matchedBot.id;
+          await api.bots.update(targetBotId, {
+            role: m.role,
+            persona: m.persona,
+            systemPrompt: compiledPrompt,
+            section: m.section || null,
+            ...(m.isMaster ? { isMaster: true } : {}),
+            chiefOfStaff: Boolean(m.chiefOfStaff),
+            managedSections: m.managedSections?.length ? m.managedSections : null,
+            computer: m.boundary.computer,
+            reasoning: m.reasoning,
+            ...(m.boundary.agentCli ? { agentCli: m.boundary.agentCli } : {}),
+            ...(m.boundary.agentCwd ? { agentCwd: m.boundary.agentCwd } : {}),
+            applySmartPermissions: true,
+            permissionMode: m.boundary.consentMode,
+            ...(m.boundary.disabledSkills.length ? { disabledSkills: m.boundary.disabledSkills } : {}),
+            ...(m.boundary.disabledPlugins.length ? { disabledPlugins: m.boundary.disabledPlugins } : {}),
+            disabledMcpServers: effectiveDisabledMcps,
+          });
+          await api.consent?.setMode?.(targetBotId, m.boundary.consentMode).catch(() => {});
+          await syncBrowserCapability(targetBotId, m.boundary.allowBrowser);
+          deployedIdByName.set(m.name, targetBotId);
+          alignedBots++;
+          continue;
+        }
+
+        // create_new（若与现有同名，主进程 bots:create 会自动加序号避重名，绝不覆盖原智能体）
+        const created = await api.bots.create(`${m.name}，${m.role}，${m.persona}`, {
+          name: m.name,
+          role: m.role,
+          persona: m.persona,
+          systemPrompt: compiledPrompt,
+          permissionMode: m.boundary.consentMode,
+        });
+        targetBotId = created?.id;
+        if (targetBotId) {
+          await api.bots.update(targetBotId, {
+            section: m.section || null,
+            ...(m.isMaster ? { isMaster: true } : {}),
+            chiefOfStaff: Boolean(m.chiefOfStaff),
+            managedSections: m.managedSections?.length ? m.managedSections : null,
+            ...(m.providerId ? { providerId: m.providerId } : {}),
+            ...(m.modelHint ? { model: m.modelHint } : {}),
+            computer: m.boundary.computer,
+            reasoning: m.reasoning,
+            ...(m.boundary.agentCli ? { agentCli: m.boundary.agentCli } : {}),
+            ...(m.boundary.agentCwd ? { agentCwd: m.boundary.agentCwd } : {}),
+            applySmartPermissions: true,
+            permissionMode: m.boundary.consentMode,
+            ...(m.boundary.disabledSkills.length ? { disabledSkills: m.boundary.disabledSkills } : {}),
+            ...(m.boundary.disabledPlugins.length ? { disabledPlugins: m.boundary.disabledPlugins } : {}),
+            disabledMcpServers: effectiveDisabledMcps,
+          });
+          await api.consent?.setMode?.(targetBotId, m.boundary.consentMode).catch(() => {});
+          await syncBrowserCapability(targetBotId, m.boundary.allowBrowser);
+          deployedIdByName.set(m.name, targetBotId);
+          createdBots++;
+        }
+      }
+
+      // 把空部门也同步写入本地团队地图可见列表（若某部门成员被暂时关闭，部门壳也能保留）
+      try {
+        const rawSaved = localStorage.getItem("harness_empty_depts");
+        const parsed = rawSaved ? JSON.parse(rawSaved) : [];
+        const mergedDepts = Array.from(
+          new Set([
+            ...(Array.isArray(parsed) ? parsed : []),
+            ...draft.departments.map((d) => d.name.trim()).filter(Boolean),
+          ]),
+        );
+        localStorage.setItem("harness_empty_depts", JSON.stringify(mergedDepts));
+      } catch {
+        /* ignore */
+      }
+
+      // 部署协同群聊
+      let firstDeployedGroupId: string | null = null;
+      const currentGroups = useAppStore.getState().groups;
+      for (const g of draft.groups.filter((x) => x.enabled)) {
+        const memberIds = Array.from(
+          new Set(g.memberNames.map((n) => deployedIdByName.get(n)).filter((id): id is string => !!id)),
+        );
+        if (memberIds.length < 2) continue;
+        const existingGroup = currentGroups.find((x) => x.name === g.name);
+        if (!existingGroup) {
+          const createdGrp = await api.groups.create(g.name, memberIds, {
+            settings: { goal: g.goal, relay: true, maxTurns: g.maxTurns || 6 },
+          });
+          if (createdGrp?.id && !firstDeployedGroupId) firstDeployedGroupId = createdGrp.id;
+          syncedGroups++;
+        } else {
+          const merged = Array.from(new Set([...existingGroup.members, ...memberIds]));
+          await api.groups.update(existingGroup.id, {
+            members: merged,
+            settings: {
+              ...existingGroup.settings,
+              goal: g.goal || existingGroup.settings?.goal,
+              relay: true,
+              maxTurns: g.maxTurns || existingGroup.settings?.maxTurns || 6,
+            },
+          });
+          if (!firstDeployedGroupId) firstDeployedGroupId = existingGroup.id;
+          syncedGroups++;
+        }
+      }
+
+      // 部署可选定时例行（默认暂停态落盘，除非用户主动打开 activateImmediately）
+      if (api.tasks?.create) {
+        const existingTasks = ((await api.tasks.list?.().catch(() => [])) ?? []) as Array<{
+          name?: string;
+          botId?: string;
+        }>;
+        for (const r of draft.routines.filter((x) => x.enabled)) {
+          const botId = deployedIdByName.get(r.botName);
+          if (!botId) continue;
+          if (existingTasks.some((t) => t.name === r.name && t.botId === botId)) continue;
+          try {
+            const createdTask = await api.tasks.create({
+              botId,
+              name: r.name,
+              cron: r.cron,
+              prompt: r.prompt,
+              kind: "cron",
+            });
+            if (createdTask?.id && !r.activateImmediately) {
+              await api.tasks.setEnabled?.(createdTask.id, false);
+            }
+            createdRoutines++;
+          } catch {
+            /* 单条失败不阻塞全局落盘 */
+          }
+        }
+      }
+
+      // 部署可选事件驱动流水线草稿（默认暂停态落盘）
+      if (api.pipelines?.upsert) {
+        for (const p of draft.pipelines.filter((x) => x.enabled)) {
+          const resolvedSteps = p.steps
+            .map((st, idx) => {
+              const botId = deployedIdByName.get(st.botName) ?? Array.from(deployedIdByName.values())[0] ?? "";
+              if (!botId) return null;
+              return {
+                id: st.id || `st_${idx + 1}`,
+                title: st.title,
+                botId,
+                promptTemplate: st.promptTemplate,
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => !!x);
+          if (resolvedSteps.length === 0) continue;
+          try {
+            await api.pipelines.upsert({
+              name: p.name,
+              description: p.description,
+              enabled: Boolean(p.activateImmediately),
+              trigger: p.trigger,
+              steps: resolvedSteps,
+              createIssueOnFinish: p.createIssueOnFinish,
+            });
+            createdPipelines++;
+          } catch {
+            /* 单条流水线异常不阻塞 */
+          }
+        }
+      }
+
+      // 安装勾选的推荐插件
+      if (draft.recommendedPlugins.length > 0 && api.plugins?.install) {
+        for (const pid of draft.recommendedPlugins) {
+          try {
+            const pr = await api.plugins.install(pid);
+            if (pr?.ok) installedPlugins++;
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
+      await Promise.all([refreshBots(), refreshGroups()]);
+      playSound("chime", soundEnabled);
+
+      const parts = [
+        createdBots > 0 ? `新建 ${createdBots} 位成员` : null,
+        alignedBots > 0 ? `对齐复用 ${alignedBots} 位` : null,
+        reusedKeptBots > 0 ? `原样复用 ${reusedKeptBots} 位` : null,
+        syncedGroups > 0 ? `${syncedGroups} 个作战群` : null,
+        createdRoutines > 0 ? `${createdRoutines} 条例行` : null,
+        createdPipelines > 0 ? `${createdPipelines} 条流水线` : null,
+        installedPlugins > 0 ? `配齐 ${installedPlugins} 款插件` : null,
+      ].filter(Boolean);
+
+      closeOrgArchitect();
+      pushToast({
+        tone: "success",
+        title: `已按边界组建「${draft.title}」`,
+        detail: parts.join(" · ") || "部门与权限护栏已生效",
+        action: firstDeployedGroupId
+          ? {
+              label: "进入作战群开干",
+              onClick: () => {
+                setSpace("chat");
+                void selectGroup(firstDeployedGroupId!);
+              },
+            }
+          : {
+              label: "查看团队地图",
+              onClick: () => {
+                setHoloViewMode("org");
+                setSpace("mission");
+              },
+            },
+      });
+    } catch (err) {
+      pushToast({ tone: "error", title: "部署部门与搭配失败", detail: formatError(err) });
+    } finally {
+      setDeploying(false);
+    }
+  };
+
+  // 部署前实时统计摘要
+  const deployStats = useMemo(() => {
+    if (!draft) return null;
+    const enabledMembers = draft.members.filter((m) => m.enabled);
+    const deptNames = new Set(enabledMembers.map((m) => m.section));
+    const newCount = enabledMembers.filter(
+      (m) => !m.matchedExistingBotId || m.mergeStrategy === "create_new",
+    ).length;
+    const reuseCount = enabledMembers.length - newCount;
+    const groupCount = draft.groups.filter((g) => g.enabled && g.memberNames.length >= 2).length;
+    const routineCount = draft.routines.filter((r) => r.enabled).length;
+    const pipelineCount = draft.pipelines.filter((p) => p.enabled).length;
+    return {
+      deptCount: Math.max(deptNames.size, draft.departments.length),
+      memberCount: enabledMembers.length,
+      newCount,
+      reuseCount,
+      groupCount,
+      routineCount,
+      pipelineCount,
+    };
+  }, [draft]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="AI 场景组织架构师"
+      data-occludes-webview="true"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-md sm:p-5"
+      onClick={() => {
+        if (!generating && !refining && !deploying) closeOrgArchitect();
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="craft-float flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-3xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] shadow-2xl"
+      >
+        {/* 顶栏 */}
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Building2 className="h-4.5 w-4.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="truncate text-sm font-semibold text-[var(--fg-primary)]">
+                  AI 场景组织架构师 · 智能部门与边界搭配台
+                </h2>
+                {archResult && (
+                  <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-500 dark:text-violet-300">
+                    AI 实时生成 · {archResult.modelLabel || archResult.providerName} · {archResult.domainLabel}
+                  </span>
+                )}
+              </div>
+              <p className="truncate text-[11px] text-[var(--fg-muted)]">
+                描述任务或业务场景 → 自动生成多梯度部门与工具搭配 → 逐岗确认职责禁区与沙箱权限 → AI 增量调优后一键落盘
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={closeOrgArchitect}
+            aria-label="关闭组织架构师"
+            className="cursor-pointer rounded-xl p-1.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* 主体滚动区 */}
+        <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {/* 第一层：场景描述与生成控制面板 */}
+          <div className="specular-card space-y-3 rounded-2xl p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--fg-primary)]">
+                <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>1. 描述你的任务或业务场景</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {SCENARIO_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => {
+                      setScenario(p.prompt);
+                      void runGenerate(p.prompt);
+                    }}
+                    className="cursor-pointer rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[10.5px] text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <textarea
+              rows={2}
+              value={scenario}
+              onChange={(e) => setScenario(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void runGenerate();
+                }
+              }}
+              placeholder="例如：我们要做一个跨平台研发与上线任务，需要架构师拆单、执行手改代码跑测试、独立红队安全审阅官把关，且未经我确认不能推送外部或删改原件…（⌘Enter 立即生成）"
+              className="w-full resize-none rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                {/* 可选工作目录绑定 */}
+                <div className="flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1">
+                  <FolderOpen className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                  <input
+                    value={preferredCwd}
+                    onChange={(e) => setPreferredCwd(e.target.value)}
+                    placeholder="可选：绑定本地仓库/工作目录"
+                    className="w-44 bg-transparent font-mono text-[11px] text-[var(--fg-primary)] outline-none placeholder:text-[var(--fg-muted)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await getBridge()?.coding?.pickDir?.();
+                      if (picked) setPreferredCwd(picked);
+                    }}
+                    className="cursor-pointer rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                  >
+                    浏览
+                  </button>
+                </div>
+
+                {/* 高敏严格边界预设开关 */}
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[var(--fg-secondary)] select-none">
+                  <input
+                    type="checkbox"
+                    checked={strictIsolation}
+                    onChange={(e) => setStrictIsolation(e.target.checked)}
+                    className="accent-[var(--accent)]"
+                  />
+                  <Lock className="h-3 w-3 text-amber-500" />
+                  <span>高敏严格隔离（默认每次询问 + 最小权限）</span>
+                </label>
+
+                {/* 用于生成的 AI 模型 / CLI 选择器（纯 AI 驱动，无本地硬编码造数） */}
+                <div className="flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1">
+                  <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  {(envCtx.providers?.length ?? 0) > 0 ? (
+                    <select
+                      value={selectedProviderId}
+                      onChange={(e) => setSelectedProviderId(e.target.value)}
+                      className="max-w-44 bg-transparent text-[11px] font-medium text-[var(--fg-primary)] outline-none"
+                    >
+                      {(envCtx.providers ?? []).map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                          {p.model ? ` · ${p.model}` : p.cliName ? ` (${p.cliName})` : ""}
+                          {p.isDefault ? " [默认]" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        closeOrgArchitect();
+                        setSpace("settings", "models");
+                      }}
+                      className="cursor-pointer text-[11px] font-medium text-amber-600 hover:underline dark:text-amber-300"
+                    >
+                      未配置 AI 模型，点击前往设置
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {generating ? (
+                <button
+                  type="button"
+                  onClick={() => void getBridge()?.orgArchitect?.cancel?.()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/12 px-4 py-2 text-xs font-semibold text-rose-500 hover:bg-rose-500/20"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>取消生成</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!scenario.trim() || (envCtx.providers?.length ?? 0) === 0}
+                  onClick={() => void runGenerate()}
+                  className="btn-apex-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>{archResult ? "AI 重新生成三套搭配" : "AI 生成部门与搭配"}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* AI 错误提示与一键重试/配置模型引导 */}
+          {aiError && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs">
+              <div className="flex min-w-0 items-center gap-2 text-rose-700 dark:text-rose-200">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-500" />
+                <span className="leading-relaxed">{aiError}</span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeOrgArchitect();
+                    setSpace("settings", "models");
+                  }}
+                  className="cursor-pointer rounded-lg border border-rose-500/35 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--fg-primary)] hover:border-[var(--accent)]"
+                >
+                  配置 AI 模型
+                </button>
+                {scenario.trim() && (envCtx.providers?.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    disabled={generating}
+                    onClick={() => void runGenerate()}
+                    className="cursor-pointer rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-40"
+                  >
+                    重新由 AI 生成
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 生成中实时流式进度与取消按钮 */}
+          {(generating || refining) && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/20 px-4 py-3 text-xs">
+              <div className="flex items-center gap-2.5">
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" />
+                <div>
+                  <div className="font-semibold text-[var(--fg-primary)]">
+                    {streamProgress?.phase === "generating"
+                      ? `AI 正在输出部门搭配方案 JSON（已生成 ${streamProgress.outputChars} 字符）…`
+                      : streamProgress?.phase === "thinking"
+                        ? `AI 正在深度构思部门分工与边界（已思考 ${streamProgress.thinkingChars} 字符）…`
+                        : `正在连接 ${streamProgress?.providerLabel || "AI 模型"} 并流式推演…`}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
+                    {streamProgress?.providerLabel ? `${streamProgress.providerLabel} · ` : ""}
+                    {streamProgress ? `已耗时 ${Math.max(1, Math.round(streamProgress.elapsedMs / 1000))} 秒` : "流式通道已建立，实时接收模型输出"}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void getBridge()?.orgArchitect?.cancel?.()}
+                className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:border-rose-500 hover:text-rose-500"
+              >
+                取消
+              </button>
+            </div>
+          )}
+
+          {/* 空态引导 */}
+          {!draft && !generating && !aiError && (
+            <div className="rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/45 px-6 py-10 text-center">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                <Layers className="h-5 w-5" />
+              </div>
+              <div className="mt-3 text-sm font-semibold text-[var(--fg-primary)]">
+                输入场景或点选上方灵感示例，由 AI 实时定制 3 套梯度部门与能力搭配
+              </div>
+              <p className="mx-auto mt-1 max-w-xl text-xs leading-relaxed text-[var(--fg-muted)]">
+                所有部门划分、岗位职责红线、本机终端权限、Coding CLI、MCP/插件隔离、协同作战群与例行/流水线均由你配置的 AI 模型按场景专属生成，不使用固定模板凑数。
+              </p>
+            </div>
+          )}
+
+          {/* 第二层：多套搭配方案切换 + 跨方案混搭吸纳 */}
+          {archResult && draft && (
+            <>
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
+                    <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>2. 选择编制搭配梯度（支持跨方案自由增删混搭）</span>
+                  </div>
+                  <span className="text-[11px] text-[var(--fg-muted)]">{archResult.rationale}</span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+                  {archResult.variants.map((v) => {
+                    const isSelected = activeTier === v.tier;
+                    const isRec = archResult.recommendedTier === v.tier;
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => handleSwitchTier(v.tier)}
+                        className={`cursor-pointer rounded-2xl border p-3.5 text-left transition-all ${
+                          isSelected
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)]/35 shadow-sm ring-1 ring-[var(--accent)]/40"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 hover:border-[var(--border-strong)]"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-xs font-semibold text-[var(--fg-primary)]">{v.title}</span>
+                          {isRec && (
+                            <span className="shrink-0 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[9.5px] font-semibold text-white">
+                              推荐
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 font-mono text-[10.5px] text-[var(--accent)]">{v.badge}</div>
+                        <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+                          {v.summary}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* 跨方案混搭吸纳池 */}
+                {mixableCandidates.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/60 px-3 py-2 text-[11px]">
+                    <span className="font-medium text-[var(--fg-secondary)]">跨方案混搭吸纳：</span>
+                    {mixableCandidates.map((cand) => (
+                      <button
+                        key={cand.name}
+                        type="button"
+                        onClick={() => handleAbsorbCandidate(cand)}
+                        title={`吸纳「${cand.section} · ${cand.role}」加入当前编制`}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--fg-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      >
+                        <Plus className="h-3 w-3 text-[var(--accent)]" />
+                        <span>{cand.name}</span>
+                        <span className="text-[var(--fg-muted)]">({cand.section})</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 第三层：左「部门拓扑与组合资产」+ 右「逐岗职责禁区与系统权限边界确认台」 */}
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+                {/* 左栏（5列）：部门与组合资产清单 */}
+                <div className="flex flex-col space-y-3 lg:col-span-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setLeftTab("topology")}
+                        className={`cursor-pointer rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                          leftTab === "topology"
+                            ? "bg-[var(--accent)] text-white"
+                            : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                        }`}
+                      >
+                        部门与成员 ({draft.members.filter((m) => m.enabled).length}/{draft.members.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLeftTab("combos")}
+                        className={`cursor-pointer rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                          leftTab === "combos"
+                            ? "bg-[var(--accent)] text-white"
+                            : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                        }`}
+                      >
+                        群聊·自动化·插件搭配
+                      </button>
+                    </div>
+
+                    {leftTab === "topology" && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAddDept((v) => !v)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      >
+                        <Plus className="h-3 w-3" />
+                        新建部门
+                      </button>
+                    )}
+                  </div>
+
+                  {showAddDept && leftTab === "topology" && (
+                    <form
+                      onSubmit={handleAddDepartment}
+                      className="flex items-center gap-1.5 rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] p-2"
+                    >
+                      <input
+                        autoFocus
+                        value={addingDeptName}
+                        onChange={(e) => setAddingDeptName(e.target.value)}
+                        placeholder="输入新部门名称，如：法务合规部"
+                        className="flex-1 bg-transparent px-1.5 text-xs text-[var(--fg-primary)] outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="cursor-pointer rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white"
+                      >
+                        添加
+                      </button>
+                    </form>
+                  )}
+
+                  {leftTab === "topology" ? (
+                    <div className="space-y-3">
+                      {draft.departments.map((dept: OrgDepartmentSpec) => {
+                        const deptMembers = draft.members.filter((m) => m.section === dept.name);
+                        return (
+                          <div
+                            key={dept.id}
+                            className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-3"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                    style={{ backgroundColor: dept.color }}
+                                  />
+                                  <span className="truncate text-xs font-semibold text-[var(--fg-primary)]">
+                                    {dept.name}
+                                  </span>
+                                  <span className="rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--fg-muted)]">
+                                    {deptMembers.filter((m) => m.enabled).length} 人
+                                  </span>
+                                </div>
+                                <input
+                                  value={dept.boundaryNote}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    commitDraftUpdate((cur) => {
+                                      cur.departments = cur.departments.map((d) =>
+                                        d.id === dept.id ? { ...d, boundaryNote: val } : d,
+                                      );
+                                      return cur;
+                                    });
+                                  }}
+                                  title="点击可直接修改部门权限与交接边界准则"
+                                  className="mt-1 w-full truncate bg-transparent text-[10.5px] text-[var(--fg-muted)] outline-none focus:text-[var(--fg-primary)]"
+                                />
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => handleAddCustomMember(dept.name)}
+                                title={`在「${dept.name}」新增岗位`}
+                                className="cursor-pointer rounded-lg p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent)]"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+
+                            <div className="mt-2.5 space-y-1.5">
+                              {deptMembers.map((m) => {
+                                const isSel = selectedMember?.id === m.id;
+                                const consentInfo = CONSENT_META[m.boundary.consentMode];
+                                return (
+                                  <div
+                                    key={m.id}
+                                    onClick={() => setSelectedMemberId(m.id)}
+                                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-2.5 py-2 transition-all ${
+                                      isSel
+                                        ? "border-[var(--accent)] bg-[var(--accent-soft)]/40 shadow-xs"
+                                        : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 hover:border-[var(--border-strong)]"
+                                    } ${!m.enabled ? "opacity-50" : ""}`}
+                                  >
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <input
+                                        type="checkbox"
+                                        checked={m.enabled}
+                                        onClick={(e) => e.stopPropagation()}
+                                        onChange={(e) => {
+                                          const checked = e.target.checked;
+                                          commitDraftUpdate((cur) => {
+                                            cur.members = cur.members.map((x) =>
+                                              x.id === m.id ? { ...x, enabled: checked } : x,
+                                            );
+                                            return cur;
+                                          });
+                                        }}
+                                        className="accent-[var(--accent)]"
+                                      />
+                                      <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-1">
+                                          <span className="truncate text-xs font-semibold text-[var(--fg-primary)]">
+                                            {m.name}
+                                          </span>
+                                          {m.isMaster && (
+                                            <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-600 dark:text-amber-300">
+                                              <Crown className="h-2.5 w-2.5" />
+                                              总主控
+                                            </span>
+                                          )}
+                                          {!m.isMaster && m.chiefOfStaff && (
+                                            <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[9.5px] font-medium text-[var(--accent)]">
+                                              主管
+                                            </span>
+                                          )}
+                                          {m.matchedExistingBotId && m.mergeStrategy !== "create_new" && (
+                                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 text-[9.5px] font-medium text-emerald-600 dark:text-emerald-300">
+                                              复用现有
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="truncate text-[10.5px] text-[var(--fg-muted)]">{m.role}</div>
+                                      </div>
+                                    </div>
+
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      {m.boundary.computer === "host" && (
+                                        <span title="开放本机终端与工程读写" className="rounded bg-[var(--bg-elevated)] p-1 text-emerald-500">
+                                          <Terminal className="h-3 w-3" />
+                                        </span>
+                                      )}
+                                      {m.boundary.allowBrowser && (
+                                        <span title="启用专属活体浏览器" className="rounded bg-[var(--bg-elevated)] p-1 text-sky-500">
+                                          <Globe className="h-3 w-3" />
+                                        </span>
+                                      )}
+                                      <span className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-medium ${consentInfo.badgeClass}`}>
+                                        {consentInfo.label}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                              {deptMembers.length === 0 && (
+                                <div className="py-2 text-center text-[11px] text-[var(--fg-muted)]">
+                                  暂无成员，点击右上角 + 添加岗位
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    /* 协同群聊 · 定时例行 · 事件流水线 · 推荐插件搭配页 */
+                    <div className="space-y-3 text-xs">
+                      {/* 协同作战群聊 */}
+                      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                            <Users className="h-3.5 w-3.5 text-[var(--accent)]" />
+                            <span>协同作战群聊 ({draft.groups.filter((g) => g.enabled).length})</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitDraftUpdate((cur) => {
+                                cur.groups.push({
+                                  id: `grp-${Date.now().toString(36)}`,
+                                  enabled: true,
+                                  name: `专项协作群 ${cur.groups.length + 1}`,
+                                  goal: "跨部门接力执行与质量复核",
+                                  memberNames: cur.members.filter((m) => m.enabled).map((m) => m.name),
+                                  maxTurns: 6,
+                                });
+                                return cur;
+                              })
+                            }
+                            className="cursor-pointer text-[11px] font-medium text-[var(--accent)] hover:underline"
+                          >
+                            + 新增协同群
+                          </button>
+                        </div>
+                        {draft.groups.map((g) => (
+                          <div key={g.id} className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="flex min-w-0 flex-1 items-center gap-1.5 font-medium text-[var(--fg-primary)]">
+                                <input
+                                  type="checkbox"
+                                  checked={g.enabled}
+                                  onChange={(e) => {
+                                    const on = e.target.checked;
+                                    commitDraftUpdate((cur) => {
+                                      cur.groups = cur.groups.map((x) => (x.id === g.id ? { ...x, enabled: on } : x));
+                                      return cur;
+                                    });
+                                  }}
+                                  className="accent-[var(--accent)]"
+                                />
+                                <input
+                                  value={g.name}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    commitDraftUpdate((cur) => {
+                                      cur.groups = cur.groups.map((x) => (x.id === g.id ? { ...x, name: val } : x));
+                                      return cur;
+                                    });
+                                  }}
+                                  className="min-w-0 flex-1 bg-transparent outline-none focus:underline"
+                                />
+                              </label>
+                              <span className="font-mono text-[10px] text-[var(--fg-muted)]">最多 {g.maxTurns} 轮接力</span>
+                            </div>
+                            <input
+                              value={g.goal}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                commitDraftUpdate((cur) => {
+                                  cur.groups = cur.groups.map((x) => (x.id === g.id ? { ...x, goal: val } : x));
+                                  return cur;
+                                });
+                              }}
+                              className="w-full bg-transparent text-[11px] text-[var(--fg-muted)] outline-none focus:text-[var(--fg-primary)]"
+                            />
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {draft.members
+                                .filter((m) => m.enabled)
+                                .map((m) => {
+                                  const inGrp = g.memberNames.includes(m.name);
+                                  return (
+                                    <button
+                                      key={m.id}
+                                      type="button"
+                                      onClick={() =>
+                                        commitDraftUpdate((cur) => {
+                                          cur.groups = cur.groups.map((x) =>
+                                            x.id !== g.id
+                                              ? x
+                                              : {
+                                                  ...x,
+                                                  memberNames: inGrp
+                                                    ? x.memberNames.filter((n) => n !== m.name)
+                                                    : [...x.memberNames, m.name],
+                                                },
+                                          );
+                                          return cur;
+                                        })
+                                      }
+                                      className={`cursor-pointer rounded-md px-1.5 py-0.5 text-[10px] transition-colors ${
+                                        inGrp
+                                          ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                                          : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
+                                      }`}
+                                    >
+                                      {inGrp ? "✓ " : "+ "}
+                                      {m.name}
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* 定时例行模板 */}
+                      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-3.5 space-y-2">
+                        <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                          <Clock className="h-3.5 w-3.5 text-amber-500" />
+                          <span>定时例行巡检搭配 ({draft.routines.filter((r) => r.enabled).length})</span>
+                        </div>
+                        {draft.routines.length === 0 ? (
+                          <p className="text-[11px] text-[var(--fg-muted)]">
+                            当前精简方案未附带定时例行；可在下方 AI 调优框输入“加一条每天早9点巡检例行”自动配齐。
+                          </p>
+                        ) : (
+                          draft.routines.map((r) => (
+                            <div key={r.id} className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="flex items-center gap-1.5 font-medium text-[var(--fg-primary)]">
+                                  <input
+                                    type="checkbox"
+                                    checked={r.enabled}
+                                    onChange={(e) => {
+                                      const on = e.target.checked;
+                                      commitDraftUpdate((cur) => {
+                                        cur.routines = cur.routines.map((x) => (x.id === r.id ? { ...x, enabled: on } : x));
+                                        return cur;
+                                      });
+                                    }}
+                                    className="accent-[var(--accent)]"
+                                  />
+                                  <span>{r.name}</span>
+                                </label>
+                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-secondary)]">
+                                  {r.cron} · @{r.botName}
+                                </span>
+                              </div>
+                              <p className="text-[10.5px] text-[var(--fg-muted)]">{r.prompt}</p>
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 pt-0.5 text-[10.5px] text-[var(--fg-secondary)]">
+                                <input
+                                  type="checkbox"
+                                  checked={r.activateImmediately}
+                                  onChange={(e) => {
+                                    const act = e.target.checked;
+                                    commitDraftUpdate((cur) => {
+                                      cur.routines = cur.routines.map((x) =>
+                                        x.id === r.id ? { ...x, activateImmediately: act } : x,
+                                      );
+                                      return cur;
+                                    });
+                                  }}
+                                  className="accent-[var(--accent)]"
+                                />
+                                <span>部署后立即开启定时（不勾选则以安全暂停态落盘）</span>
+                              </label>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      {/* 事件驱动流水线草稿 */}
+                      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-3.5 space-y-2">
+                        <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                          <Workflow className="h-3.5 w-3.5 text-emerald-500" />
+                          <span>事件驱动流水线搭配 ({draft.pipelines.filter((p) => p.enabled).length})</span>
+                        </div>
+                        {draft.pipelines.length === 0 ? (
+                          <p className="text-[11px] text-[var(--fg-muted)]">
+                            未附带事件流水线；可在下方输入“增加一条监听 Git 提交或下载文件夹的流水线”自动生成。
+                          </p>
+                        ) : (
+                          draft.pipelines.map((p) => (
+                            <div key={p.id} className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="flex items-center gap-1.5 font-medium text-[var(--fg-primary)]">
+                                  <input
+                                    type="checkbox"
+                                    checked={p.enabled}
+                                    onChange={(e) => {
+                                      const on = e.target.checked;
+                                      commitDraftUpdate((cur) => {
+                                        cur.pipelines = cur.pipelines.map((x) => (x.id === p.id ? { ...x, enabled: on } : x));
+                                        return cur;
+                                      });
+                                    }}
+                                    className="accent-[var(--accent)]"
+                                  />
+                                  <span>{p.name}</span>
+                                </label>
+                                <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-300">
+                                  {p.trigger.kind}
+                                </span>
+                              </div>
+                              <p className="text-[10.5px] text-[var(--fg-muted)]">{p.description}</p>
+                              <div className="text-[10px] text-[var(--fg-secondary)]">
+                                串联：{p.steps.map((s) => `${s.botName}(${s.title})`).join(" → ")}
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      {/* 推荐插件搭配 */}
+                      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-3.5 space-y-2">
+                        <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                          <Blocks className="h-3.5 w-3.5 text-violet-500" />
+                          <span>场景推荐官方插件配齐</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {["@harness/context-guard", "@harness/git-radar", "@harness/diagram-architect", "@harness/sqlite-studio", "@harness/focus-sprint"].map(
+                            (pid) => {
+                              const active = draft.recommendedPlugins.includes(pid);
+                              return (
+                                <button
+                                  key={pid}
+                                  type="button"
+                                  onClick={() =>
+                                    commitDraftUpdate((cur) => {
+                                      cur.recommendedPlugins = active
+                                        ? cur.recommendedPlugins.filter((x) => x !== pid)
+                                        : [...cur.recommendedPlugins, pid];
+                                      return cur;
+                                    })
+                                  }
+                                  className={`cursor-pointer rounded-lg border px-2 py-1 font-mono text-[10.5px] transition-colors ${
+                                    active
+                                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                      : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--fg-muted)]"
+                                  }`}
+                                >
+                                  {active ? "✓ " : "+ "}
+                                  {pid}
+                                </button>
+                              );
+                            },
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* 右栏（7列）：当前选中岗位的职责红线 & 运行沙箱边界确认器 */}
+                <div className="lg:col-span-7">
+                  {selectedMember ? (
+                    <div className="specular-card space-y-4 rounded-2xl p-4 text-xs">
+                      {/* 岗位身份与冲突合并策略头 */}
+                      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2">
+                            <Shield className="h-4 w-4 text-[var(--accent)]" />
+                            <span className="text-[13px] font-semibold text-[var(--fg-primary)]">
+                              3. 岗位职责与安全边界确认：{selectedMember.name}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[var(--fg-muted)]">
+                            修改下方职责范围、红线禁区或审批级别后，会自动实时编译进该智能体的护栏提示词与运行时沙箱
+                          </p>
+                        </div>
+
+                        {draft.members.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const delId = selectedMember.id;
+                              const delName = selectedMember.name;
+                              const nextSelected = draft.members.find((m) => m.id !== delId)?.id ?? null;
+                              commitDraftUpdate((cur) => {
+                                cur.members = cur.members.filter((m) => m.id !== delId);
+                                const fallbackOwner =
+                                  cur.members.find((m) => m.enabled && m.isMaster)?.name ??
+                                  cur.members.find((m) => m.enabled)?.name ??
+                                  cur.members[0]?.name ??
+                                  "";
+                                cur.members = cur.members.map((m) => ({
+                                  ...m,
+                                  boundary: {
+                                    ...m.boundary,
+                                    handoffTo: m.boundary.handoffTo.filter((n) => n !== delName),
+                                  },
+                                }));
+                                cur.groups = cur.groups.map((g) => ({
+                                  ...g,
+                                  memberNames: g.memberNames.filter((n) => n !== delName),
+                                }));
+                                cur.routines = cur.routines.map((r) =>
+                                  r.botName === delName
+                                    ? { ...r, botName: fallbackOwner, enabled: Boolean(fallbackOwner) && r.enabled }
+                                    : r,
+                                );
+                                cur.pipelines = cur.pipelines.map((p) => ({
+                                  ...p,
+                                  steps: p.steps.map((st) =>
+                                    st.botName === delName && fallbackOwner ? { ...st, botName: fallbackOwner } : st,
+                                  ),
+                                }));
+                                return cur;
+                              }, true);
+                              setSelectedMemberId(nextSelected);
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-rose-500 hover:bg-rose-500/10"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            移除该岗
+                          </button>
+                        )}
+                      </div>
+
+                      {/* 现有同名/同职能智能体冲突与复用边界 */}
+                      {selectedMember.matchedExistingBotId && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px]">
+                          <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-200">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                            <span>
+                              检测到工作台已有{selectedMember.matchedReason === "exact_name" ? "同名" : "同职能"}智能体「
+                              <strong>{selectedMember.matchedExistingBotName}</strong>」：
+                            </span>
+                          </div>
+                          <select
+                            value={selectedMember.mergeStrategy}
+                            onChange={(e) =>
+                              updateSelectedMember((m) => ({
+                                ...m,
+                                mergeStrategy: e.target.value as OrgMemberMergeStrategy,
+                              }))
+                            }
+                            className="rounded-lg border border-amber-500/40 bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--fg-primary)] outline-none"
+                          >
+                            <option value="reuse_align">复用并按当前边界更新职责与护栏</option>
+                            <option value="reuse_keep">仅拉入部门协同群，保留原配置不动</option>
+                            <option value="create_new">完全隔离：新建独立智能体（自动避重名）</option>
+                          </select>
+                        </div>
+                      )}
+
+                      {/* 基础信息与汇报线 */}
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                        <div>
+                          <label className="mb-1 block text-[10.5px] font-medium text-[var(--fg-muted)]">岗位名称</label>
+                          <input
+                            value={selectedMember.name}
+                            onChange={(e) => updateSelectedMember((m) => ({ ...m, name: e.target.value }))}
+                            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[10.5px] font-medium text-[var(--fg-muted)]">专业角色头衔</label>
+                          <input
+                            value={selectedMember.role}
+                            onChange={(e) => updateSelectedMember((m) => ({ ...m, role: e.target.value }))}
+                            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[10.5px] font-medium text-[var(--fg-muted)]">所属部门 (Section)</label>
+                          <input
+                            list="architect-dept-options"
+                            value={selectedMember.section}
+                            onChange={(e) => updateSelectedMember((m) => ({ ...m, section: e.target.value }))}
+                            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+                          />
+                          <datalist id="architect-dept-options">
+                            {draft.departments.map((d) => (
+                              <option key={d.id} value={d.name} />
+                            ))}
+                          </datalist>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)] px-3 py-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--fg-primary)]">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selectedMember.isMaster)}
+                              onChange={(e) => updateSelectedMember((m) => ({ ...m, isMaster: e.target.checked }))}
+                              className="accent-[var(--accent)]"
+                            />
+                            <span>设为全局总主控</span>
+                            {selectedMember.isMaster &&
+                              existingSummaries.some((b) => b.isMaster && b.id !== selectedMember.matchedExistingBotId) && (
+                                <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[9.5px] font-medium text-amber-600 dark:text-amber-300">
+                                  部署后将接替现有主控
+                                </span>
+                              )}
+                          </label>
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--fg-primary)]">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selectedMember.chiefOfStaff)}
+                              onChange={(e) => updateSelectedMember((m) => ({ ...m, chiefOfStaff: e.target.checked }))}
+                              className="accent-[var(--accent)]"
+                            />
+                            <span>设为本部门主管 (Chief)</span>
+                          </label>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[var(--fg-muted)]">推理深度：</span>
+                          <select
+                            value={selectedMember.reasoning}
+                            onChange={(e) =>
+                              updateSelectedMember((m) => ({ ...m, reasoning: e.target.value as OrgReasoningMode }))
+                            }
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] outline-none"
+                          >
+                            <option value="auto">智能按需推理 (auto)</option>
+                            <option value="always">深度严谨推理 (always)</option>
+                            <option value="off">极速直出 (off)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {/* A. 职责范围 · 红线禁区 · 人工拍板门禁 */}
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                        {/* 核心职责 */}
+                        <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-3">
+                          <div className="flex items-center gap-1.5 font-semibold text-emerald-600 dark:text-emerald-400">
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                            <span>授权职责范围（做什么）</span>
+                          </div>
+                          <div className="space-y-1">
+                            {selectedMember.boundary.responsibilities.map((item, idx) => (
+                              <div
+                                key={idx}
+                                className="flex items-start justify-between gap-1.5 rounded-lg bg-[var(--bg-canvas)] px-2 py-1 text-[11px]"
+                              >
+                                <span className="text-[var(--fg-primary)]">• {item}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateSelectedMember((m) => ({
+                                      ...m,
+                                      boundary: {
+                                        ...m.boundary,
+                                        responsibilities: m.boundary.responsibilities.filter((_, i) => i !== idx),
+                                      },
+                                    }))
+                                  }
+                                  className="cursor-pointer text-[var(--fg-muted)] hover:text-rose-500"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const v = newRespText.trim();
+                              if (!v) return;
+                              updateSelectedMember((m) => ({
+                                ...m,
+                                boundary: {
+                                  ...m.boundary,
+                                  responsibilities: [...m.boundary.responsibilities, v],
+                                },
+                              }));
+                              setNewRespText("");
+                            }}
+                            className="flex gap-1 pt-1"
+                          >
+                            <input
+                              value={newRespText}
+                              onChange={(e) => setNewRespText(e.target.value)}
+                              placeholder="+ 补充一条职责边界…"
+                              className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none focus:border-[var(--accent)]"
+                            />
+                            <button
+                              type="submit"
+                              className="cursor-pointer rounded-lg bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] font-medium hover:text-[var(--accent)]"
+                            >
+                              添加
+                            </button>
+                          </form>
+                        </div>
+
+                        {/* 严禁越界红线 */}
+                        <div className="space-y-1.5 rounded-xl border border-rose-500/25 bg-rose-500/[0.04] p-3">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-400">
+                              <ShieldAlert className="h-3.5 w-3.5" />
+                              <span>红线禁区（严禁越界做什么）</span>
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            {selectedMember.boundary.forbidden.map((item, idx) => (
+                              <div
+                                key={idx}
+                                className="flex items-start justify-between gap-1.5 rounded-lg bg-[var(--bg-canvas)] px-2 py-1 text-[11px]"
+                              >
+                                <span className="text-rose-700 dark:text-rose-300">⛔ {item}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateSelectedMember((m) => ({
+                                      ...m,
+                                      boundary: {
+                                        ...m.boundary,
+                                        forbidden: m.boundary.forbidden.filter((_, i) => i !== idx),
+                                      },
+                                    }))
+                                  }
+                                  className="cursor-pointer text-[var(--fg-muted)] hover:text-rose-500"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {QUICK_FORBIDDEN_SNIPPETS.filter((s) => !selectedMember.boundary.forbidden.includes(s))
+                              .slice(0, 2)
+                              .map((snip) => (
+                                <button
+                                  key={snip}
+                                  type="button"
+                                  onClick={() =>
+                                    updateSelectedMember((m) => ({
+                                      ...m,
+                                      boundary: { ...m.boundary, forbidden: [...m.boundary.forbidden, snip] },
+                                    }))
+                                  }
+                                  className="cursor-pointer rounded border border-rose-500/25 px-1.5 py-0.5 text-[10px] text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+                                >
+                                  + {snip.slice(0, 14)}…
+                                </button>
+                              ))}
+                          </div>
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const v = newForbidText.trim();
+                              if (!v) return;
+                              updateSelectedMember((m) => ({
+                                ...m,
+                                boundary: { ...m.boundary, forbidden: [...m.boundary.forbidden, v] },
+                              }));
+                              setNewForbidText("");
+                            }}
+                            className="flex gap-1 pt-1"
+                          >
+                            <input
+                              value={newForbidText}
+                              onChange={(e) => setNewForbidText(e.target.value)}
+                              placeholder="+ 添加严禁越界红线…"
+                              className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none focus:border-rose-500"
+                            />
+                            <button
+                              type="submit"
+                              className="cursor-pointer rounded-lg bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] font-medium hover:text-rose-500"
+                            >
+                              添加
+                            </button>
+                          </form>
+                        </div>
+                      </div>
+
+                      {/* 人工拍板门禁 + 上下游交接对象 */}
+                      <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.04] p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-amber-700 dark:text-amber-300">
+                            ✋ 必须人工拍板/审批的门禁节点（Human-in-the-Loop）
+                          </span>
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const v = newGateText.trim();
+                              if (!v) return;
+                              updateSelectedMember((m) => ({
+                                ...m,
+                                boundary: { ...m.boundary, humanGates: [...m.boundary.humanGates, v] },
+                              }));
+                              setNewGateText("");
+                            }}
+                            className="flex items-center gap-1"
+                          >
+                            <input
+                              value={newGateText}
+                              onChange={(e) => setNewGateText(e.target.value)}
+                              placeholder="+ 新增人工拍板节点…"
+                              className="w-44 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] outline-none focus:border-amber-500"
+                            />
+                            <button
+                              type="submit"
+                              className="cursor-pointer rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 text-[10.5px]"
+                            >
+                              添加
+                            </button>
+                          </form>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {selectedMember.boundary.humanGates.map((g, idx) => (
+                            <span
+                              key={idx}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--fg-primary)]"
+                            >
+                              <span>{g}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateSelectedMember((m) => ({
+                                    ...m,
+                                    boundary: {
+                                      ...m.boundary,
+                                      humanGates: m.boundary.humanGates.filter((_, i) => i !== idx),
+                                    },
+                                  }))
+                                }
+                                className="cursor-pointer text-[var(--fg-muted)] hover:text-rose-500"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+
+                        {/* 交接契约对象 */}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[10.5px]">
+                          <span className="text-[var(--fg-muted)]">上下游标准交接岗位：</span>
+                          {draft.members
+                            .filter((m) => m.id !== selectedMember.id && m.enabled)
+                            .map((peer) => {
+                              const linked = selectedMember.boundary.handoffTo.includes(peer.name);
+                              return (
+                                <button
+                                  key={peer.id}
+                                  type="button"
+                                  onClick={() =>
+                                    updateSelectedMember((m) => ({
+                                      ...m,
+                                      boundary: {
+                                        ...m.boundary,
+                                        handoffTo: linked
+                                          ? m.boundary.handoffTo.filter((x) => x !== peer.name)
+                                          : [...m.boundary.handoffTo, peer.name],
+                                      },
+                                    }))
+                                  }
+                                  className={`cursor-pointer rounded-md px-1.5 py-0.5 transition-colors ${
+                                    linked
+                                      ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                                      : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
+                                  }`}
+                                >
+                                  {linked ? "⇄ " : "+ "}
+                                  {peer.name}
+                                </button>
+                              );
+                            })}
+                        </div>
+                      </div>
+
+                      {/* B. 系统运行权限与工具沙箱物理边界 */}
+                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-3 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[var(--fg-primary)]">
+                            系统权限、终端沙箱与外挂工具边界（运行时硬约束）
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateSelectedMember((m) => ({
+                                ...m,
+                                boundary: {
+                                  ...m.boundary,
+                                  consentMode: "ask",
+                                  computer: "off",
+                                  allowBrowser: false,
+                                },
+                              }))
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                          >
+                            <Lock className="h-3 w-3" />
+                            一键设为纯只读最小权限
+                          </button>
+                        </div>
+
+                        {/* 三档审批模式选择 */}
+                        <div className="grid grid-cols-3 gap-2">
+                          {(["ask", "auto", "always"] as OrgConsentMode[]).map((mode) => {
+                            const active = selectedMember.boundary.consentMode === mode;
+                            const meta = CONSENT_META[mode];
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() =>
+                                  updateSelectedMember((m) => ({
+                                    ...m,
+                                    boundary: { ...m.boundary, consentMode: mode },
+                                  }))
+                                }
+                                className={`cursor-pointer rounded-xl border p-2 text-left transition-all ${
+                                  active
+                                    ? "border-[var(--accent)] bg-[var(--accent-soft)]/40"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
+                                }`}
+                              >
+                                <div className="text-[11px] font-semibold text-[var(--fg-primary)]">{meta.label}</div>
+                                <div className="mt-0.5 text-[10px] text-[var(--fg-muted)]">{meta.desc}</div>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* 主机终端 / 浏览器 / Coding CLI / 工作目录 */}
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <div>
+                            <label className="mb-1 block text-[10px] text-[var(--fg-muted)]">主机终端与文件挂载</label>
+                            <select
+                              value={selectedMember.boundary.computer}
+                              onChange={(e) =>
+                                updateSelectedMember((m) => ({
+                                  ...m,
+                                  boundary: { ...m.boundary, computer: e.target.value as OrgComputerMode },
+                                }))
+                              }
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none"
+                            >
+                              <option value="off">隔离关闭 (off · 禁跑本机终端)</option>
+                              <option value="host">挂载本机 (host · 受审批保护)</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="mb-1 block text-[10px] text-[var(--fg-muted)]">偏好 Coding CLI 引擎</label>
+                            <select
+                              value={selectedMember.boundary.agentCli || ""}
+                              onChange={(e) =>
+                                updateSelectedMember((m) => ({
+                                  ...m,
+                                  boundary: { ...m.boundary, agentCli: e.target.value || undefined },
+                                }))
+                              }
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none"
+                            >
+                              <option value="">自动 / 不指定 CLI</option>
+                              {(envCtx.installedClis && envCtx.installedClis.length > 0
+                                ? envCtx.installedClis
+                                : [
+                                    { id: "claude", label: "Claude Code", installed: true },
+                                    { id: "codex", label: "Codex CLI", installed: true },
+                                    { id: "cursor", label: "Cursor Agent", installed: true },
+                                    { id: "agy", label: "Antigravity (agy)", installed: true },
+                                  ]
+                              ).map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.label} ({c.id})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="flex items-end pb-1">
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--fg-primary)]">
+                              <input
+                                type="checkbox"
+                                checked={selectedMember.boundary.allowBrowser}
+                                onChange={(e) =>
+                                  updateSelectedMember((m) => ({
+                                    ...m,
+                                    boundary: { ...m.boundary, allowBrowser: e.target.checked },
+                                  }))
+                                }
+                                className="accent-[var(--accent)]"
+                              />
+                              <Globe className="h-3.5 w-3.5 text-sky-500" />
+                              <span>启用专属活体浏览器</span>
+                            </label>
+                          </div>
+                        </div>
+
+                        {/* 按角色精准启停本机已安装的 MCP / 插件 / 共享技能 */}
+                        {((envCtx.mcpServers?.length ?? 0) > 0 ||
+                          (envCtx.installedPlugins?.length ?? 0) > 0 ||
+                          (envCtx.skills?.length ?? 0) > 0) && (
+                          <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                            <div className="text-[10.5px] font-medium text-[var(--fg-secondary)]">
+                              按岗位隔离本机插件 / MCP / 技能（点击可对该岗单独屏蔽）：
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {(envCtx.mcpServers ?? [])
+                                .filter((s) => s.enabled !== false)
+                                .map((srv) => {
+                                  const blocked = selectedMember.boundary.disabledMcpServers.includes(srv.id);
+                                  return (
+                                    <button
+                                      key={`mcp-${srv.id}`}
+                                      type="button"
+                                      onClick={() =>
+                                        updateSelectedMember((m) => ({
+                                          ...m,
+                                          boundary: {
+                                            ...m.boundary,
+                                            disabledMcpServers: blocked
+                                              ? m.boundary.disabledMcpServers.filter((x) => x !== srv.id)
+                                              : [...m.boundary.disabledMcpServers, srv.id],
+                                          },
+                                        }))
+                                      }
+                                      className={`cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] transition-colors ${
+                                        blocked
+                                          ? "border-rose-500/30 bg-rose-500/10 text-rose-500 line-through"
+                                          : "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
+                                      }`}
+                                    >
+                                      MCP:{srv.name}
+                                    </button>
+                                  );
+                                })}
+                              {(envCtx.installedPlugins ?? [])
+                                .filter((p) => p.enabled)
+                                .map((plg) => {
+                                  const blocked = selectedMember.boundary.disabledPlugins.includes(plg.id);
+                                  return (
+                                    <button
+                                      key={`plg-${plg.id}`}
+                                      type="button"
+                                      onClick={() =>
+                                        updateSelectedMember((m) => ({
+                                          ...m,
+                                          boundary: {
+                                            ...m.boundary,
+                                            disabledPlugins: blocked
+                                              ? m.boundary.disabledPlugins.filter((x) => x !== plg.id)
+                                              : [...m.boundary.disabledPlugins, plg.id],
+                                          },
+                                        }))
+                                      }
+                                      className={`cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] transition-colors ${
+                                        blocked
+                                          ? "border-rose-500/30 bg-rose-500/10 text-rose-500 line-through"
+                                          : "border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-300"
+                                      }`}
+                                    >
+                                      插件:{plg.name}
+                                    </button>
+                                  );
+                                })}
+                              {(envCtx.skills ?? []).slice(0, 8).map((sk) => {
+                                const blocked = selectedMember.boundary.disabledSkills.includes(sk.key);
+                                return (
+                                  <button
+                                    key={`sk-${sk.key}`}
+                                    type="button"
+                                    onClick={() =>
+                                      updateSelectedMember((m) => ({
+                                        ...m,
+                                        boundary: {
+                                          ...m.boundary,
+                                          disabledSkills: blocked
+                                            ? m.boundary.disabledSkills.filter((x) => x !== sk.key)
+                                            : [...m.boundary.disabledSkills, sk.key],
+                                        },
+                                      }))
+                                    }
+                                    className={`cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] transition-colors ${
+                                      blocked
+                                        ? "border-rose-500/30 bg-rose-500/10 text-rose-500 line-through"
+                                        : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--fg-secondary)]"
+                                    }`}
+                                  >
+                                    技能:{sk.name || sk.key}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* C. 实时编译后的护栏 System Prompt 预览与可选手动覆写 */}
+                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/60 p-2.5">
+                        <div className="flex items-center justify-between">
+                          <button
+                            type="button"
+                            onClick={() => setShowPromptPreview((v) => !v)}
+                            className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                          >
+                            {showPromptPreview ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                            <span>
+                              预览自动合成的护栏 System Prompt
+                              {selectedMember.customSystemPrompt ? "（已手动覆写）" : "（随上方边界实时同步）"}
+                            </span>
+                          </button>
+                          {selectedMember.customSystemPrompt && (
+                            <button
+                              type="button"
+                              onClick={() => updateSelectedMember((m) => ({ ...m, customSystemPrompt: undefined }))}
+                              className="inline-flex cursor-pointer items-center gap-1 text-[10.5px] text-[var(--accent)] hover:underline"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              恢复随边界自动合成
+                            </button>
+                          )}
+                        </div>
+                        {showPromptPreview && (
+                          <div className="mt-2 space-y-2">
+                            <div>
+                              <label className="mb-1 block text-[10px] font-medium text-[var(--fg-muted)]">
+                                岗位基础指令正文（修改此处仍会动态拼接上方职责与红线护栏）
+                              </label>
+                              <textarea
+                                rows={2}
+                                value={selectedMember.basePrompt}
+                                onChange={(e) =>
+                                  updateSelectedMember((m) => ({ ...m, basePrompt: e.target.value }))
+                                }
+                                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 text-[11px] leading-relaxed text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] font-medium text-[var(--fg-muted)]">
+                                最终落盘完整 System Prompt（即使完全手改，缺失的红线禁区与人工拍板节点也会强制兜底追加）
+                              </label>
+                              <textarea
+                                rows={6}
+                                value={compileMemberSystemPrompt(selectedMember)}
+                                onChange={(e) =>
+                                  updateSelectedMember((m) => ({ ...m, customSystemPrompt: e.target.value }))
+                                }
+                                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[10.5px] leading-relaxed text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* 底部固定栏：AI 对话式增量优化 + 变更摘要 + 一键部署 */}
+        {draft && (
+          <div className="shrink-0 space-y-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-5 py-3.5">
+            {/* 最新一轮 AI 优化变更记录 */}
+            {latestChangeLog.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                  <span>本轮优化：</span>
+                  <span>{latestChangeLog.join("；")}</span>
+                </div>
+                {historyStack.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleUndoHistory}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fg-primary)] hover:text-[var(--accent)]"
+                  >
+                    <Undo2 className="h-3 w-3" />
+                    撤销 ({historyStack.length})
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* AI 对话式微调栏 */}
+            <div className="flex flex-wrap items-center gap-2">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAiRefine();
+                }}
+                className="flex min-w-[280px] flex-1 items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 focus-within:border-[var(--accent)]"
+              >
+                <Wand2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                <input
+                  value={refineInput}
+                  onChange={(e) => setRefineInput(e.target.value)}
+                  placeholder="4. 让 AI 继续优化当前方案或调整边界（如：加个独立合规审计岗且禁止改代码 / 复用现有成员 / 全部设为每次询问）…"
+                  className="min-w-0 flex-1 bg-transparent text-xs text-[var(--fg-primary)] outline-none placeholder:text-[var(--fg-muted)]"
+                />
+                <button
+                  type="submit"
+                  disabled={!refineInput.trim() || refining}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] transition-opacity hover:opacity-90 disabled:opacity-40"
+                >
+                  {refining ? <Loader2 className="h-3 w-3 animate-spin" /> : <Wand2 className="h-3 w-3" />}
+                  <span>{refining ? "调优中…" : "AI 增量优化"}</span>
+                </button>
+              </form>
+
+              <div className="hidden flex-wrap items-center gap-1 xl:flex">
+                {QUICK_REFINE_CHIPS.slice(0, 2).map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    disabled={refining}
+                    onClick={() => void handleAiRefine(chip)}
+                    className="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[10.5px] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    {chip.slice(0, 18)}…
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 落地确认汇总条 */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--fg-muted)]">
+                {deployStats && (
+                  <span>
+                    即将生效：<strong className="text-[var(--fg-primary)]">{deployStats.deptCount}</strong> 个部门 ·{" "}
+                    <strong className="text-[var(--fg-primary)]">{deployStats.memberCount}</strong> 位成员（新建{" "}
+                    {deployStats.newCount}
+                    {deployStats.reuseCount > 0 ? ` / 复用 ${deployStats.reuseCount}` : ""}）·{" "}
+                    <strong className="text-[var(--fg-primary)]">{deployStats.groupCount}</strong> 个协同群
+                    {deployStats.routineCount > 0 ? ` · ${deployStats.routineCount} 条例行` : ""}
+                    {deployStats.pipelineCount > 0 ? ` · ${deployStats.pipelineCount} 条流水线` : ""}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {historyStack.length > 0 && latestChangeLog.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={handleUndoHistory}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" />
+                    撤销修改
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleSaveAsPlaybook}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--fg-primary)] hover:border-[var(--accent)]"
+                >
+                  <BookmarkPlus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  另存为组织剧本
+                </button>
+                <button
+                  type="button"
+                  disabled={deploying}
+                  onClick={() => void handleDeploy()}
+                  className="btn-apex-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-semibold shadow-sm disabled:opacity-45"
+                >
+                  {deploying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                  <span>{deploying ? "正在按边界组建部门…" : "确认边界并一键组建部门"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

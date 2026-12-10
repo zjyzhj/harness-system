@@ -1,7 +1,26 @@
 import React, { useEffect, useState } from "react";
-import { X, SlidersHorizontal, FolderOpen, Shield, Trash2, Crown, Check, Terminal, Cat, Wand2 } from "lucide-react";
+import { X, SlidersHorizontal, FolderOpen, Shield, Trash2, Crown, Check, Terminal, Cat, Wand2, Sparkles, AlertTriangle, ShieldCheck } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
+
+interface ProfileDiagnosisState {
+  aligned: boolean;
+  severity: "ok" | "under" | "over" | "mixed";
+  issues: string[];
+  recommendation: {
+    profileId: string;
+    label: string;
+    summary: string;
+    permissionMode: "ask" | "auto" | "always";
+    grants: string[];
+    allowCommands: string[];
+    trustedDirs: string[];
+    disabledPlugins: string[];
+    disabledMcpServers: string[];
+    disabledSkills: string[];
+    untrustedLocked?: boolean;
+  };
+}
 
 interface ProviderOption {
   id: string;
@@ -54,6 +73,9 @@ export function BotConfigModal() {
   const [skinId, setSkinId] = useState("live2d-hiyori");
   const [skins, setSkins] = useState<Array<{ id: string; name: string; desc?: string }>>([]);
   const [saving, setSaving] = useState(false);
+  const [applyingSmartPerm, setApplyingSmartPerm] = useState(false);
+  const [diagnosis, setDiagnosis] = useState<ProfileDiagnosisState | null>(null);
+  const [diagNonce, setDiagNonce] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
@@ -72,6 +94,8 @@ export function BotConfigModal() {
     setSkinId(bot.skinId || "live2d-hiyori");
     setDisabledPlugins(Array.isArray(bot.disabledPlugins) ? [...bot.disabledPlugins] : []);
     setDisabledMcpServers(Array.isArray(bot.disabledMcpServers) ? [...bot.disabledMcpServers] : []);
+    setPermMode("ask");
+    setDiagnosis(null);
     setConfirmDelete(false);
 
     const api = getBridge();
@@ -99,6 +123,38 @@ export function BotConfigModal() {
   }, [bot]);
 
   useEffect(() => {
+    if (!bot) {
+      setDiagnosis(null);
+      return;
+    }
+    const api = getBridge();
+    if (!api?.consent?.diagnoseProfile) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void api.consent
+        .diagnoseProfile(bot.id, {
+          name: name.trim() || bot.name,
+          role: role.trim(),
+          persona: persona.trim(),
+          systemPrompt: systemPrompt.trim() || undefined,
+          isMaster,
+          agentCwd: agentCwd.trim() || undefined,
+          disabledPlugins,
+          disabledMcpServers,
+          permMode,
+        })
+        .then((res) => {
+          if (!cancelled && res) setDiagnosis(res);
+        })
+        .catch(() => {});
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [bot, name, role, persona, systemPrompt, isMaster, agentCwd, disabledPlugins, disabledMcpServers, permMode, diagNonce]);
+
+  useEffect(() => {
     if (!editingBotId) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setEditingBotId(null);
@@ -108,6 +164,44 @@ export function BotConfigModal() {
   }, [editingBotId, setEditingBotId]);
 
   if (!bot) return null;
+
+  const handleApplySmartPermissions = async () => {
+    const api = getBridge();
+    if (!api?.consent?.applyProfile || applyingSmartPerm) return;
+    setApplyingSmartPerm(true);
+    try {
+      const res = await api.consent.applyProfile(bot.id, {
+        name: name.trim() || bot.name,
+        role: role.trim(),
+        persona: persona.trim(),
+        systemPrompt: systemPrompt.trim() || undefined,
+        isMaster,
+        agentCwd: agentCwd.trim() || undefined,
+      });
+      if (res?.recommendation) {
+        setPermMode(res.recommendation.permissionMode);
+        setDisabledPlugins(res.recommendation.disabledPlugins ?? []);
+        setDisabledMcpServers(res.recommendation.disabledMcpServers ?? []);
+        setDiagNonce((n) => n + 1);
+        await refreshBots();
+        const modeText =
+          res.recommendation.permissionMode === "always"
+            ? "全自动信任"
+            : res.recommendation.permissionMode === "auto"
+              ? "安全自动"
+              : "按需询问 + 预授岗位能力";
+        pushToast({
+          tone: "success",
+          title: `已按「${res.recommendation.label}」智能配齐权限`,
+          detail: `${modeText}${res.recommendation.allowCommands.length ? ` · 已预置 ${res.recommendation.allowCommands.length} 项只读命令白名单` : ""}`,
+        });
+      }
+    } catch (err) {
+      pushToast({ tone: "error", title: "智能配权失败", detail: formatError(err) });
+    } finally {
+      setApplyingSmartPerm(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -314,14 +408,81 @@ export function BotConfigModal() {
             </div>
           </div>
 
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
-              <Shield className="h-3.5 w-3.5 text-[var(--accent)]" />
-              执行权限策略
-            </label>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
+                <Shield className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>执行权限策略</span>
+                {diagnosis && (
+                  <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                    画像：{diagnosis.recommendation.label}
+                  </span>
+                )}
+              </label>
+              <button
+                type="button"
+                disabled={applyingSmartPerm}
+                onClick={() => void handleApplySmartPermissions()}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                <Sparkles className="h-3 w-3" />
+                {applyingSmartPerm ? "配齐中…" : "按岗位智能配齐"}
+              </button>
+            </div>
+
+            {diagnosis && !diagnosis.aligned ? (
+              <div
+                className={`rounded-xl border p-2.5 text-[11px] leading-relaxed ${
+                  diagnosis.severity === "under" || diagnosis.severity === "mixed"
+                    ? "border-amber-500/40 bg-amber-500/10 text-[var(--fg-primary)]"
+                    : "border-sky-500/35 bg-sky-500/10 text-[var(--fg-primary)]"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-1.5">
+                    <AlertTriangle
+                      className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                        diagnosis.severity === "under" || diagnosis.severity === "mixed"
+                          ? "text-amber-500"
+                          : "text-sky-500"
+                      }`}
+                    />
+                    <div className="space-y-1">
+                      <div className="font-semibold">
+                        {diagnosis.severity === "under"
+                          ? "当前权限不足以支撑该岗位顺畅工作"
+                          : diagnosis.severity === "mixed"
+                            ? "检测到岗位职责与当前权限不匹配"
+                            : "存在可按职责收敛的多余工具或高危权限"}
+                      </div>
+                      <ul className="list-disc space-y-0.5 pl-4 text-[10.5px] text-[var(--fg-secondary)]">
+                        {diagnosis.issues.map((iss, idx) => (
+                          <li key={idx}>{iss}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={applyingSmartPerm}
+                    onClick={() => void handleApplySmartPermissions()}
+                    className="shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[10.5px] font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                  >
+                    一键修复
+                  </button>
+                </div>
+              </div>
+            ) : diagnosis ? (
+              <div className="flex items-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 text-[10.5px] text-[var(--fg-secondary)]">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                <span>{diagnosis.recommendation.summary}</span>
+              </div>
+            ) : null}
+
             <div className="grid grid-cols-3 gap-2">
               {PERM_OPTIONS.map((opt) => {
                 const active = permMode === opt.id;
+                const isRec = diagnosis?.recommendation.permissionMode === opt.id;
                 return (
                   <button
                     key={opt.id}
@@ -334,7 +495,14 @@ export function BotConfigModal() {
                     }`}
                   >
                     <div className="flex items-center justify-between font-semibold">
-                      <span>{opt.label}</span>
+                      <span className="inline-flex items-center gap-1">
+                        {opt.label}
+                        {isRec && (
+                          <span className="rounded bg-[var(--bg-elevated)] px-1 py-0.2 text-[9px] font-medium text-[var(--accent)]">
+                            推荐
+                          </span>
+                        )}
+                      </span>
                       {active && <Check className="h-3 w-3 text-[var(--accent)]" />}
                     </div>
                     <div className="mt-1 text-[10px] leading-snug text-[var(--fg-muted)]">{opt.desc}</div>
@@ -370,9 +538,29 @@ export function BotConfigModal() {
 
           {installedPlugins.length > 0 && (
             <div>
-              <label className="mb-1.5 block font-medium text-[var(--fg-secondary)]">
-                本智能体可用插件（点击可按角色单独开启 / 屏蔽）
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label className="font-medium text-[var(--fg-secondary)]">
+                  本智能体可用插件（已启用 {installedPlugins.length - disabledPlugins.filter((id) => installedPlugins.some((p) => p.id === id)).length}/{installedPlugins.length}）
+                </label>
+                <div className="flex items-center gap-2 text-[10.5px]">
+                  {diagnosis && (
+                    <button
+                      type="button"
+                      onClick={() => setDisabledPlugins(diagnosis.recommendation.disabledPlugins)}
+                      className="cursor-pointer text-[var(--accent)] hover:underline"
+                    >
+                      按岗推荐
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setDisabledPlugins([])}
+                    className="cursor-pointer text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                  >
+                    全部开启
+                  </button>
+                </div>
+              </div>
               <div className="flex flex-wrap gap-1.5">
                 {installedPlugins.map((plg) => {
                   const active = !disabledPlugins.includes(plg.id);
@@ -402,9 +590,29 @@ export function BotConfigModal() {
 
           {availableMcps.length > 0 && (
             <div>
-              <label className="mb-1.5 block font-medium text-[var(--fg-secondary)]">
-                本智能体可用 MCP 服务（按角色隔离工具与资源，省 Token 防越权）
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label className="font-medium text-[var(--fg-secondary)]">
+                  本智能体可用 MCP 服务（按角色隔离工具与资源，省 Token 防越权）
+                </label>
+                <div className="flex items-center gap-2 text-[10.5px]">
+                  {diagnosis && (
+                    <button
+                      type="button"
+                      onClick={() => setDisabledMcpServers(diagnosis.recommendation.disabledMcpServers)}
+                      className="cursor-pointer text-[var(--accent)] hover:underline"
+                    >
+                      按岗推荐
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setDisabledMcpServers([])}
+                    className="cursor-pointer text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                  >
+                    全部开启
+                  </button>
+                </div>
+              </div>
               <div className="flex flex-wrap gap-1.5">
                 {availableMcps.map((srv) => {
                   const active = !disabledMcpServers.includes(srv.id);

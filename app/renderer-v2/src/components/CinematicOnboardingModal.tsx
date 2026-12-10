@@ -74,6 +74,8 @@ export function CinematicOnboardingModal() {
             ...(m.modelHint ? { model: m.modelHint } : {}),
             ...(m.computer ? { computer: m.computer } : {}),
             ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+            applySmartPermissions: true,
+            ...(m.permissionMode ? { permissionMode: m.permissionMode } : {}),
           });
         }
       }

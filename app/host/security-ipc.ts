@@ -1,8 +1,14 @@
 /* 授权、审计、密钥、环境配置的管理接口（设置页和对话里的密钥卡片用） */
 import { ipcMain } from "electron";
 import { writeFileSync } from "node:fs";
-import { CAP_LABELS, type ConsentCenter } from "../../core/consent-center";
+import { CAP_LABELS, type ConsentCenter, type PermissionMode } from "../../core/consent-center";
 import { buildBotAccessOverview, gatewayBindAllowed, isLoopbackHost, type GatewayAccessInfo } from "../../core/bot-access";
+import {
+  applyBotPermissionProfile,
+  diagnoseBotPermissionMismatch,
+  type BotPermissionInput,
+  type PermissionEnvContext,
+} from "../../core/bot-permission-profile";
 import { looksSecret, type EnvStore } from "../../core/env-store";
 import type { AuditLog } from "../../core/audit-log";
 import type { SecretStore } from "../../core/secret-store";
@@ -18,9 +24,11 @@ export function registerSecurityIpc(deps: {
   env: EnvStore;
   scheduler?: Scheduler;
   gatewayInfo?: () => GatewayAccessInfo;
+  permissionEnv?: () => PermissionEnvContext;
+  onBotsChanged?: () => void;
   onSecretsChanged?: () => void;
 }) {
-  const { store, consent, audit, secrets, env, scheduler, gatewayInfo, onSecretsChanged } = deps;
+  const { store, consent, audit, secrets, env, scheduler, gatewayInfo, permissionEnv, onBotsChanged, onSecretsChanged } = deps;
   ipcMain.handle("consent:list", (_e, botId?: string) => consent.list(botId));
   ipcMain.handle("consent:grant", (_e, botId: string, cap: string, opts?: { once?: boolean; ttlMs?: number }) => consent.grant(botId, cap as any, opts));
   ipcMain.handle("consent:revoke", (_e, botId: string, cap?: string) => consent.revoke(botId, cap as any));
@@ -49,9 +57,10 @@ export function registerSecurityIpc(deps: {
     consent.revokeTermOpenPath(botId, cwd);
     return consent.listTermOpenPaths(botId);
   });
-  /** 这个 bot 还能干什么：模式 / 能力 / 命令 / 目录 / 例行 URL / 网关 */
+  /** 这个 bot 还能干什么：模式 / 能力 / 命令 / 目录 / 例行 URL / 网关 / 职责权限诊断 */
   ipcMain.handle("consent:overview", (_e, botId: string) => {
-    if (!store.getBot(botId)) throw new Error("bot 不存在");
+    const bot = store.getBot(botId);
+    if (!bot) throw new Error("bot 不存在");
     const routines = (scheduler?.listForBot(botId) ?? []).map((t) => ({
       id: t.id, name: t.name, enabled: !!t.enabled, webhookToken: t.webhookToken,
     }));
@@ -60,8 +69,84 @@ export function registerSecurityIpc(deps: {
       at: ev.at, botId: ev.botId, cap: ev.cap, action: ev.action, ok: !!ev.ok, detail: ev.detail,
     }));
     const shareBridgeBase = shareBridgeCreds()?.base;
-    return buildBotAccessOverview({ botId, consent, routines, gateway: gw, shareBridgeBase, audit: auditRows });
+    return buildBotAccessOverview({
+      botId,
+      consent,
+      bot,
+      env: permissionEnv?.(),
+      routines,
+      gateway: gw,
+      shareBridgeBase,
+      audit: auditRows,
+    });
   });
+  /** 实时诊断指定 Bot（或编辑中的草稿）与岗位职责权限是否匹配 */
+  ipcMain.handle(
+    "consent:diagnoseProfile",
+    (_e, botId: string, draft?: Partial<BotPermissionInput> & { permMode?: PermissionMode }) => {
+      const bot = store.getBot(botId);
+      if (!bot) throw new Error("bot 不存在");
+      const merged: BotPermissionInput & { id: string } = {
+        ...bot,
+        ...(draft ?? {}),
+        id: bot.id,
+      };
+      return diagnoseBotPermissionMismatch({
+        bot: merged,
+        consent,
+        env: permissionEnv?.(),
+        currentModeOverride: draft?.permMode,
+      });
+    },
+  );
+  /** 一键按岗位智能配齐权限（同步更新 ConsentCenter 与 Bot 插件/MCP/技能隔离列表） */
+  ipcMain.handle(
+    "consent:applyProfile",
+    (_e, botId: string, draft?: Partial<BotPermissionInput>) => {
+      const bot = store.getBot(botId);
+      if (!bot) throw new Error("bot 不存在");
+      // 用户主动点击“一键按岗位智能配齐”时，解除外部模板锁定以便按角色正常授权
+      const merged: BotPermissionInput & { id: string } = {
+        ...bot,
+        ...(draft ?? {}),
+        untrustedTemplate: false,
+        id: bot.id,
+      };
+      const { recommendation, botPatch } = applyBotPermissionProfile({
+        bot: merged,
+        consent,
+        env: permissionEnv?.(),
+        resetAutoGrants: true,
+      });
+      const next = { ...bot };
+      delete next.untrustedTemplate;
+      if (botPatch.disabledPlugins?.length) next.disabledPlugins = botPatch.disabledPlugins;
+      else delete next.disabledPlugins;
+      if (botPatch.disabledMcpServers?.length) next.disabledMcpServers = botPatch.disabledMcpServers;
+      else delete next.disabledMcpServers;
+      if (botPatch.disabledSkills?.length) next.disabledSkills = botPatch.disabledSkills;
+      else delete next.disabledSkills;
+      if (botPatch.computer && (!next.computer || next.computer === "off")) {
+        next.computer = botPatch.computer;
+      }
+      store.saveBot(next);
+      audit.append({
+        botId: bot.id,
+        cap: "config",
+        action: "consent.applyProfile",
+        args: recommendation.profileId,
+        granted: true,
+        ok: true,
+        detail: `${recommendation.label} (${recommendation.permissionMode})`,
+      });
+      onBotsChanged?.();
+      return {
+        recommendation,
+        botPatch,
+        bot: next,
+      };
+    },
+  );
   ipcMain.handle("audit:list", (_e, opts?: any) => audit.query(opts));
   ipcMain.handle("audit:export", (_e, filePath: string) => {
     const events = audit.exportAll();

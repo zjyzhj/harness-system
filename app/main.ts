@@ -21,6 +21,7 @@ import { registerConnectIpc } from "./host/connect-ipc";
 import { registerBoardDiscoveryIpc } from "./host/board-discovery-ipc";
 import { registerExtremeIpc } from "./host/extreme-ipc";
 import { registerPluginsIpc } from "./host/plugins-ipc";
+import { registerOrgArchitectIpc } from "./host/org-architect-ipc";
 import { McpOAuthManager } from "../core/mcp-oauth";
 import { PluginKernel } from "../core/plugin-kernel";
 import { PluginMarketplace } from "../core/plugin-marketplace";
@@ -42,6 +43,11 @@ const APP_ROOT = app.getAppPath();
 const DIST_DIR = join(APP_ROOT, "dist");
 import { Store } from "../core/store";
 import { AgentRegistry, buildSystemPrompt, inferArchetypeColor, ruleParse } from "../core/agent-registry";
+import {
+  applyBotPermissionProfile,
+  isBotPermissionFactoryBlank,
+  type PermissionEnvContext,
+} from "../core/bot-permission-profile";
 import { seedBotWelcome } from "../core/bot-onboard";
 import { seedGroupWelcome } from "../core/group-onboard";
 import { detectChoiceOffer } from "../core/choice-offer";
@@ -1161,6 +1167,11 @@ const runtime: BotRuntime = new BotRuntime({
       mainWin.webContents.send("bot:created", { botId, sessionId });
     }
   },
+  onOpenOrgArchitect: ({ scenario }) => {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send("org:openArchitect", { scenario });
+    }
+  },
   onUsage: (u) => usage.record(u),
   recall: (bot, query, excludeSession) => semantic.recall(bot, query, excludeSession),
 });
@@ -1207,9 +1218,46 @@ const pluginMarketplace = new PluginMarketplace({
   kernel: pluginKernel,
 });
 runtime.attachPluginSystem(pluginKernel, pluginMarketplace);
-void pluginKernel.bootAll([workspace]).catch((err) => {
-  console.warn("[plugins] bootAll error:", err);
-});
+function currentPermissionEnv(): PermissionEnvContext {
+  return {
+    pluginIds: pluginKernel.list().filter((p) => p.enabled).map((p) => p.id),
+    mcpServers: mcpManage.list().map((s) => ({ id: s.id, name: s.name })),
+    sharedSkills: skills
+      .list()
+      .filter((s) => s.enabled && !s.owner)
+      .map((s) => ({ key: s.key, name: s.name, description: s.description, requires: s.requires })),
+  };
+}
+void pluginKernel
+  .bootAll([workspace])
+  .catch((err) => {
+    console.warn("[plugins] bootAll error:", err);
+  })
+  .finally(() => {
+    if (EVAL_MODE) return;
+    // 一次性幂等升级：对历史上从未配置过任何权限的出厂空白存量 Bot 按岗位自动补齐智能权限（绝不覆盖任何手动调整）
+    const markerFile = join(home, "smart-perm-bootstrap-v1.json");
+    if (existsSync(markerFile)) return;
+    try {
+      const envSnap = currentPermissionEnv();
+      let upgraded = 0;
+      for (const b of store.listBots()) {
+        if (!isBotPermissionFactoryBlank(b, consent)) continue;
+        const { botPatch } = applyBotPermissionProfile({ bot: b, consent, env: envSnap });
+        const next: Bot = { ...b };
+        if (botPatch.disabledPlugins?.length) next.disabledPlugins = botPatch.disabledPlugins;
+        if (botPatch.disabledMcpServers?.length) next.disabledMcpServers = botPatch.disabledMcpServers;
+        if (botPatch.disabledSkills?.length) next.disabledSkills = botPatch.disabledSkills;
+        if (botPatch.computer && (!next.computer || next.computer === "off")) next.computer = botPatch.computer;
+        store.saveBot(next);
+        upgraded++;
+      }
+      writeFileSync(markerFile, JSON.stringify({ version: 1, upgraded, at: Date.now() }), "utf8");
+      if (upgraded > 0) sendUi("app:changed", "bots");
+    } catch (e) {
+      console.warn("[smart-perm-bootstrap] skipped:", e);
+    }
+  });
 
 
 ipcMain.handle("usage:summary", () => usage.summary());
@@ -1447,7 +1495,14 @@ ipcMain.handle("desktop:setPlacement", (_e, botId: string, placement: ComputerPl
   const p = normalizeComputerPlacement(placement);
   const next = { ...bot };
   if (p === "off") delete next.computer;
-  else next.computer = p;
+  else {
+    next.computer = p;
+    if (next.disabledMcpServers?.includes("computer")) {
+      const rest = next.disabledMcpServers.filter((x) => x !== "computer");
+      if (rest.length) next.disabledMcpServers = rest;
+      else delete next.disabledMcpServers;
+    }
+  }
   store.saveBot(next);
   sendUi("app:changed", "bots");
   return next;
@@ -4617,7 +4672,7 @@ ipcMain.handle("bots:previews", () => {
   return out;
 });
 ipcMain.handle("bots:draft", async (_e, text: string) => registry.draftFromText(text));
-ipcMain.handle("bots:create", async (_e, text: string, opts?: { name?: string; role?: string; persona?: string; systemPrompt?: string; avatar?: Bot["avatar"] }) => {
+ipcMain.handle("bots:create", async (_e, text: string, opts?: { name?: string; role?: string; persona?: string; systemPrompt?: string; avatar?: Bot["avatar"]; permissionMode?: "ask" | "auto" | "always" }) => {
   const skipLlmParse = Boolean(opts?.name?.trim() && opts?.role?.trim());
   let bot = await registry.createBotFromText(text, { defaultProviderId: providers.getDefault()?.id, skipLlmParse });
   const taken = new Set(store.listBots().filter((b) => b.id !== bot.id).map((b) => b.name));
@@ -4661,6 +4716,19 @@ ipcMain.handle("bots:create", async (_e, text: string, opts?: { name?: string; r
     }
   }
   if (Object.keys(patch).length) bot = registry.updateBot(bot.id, patch) ?? bot;
+  // 按智能体最终角色与职责自动配齐岗位权限画像（替代千篇一律的裸默认 Ask）
+  const { botPatch: permPatch } = applyBotPermissionProfile({
+    bot,
+    consent,
+    env: currentPermissionEnv(),
+    modeOverride: opts?.permissionMode,
+  });
+  const permEntityPatch: Partial<Bot> = {};
+  if (permPatch.disabledPlugins?.length) permEntityPatch.disabledPlugins = permPatch.disabledPlugins;
+  if (permPatch.disabledMcpServers?.length) permEntityPatch.disabledMcpServers = permPatch.disabledMcpServers;
+  if (permPatch.disabledSkills?.length) permEntityPatch.disabledSkills = permPatch.disabledSkills;
+  if (permPatch.computer && (!bot.computer || bot.computer === "off")) permEntityPatch.computer = permPatch.computer;
+  if (Object.keys(permEntityPatch).length) bot = registry.updateBot(bot.id, permEntityPatch) ?? bot;
   bus.register(bot.id, defaultHandler);
   const welcomeSessionId = seedBotWelcome(store, bot);
   // 只有已经打开桌宠的 bot 才出台；新建默认关闭
@@ -4680,6 +4748,9 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
   managedSections?: string[] | null;
   /** G12 I3：把已结束线程上的自选模型也换成 bot 新模型 */
   syncThreadModels?: boolean;
+  /** 团队剧本/批量编排落地后按最新主控/部门/桌面状态重新对齐岗位智能权限 */
+  applySmartPermissions?: boolean;
+  permissionMode?: "ask" | "auto" | "always";
 }) => {
   const bot = store.getBot(id);
   if (!bot) throw new Error("bot 不存在");
@@ -4753,10 +4824,18 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
     else delete next.agentCwd;
     if (dropped.agentDirs?.length) next.agentDirs = dropped.agentDirs;
     else delete next.agentDirs;
+    consent.revokeCliAgentPath(id, patch.dropAgentCwd);
   } else if (typeof patch.agentCwd === "string" && patch.agentCwd.trim()) {
     const gazed = gazeCodingDir(next, patch.agentCwd);
     next.agentCwd = gazed.agentCwd;
     next.agentDirs = gazed.agentDirs;
+    // 用户为该智能体显式绑定专属代码目录时，自动联动信任该目录的写文件、终端与 Coding CLI 权限
+    if (!next.untrustedTemplate && next.agentCwd) {
+      consent.grantCliAgentPath(id, next.agentCwd);
+      consent.grantTermOpenPath(id, next.agentCwd);
+    }
+  } else if (patch.agentCwd === null) {
+    delete next.agentCwd;
   }
   if (patch.agentCli !== undefined) {
     if (!patch.agentCli) delete next.agentCli;
@@ -4773,7 +4852,38 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
   if (patch.computer !== undefined) {
     const p = normalizeComputerPlacement(patch.computer);
     if (p === "off") delete next.computer;
-    else next.computer = p;
+    else {
+      next.computer = p;
+      if (next.disabledMcpServers?.includes("computer")) {
+        const rest = next.disabledMcpServers.filter((x) => x !== "computer");
+        if (rest.length) next.disabledMcpServers = rest;
+        else delete next.disabledMcpServers;
+      }
+    }
+  }
+  if (patch.applySmartPermissions) {
+    const { botPatch } = applyBotPermissionProfile({
+      bot: next,
+      consent,
+      env: currentPermissionEnv(),
+      modeOverride: patch.permissionMode,
+      resetAutoGrants: true,
+    });
+    if (patch.disabledPlugins === undefined) {
+      if (botPatch.disabledPlugins?.length) next.disabledPlugins = botPatch.disabledPlugins;
+      else delete next.disabledPlugins;
+    }
+    if (patch.disabledMcpServers === undefined) {
+      if (botPatch.disabledMcpServers?.length) next.disabledMcpServers = botPatch.disabledMcpServers;
+      else delete next.disabledMcpServers;
+    }
+    if (patch.disabledSkills === undefined) {
+      if (botPatch.disabledSkills?.length) next.disabledSkills = botPatch.disabledSkills;
+      else delete next.disabledSkills;
+    }
+    if (patch.computer === undefined && botPatch.computer && (!next.computer || next.computer === "off")) {
+      next.computer = botPatch.computer;
+    }
   }
   store.saveBot(next);
   // 对话只跟侧栏这只 bot 的模型。改模型时清掉普通线程上另存的覆盖，避免顶栏和侧栏各记一套。
@@ -5849,6 +5959,8 @@ let syncDlpSecretsFn: (() => void) | null = null;
 registerSecurityIpc({
   store, consent, audit, secrets, env, scheduler,
   gatewayInfo: () => gatewaySnapshot(),
+  permissionEnv: () => currentPermissionEnv(),
+  onBotsChanged: () => sendUi("app:changed", "bots"),
   onSecretsChanged: () => { syncDlpSecretsFn?.(); },
 });
 ipcMain.handle("system:tcc", () => tccStatus());
@@ -7048,6 +7160,17 @@ registerPluginsIpc({
   allMcpServers,
   governor: budgetGovernor,
   getMainWin: () => mainWin,
+  sendUi,
+});
+
+registerOrgArchitectIpc({
+  workspace,
+  store,
+  providers,
+  skills,
+  pluginKernel,
+  allMcpServers,
+  governor: budgetGovernor,
   sendUi,
 });
 

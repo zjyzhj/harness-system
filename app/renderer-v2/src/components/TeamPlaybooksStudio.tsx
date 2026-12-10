@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Sparkles,
   Download,
@@ -65,9 +65,16 @@ export function TeamPlaybooksStudio() {
   const refreshBots = useAppStore((s) => s.refreshBots);
   const refreshGroups = useAppStore((s) => s.refreshGroups);
   const setSpace = useAppStore((s) => s.setSpace);
+  const openOrgArchitect = useAppStore((s) => s.openOrgArchitect);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [customPlaybooks, setCustomPlaybooks] = useState<TeamPlaybookPackage[]>(() => loadSavedCustomPlaybooks());
+
+  useEffect(() => {
+    const refreshCustom = () => setCustomPlaybooks(loadSavedCustomPlaybooks());
+    window.addEventListener("harness:playbooks-changed", refreshCustom);
+    return () => window.removeEventListener("harness:playbooks-changed", refreshCustom);
+  }, []);
   const [deployingId, setDeployingId] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [importJson, setImportJson] = useState("");
@@ -147,6 +154,10 @@ export function TeamPlaybooksStudio() {
           if (m.disabledSkills?.length && isNewlyCreated) patch.disabledSkills = m.disabledSkills;
           if (!isNewlyCreated && opts.overwriteExistingPrompts && m.systemPrompt) {
             patch.systemPrompt = m.systemPrompt;
+          }
+          if (isNewlyCreated) {
+            patch.applySmartPermissions = true;
+            if (m.permissionMode) patch.permissionMode = m.permissionMode;
           }
           if (Object.keys(patch).length > 0) {
             await api.bots.update(id, patch);
@@ -325,6 +336,14 @@ export function TeamPlaybooksStudio() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => openOrgArchitect()}
+            className="btn-apex-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold shadow-xs"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            AI 场景生成部门
+          </button>
           <button
             type="button"
             disabled={bots.length === 0}

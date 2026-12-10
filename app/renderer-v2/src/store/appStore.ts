@@ -245,6 +245,8 @@ interface AppState {
   cmdOpen: boolean;
   shortcutsOpen: boolean;
   editingBotId: string | null;
+  orgArchitectOpen: boolean;
+  orgArchitectSeed: { scenario: string; autoGenerate?: boolean; nonce: number } | null;
   toasts: ToastItem[];
   errorBanner: string | null;
 
@@ -407,6 +409,8 @@ interface AppState {
   revertHunk: (id: string, hunkIndex: number, opts?: { force?: boolean }) => Promise<{ ok: boolean; conflict?: boolean; error?: string }>;
   undoAllSessionCheckpoints: (opts?: { force?: boolean }) => Promise<{ ok: boolean; count: number; hasConflict?: boolean }>;
   handleStreamChunk: (chunk: StreamBlock & { sessionId?: string; botId?: string }) => void;
+  openOrgArchitect: (opts?: { scenario?: string; autoGenerate?: boolean }) => void;
+  closeOrgArchitect: () => void;
 }
 
 function applyThemeClass(mode: ThemeMode): boolean {
@@ -495,6 +499,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   cmdOpen: false,
   shortcutsOpen: false,
   editingBotId: null,
+  orgArchitectOpen: false,
+  orgArchitectSeed: null,
   toasts: [],
   errorBanner: null,
 
@@ -763,6 +769,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ space: "chat", stageOpen: true, stageTab: "plugins", activePluginPanel: ev });
       }
     });
+    api.onOpenOrgArchitect?.((ev: { scenario?: string }) => {
+      const scenario = String(ev?.scenario || "").trim();
+      get().openOrgArchitect({ scenario, autoGenerate: Boolean(scenario) });
+    });
     api.onThemeChanged?.((mode: string) => {
       if (mode === "auto" || mode === "light" || mode === "dark") {
         set({ theme: mode, dark: applyThemeClass(mode) });
@@ -930,6 +940,24 @@ export const useAppStore = create<AppState>((set, get) => ({
     const curBot = get().activeBotId;
     if (botId && curBot) void getBridge()?.browser.show(curBot, false);
     set({ editingBotId: botId });
+  },
+
+  openOrgArchitect: (opts) => {
+    const curBot = get().activeBotId;
+    if (curBot) void getBridge()?.browser.show(curBot, false);
+    const scenario = String(opts?.scenario ?? "").trim();
+    set({
+      orgArchitectOpen: true,
+      orgArchitectSeed: scenario
+        ? { scenario, autoGenerate: opts?.autoGenerate ?? true, nonce: Date.now() }
+        : opts?.autoGenerate !== undefined
+          ? { scenario: "", autoGenerate: opts.autoGenerate, nonce: Date.now() }
+          : get().orgArchitectSeed,
+    });
+  },
+
+  closeOrgArchitect: () => {
+    set({ orgArchitectOpen: false });
   },
 
   pushToast: (toast) => {

@@ -5,6 +5,7 @@
 
 export type PlaybookComputerMode = "off" | "host" | "desktop-local" | "desktop-cloud";
 export type PlaybookReasoningMode = "auto" | "always" | "off";
+export type PlaybookPermissionMode = "ask" | "auto" | "always";
 
 export interface PlaybookMemberSpec {
   name: string;
@@ -18,6 +19,7 @@ export interface PlaybookMemberSpec {
   modelHint?: string;
   computer?: PlaybookComputerMode;
   reasoning?: PlaybookReasoningMode;
+  permissionMode?: PlaybookPermissionMode;
   disabledSkills?: string[];
 }
 
@@ -410,6 +412,7 @@ export const BUILTIN_TEAM_PLAYBOOKS: TeamPlaybookPackage[] = [
 
 const VALID_COMPUTERS = new Set<PlaybookComputerMode>(["off", "host", "desktop-local", "desktop-cloud"]);
 const VALID_REASONING = new Set<PlaybookReasoningMode>(["auto", "always", "off"]);
+const VALID_PERM_MODES = new Set<PlaybookPermissionMode>(["ask", "auto", "always"]);
 
 function looksLikeCron5(expr: string): boolean {
   const parts = expr.trim().split(/\s+/);
@@ -500,6 +503,7 @@ export function parseTeamPlaybookJson(raw: string): { ok: true; pkg: TeamPlayboo
       const computer = VALID_COMPUTERS.has(m.computer) ? (m.computer as PlaybookComputerMode) : undefined;
       const rawReasoning = m.reasoning === "on" ? "always" : m.reasoning;
       const reasoning = VALID_REASONING.has(rawReasoning) ? (rawReasoning as PlaybookReasoningMode) : undefined;
+      const permissionMode = VALID_PERM_MODES.has(m.permissionMode) ? (m.permissionMode as PlaybookPermissionMode) : undefined;
       members.push({
         name,
         role: String(m.role || "协作智能体").trim(),
@@ -516,6 +520,7 @@ export function parseTeamPlaybookJson(raw: string): { ok: true; pkg: TeamPlayboo
         modelHint: typeof m.modelHint === "string" && m.modelHint.trim() ? m.modelHint.trim() : undefined,
         ...(computer ? { computer } : {}),
         ...(reasoning ? { reasoning } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
         ...(Array.isArray(m.disabledSkills)
           ? { disabledSkills: m.disabledSkills.map((x: unknown) => String(x || "").trim()).filter(Boolean) }
           : {}),

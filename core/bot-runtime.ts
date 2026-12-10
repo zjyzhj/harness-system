@@ -9,7 +9,8 @@ import { OfflinePersona } from "./offline-persona";
 import { supportsNativeTools, type CompletionResult, type WireTurn } from "./adapters/openai-compat";
 import { looksSecret, normalizeEnvKey } from "./env-store";
 import { defaultAvatar } from "./avatar";
-import { ruleParse, buildSystemPrompt } from "./agent-registry";
+import { ruleParse, buildSystemPrompt, inferArchetypeColor } from "./agent-registry";
+import { applyBotPermissionProfile } from "./bot-permission-profile";
 import { seedBotWelcome } from "./bot-onboard";
 import { seedGroupWelcome } from "./group-onboard";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
@@ -2178,23 +2179,51 @@ export class BotRuntime {
           parsed.systemPrompt = `${buildSystemPrompt(parsed)}\n职责补充：${brief.slice(0, 1200)}`;
         }
         const id = `bot-${Date.now().toString(36)}`;
-        const nb: Bot = {
+        const fallbackAvatar = defaultAvatar(id);
+        const archColor = inferArchetypeColor(`${name} ${parsed.role} ${parsed.persona}`);
+        let nb: Bot = {
           id, name,
           role: parsed.role || "通用助手",
           persona: parsed.persona || "友好、可靠",
           systemPrompt: parsed.systemPrompt || buildSystemPrompt(parsed),
           providerId: "",
           petEnabled: false,
-          avatar: defaultAvatar(id),
+          avatar: archColor ? { shape: fallbackAvatar.shape, color: archColor } : fallbackAvatar,
           createdAt: Date.now(),
         };
+        let permBit = "";
+        if (this.deps.consent) {
+          const { recommendation, botPatch } = applyBotPermissionProfile({
+            bot: nb,
+            consent: this.deps.consent,
+            env: {
+              pluginIds: this.deps.plugins?.list().filter((p) => p.enabled).map((p) => p.id),
+              mcpServers: this.deps.mcpManage?.list().map((s) => ({ id: s.id, name: s.name })),
+              sharedSkills: this.deps.skills.list().filter((s) => s.enabled && !s.owner).map((s) => ({
+                key: s.key,
+                name: s.name,
+                description: s.description,
+                requires: s.requires,
+              })),
+            },
+          });
+          nb = {
+            ...nb,
+            ...(botPatch.disabledPlugins?.length ? { disabledPlugins: botPatch.disabledPlugins } : {}),
+            ...(botPatch.disabledMcpServers?.length ? { disabledMcpServers: botPatch.disabledMcpServers } : {}),
+            ...(botPatch.disabledSkills?.length ? { disabledSkills: botPatch.disabledSkills } : {}),
+            ...(botPatch.computer ? { computer: botPatch.computer } : {}),
+          };
+          const modeText = recommendation.permissionMode === "auto" ? "安全自动" : "按需确认";
+          permBit = `；已按「${recommendation.label}」自动配齐岗位权限（${modeText}）`;
+        }
         store.saveBot(nb);
         const welcomeSid = seedBotWelcome(store, nb);
         this.deps.onBotCreated?.({ botId: nb.id, sessionId: welcomeSid });
         const tip = askedPet
           ? "。桌宠是独立娱乐层，建 bot 不会自动上台；请在 bot 详情打开「桌面宠物」，或对它说「出来」"
           : "";
-        return changed("bots", `已创建 bot [${name}](app:bot/${encodeURIComponent(name)})，侧栏已刷新；点开可见欢迎语与起步建议${tip}`);
+        return changed("bots", `已创建 bot [${name}](app:bot/${encodeURIComponent(name)})${permBit}，侧栏已刷新；点开可见欢迎语与起步建议${tip}`);
       }
       case "app.createGroup": {
         if (!this.deps.groups) return { output: "群聊未启用" };
@@ -2214,6 +2243,19 @@ export class BotRuntime {
         const memberNames = g.members.map((id) => bots.find((b) => b.id === id)?.name).filter((n): n is string => !!n);
         seedGroupWelcome(store, g, memberNames);
         return changed("groups", `已创建群聊「${name}」，成员：${memberNames.join("、")}${goal ? "；已写入群目标与欢迎房" : "；已写入欢迎房"}`);
+      }
+      case "app.architectOrg": {
+        const scenario = str("scenario") ?? str("prompt") ?? str("task") ?? str("desc") ?? "";
+        if (!scenario) return { output: "app.architectOrg 需要 scenario（描述用户的任务或业务场景）" };
+        this.deps.onOpenOrgArchitect?.({ scenario });
+        const encodedScenario = encodeURIComponent(scenario).replace(/\(/g, "%28").replace(/\)/g, "%29");
+        const link = `[打开 AI 组织架构师确认边界与调优](app:org/${encodedScenario})`;
+        return {
+          output: [
+            `已为场景「${scenario}」唤起 AI 组织架构师工作台，正在由大模型按当前本机环境与场景实时生成多梯度部门与权限搭配（绝不静默改写现有编制，需用户确认边界后再一键落盘）。`,
+            `请告知用户可在弹出的工作台中审阅多套搭配、确认职责红线与权限边界并继续用 AI 优化，也可点击 ${link} 随时重新打开。`,
+          ].join("\n"),
+        };
       }
       case "app.updateGroup": {
         const groups = this.deps.groups;

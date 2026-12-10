@@ -81,6 +81,7 @@ export function CommandPalette() {
   const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
   const newThread = useAppStore((s) => s.newThread);
   const openStage = useAppStore((s) => s.openStage);
+  const openOrgArchitect = useAppStore((s) => s.openOrgArchitect);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [q, setQ] = useState("");
@@ -132,6 +133,14 @@ export function CommandPalette() {
 
   const allItems = useMemo<CmdItem[]>(() => {
     const actions: CmdItem[] = [
+      {
+        id: "org-architect",
+        group: "action",
+        label: "AI 场景组织架构师：描述场景智能生成部门、角色搭配与权限边界",
+        sub: "生成轻量 / 标准制衡 / 全编制三套方案，支持逐岗确认红线与 AI 增量优化",
+        icon: Sparkles,
+        run: () => openOrgArchitect(q.trim().length >= 6 ? { scenario: q.trim(), autoGenerate: true } : undefined),
+      },
       { id: "mission-org", group: "action", label: "团队地图：空间部门编排与 Finder 拖拽直派", shortcut: "⌘0", icon: Network, run: () => { setHoloViewMode("org"); setSpace("mission"); } },
       { id: "mission-constellation", group: "action", label: "神经星图：三环引力轨道与实时能量脉冲", icon: Orbit, run: () => { setHoloViewMode("constellation"); setSpace("mission"); } },
       { id: "mission-studio", group: "action", label: "2.5D 玻璃数字总部：实验室工位与算力机房", icon: Building2, run: () => { setHoloViewMode("studio"); setSpace("mission"); } },

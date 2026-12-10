@@ -1,0 +1,505 @@
+/**
+ * AI 场景组织架构师（Scenario Org Architect）主进程 IPC 模块
+ *
+ * 严格 AI-Only 约束：
+ * - 所有部门划分、角色搭配、群聊与自动化方案及二次调优均 100% 由真实 AI 模型生成
+ * - 与普通对话统一走 providers.streamComplete 流式链路（全量支持 API / Ollama / agy / Claude / Codex / Cursor 等 CLI）
+ * - 实时向渲染层推送思考/生成进度，支持用户手动取消；严格遵守 Air-Gap 断网护栏，绝不伪造本地静态模板
+ */
+import { ipcMain } from "electron";
+import {
+  attachExistingBotMatches,
+  extractBalancedJsonObject,
+  normalizeAiArchitectPayload,
+  normalizeAiVariant,
+  type OrgArchitectResult,
+  type OrgBlueprintVariant,
+  type OrgEnvironmentContext,
+  type OrgRefineResult,
+  type OrgVariantTier,
+} from "../../core/org-architect";
+import { probeCodingAgents } from "../../core/coding-agents";
+import type { BudgetGovernor } from "../../core/budget-governor";
+import type { McpServerConfig } from "../../core/mcp-client";
+import type { PluginKernel } from "../../core/plugin-kernel";
+import type { ProviderCenter } from "../../core/provider-center";
+import type { SkillRegistry } from "../../core/skill-registry";
+import type { Store } from "../../core/store";
+import type { Provider } from "../../core/types";
+
+export interface OrgArchitectIpcDeps {
+  workspace: string;
+  store: Store;
+  providers: ProviderCenter;
+  skills: SkillRegistry;
+  pluginKernel?: PluginKernel;
+  allMcpServers: () => McpServerConfig[];
+  governor?: BudgetGovernor;
+  sendUi?: (channel: string, payload: unknown) => void;
+}
+
+function isLocalProvider(p: Provider): boolean {
+  if (p.kind === "cli") return false;
+  const url = String(p.baseUrl || "").toLowerCase();
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/.test(url);
+}
+
+function isProviderUsable(p: Provider, airGap: boolean): boolean {
+  if (airGap) return isLocalProvider(p);
+  if (p.kind === "cli") return Boolean(p.cliName || p.baseUrl);
+  return Boolean(p.apiKey || isLocalProvider(p));
+}
+
+function formatProviderModelLabel(p: Provider): string {
+  if (p.kind === "cli") {
+    return p.model ? `${p.name} (${p.model})` : `${p.name}${p.cliName ? ` · ${p.cliName}` : ""}`;
+  }
+  return p.model ? `${p.name} · ${p.model}` : p.name;
+}
+
+export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
+  const { workspace, store, providers, skills, pluginKernel, allMcpServers, governor, sendUi } = deps;
+
+  let activeAbort: AbortController | null = null;
+  let canceledByUser = false;
+
+  const runStreamedAiJson = async (
+    llmProv: Provider,
+    mode: "generate" | "refine",
+    system: string,
+    user: string,
+    timeoutMs: number,
+  ): Promise<string> => {
+    // 若上一轮仍在跑，先干净取消
+    if (activeAbort) {
+      try { activeAbort.abort(); } catch { /* ignore */ }
+    }
+    const ctrl = new AbortController();
+    activeAbort = ctrl;
+    canceledByUser = false;
+
+    const startedAt = Date.now();
+    let thinkingChars = 0;
+    let outputChars = 0;
+    let lastEmit = 0;
+    let timedOut = false;
+
+    const emitProgress = (phase: "connecting" | "thinking" | "generating", force = false) => {
+      const now = Date.now();
+      if (!force && now - lastEmit < 250) return;
+      lastEmit = now;
+      sendUi?.("orgArchitect:progress", {
+        mode,
+        phase,
+        providerLabel: formatProviderModelLabel(llmProv),
+        thinkingChars,
+        outputChars,
+        elapsedMs: now - startedAt,
+      });
+    };
+
+    emitProgress("connecting", true);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { ctrl.abort(); } catch { /* ignore */ }
+    }, timeoutMs);
+
+    try {
+      const completion = await providers.streamComplete(llmProv, {
+        system,
+        user,
+        signal: ctrl.signal,
+        _onChunk: (chunk) => {
+          if (chunk.type === "thinking" && chunk.text) {
+            thinkingChars += chunk.text.length;
+            emitProgress("thinking");
+          } else if (chunk.type === "text" && chunk.text) {
+            outputChars += chunk.text.length;
+            emitProgress("generating");
+          }
+        },
+      });
+      if (canceledByUser) {
+        throw new Error("已取消本次 AI 生成。");
+      }
+      if (timedOut) {
+        throw new Error(
+          `AI 模型（${formatProviderModelLabel(llmProv)}）响应超过 ${Math.round(timeoutMs / 1000)} 秒超时，请重试或切换更快的模型。`,
+        );
+      }
+      return completion.text || "";
+    } catch (err) {
+      if (canceledByUser) {
+        throw new Error("已取消本次 AI 生成。");
+      }
+      if (timedOut) {
+        throw new Error(
+          `AI 模型（${formatProviderModelLabel(llmProv)}）响应超过 ${Math.round(timeoutMs / 1000)} 秒超时，请重试或切换更快的模型。`,
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (activeAbort === ctrl) activeAbort = null;
+    }
+  };
+
+  ipcMain.handle("orgArchitect:cancel", () => {
+    if (activeAbort) {
+      canceledByUser = true;
+      try { activeAbort.abort(); } catch { /* ignore */ }
+      activeAbort = null;
+      return { ok: true };
+    }
+    return { ok: false };
+  });
+
+  const collectEnvContext = async (opts?: {
+    preferredCwd?: string;
+    preferredTier?: OrgVariantTier;
+    strictIsolation?: boolean;
+  }): Promise<OrgEnvironmentContext> => {
+    const airGap = Boolean(governor?.get().airGapMode);
+    const existingBots = store.listBots().map((b) => ({
+      id: b.id,
+      name: b.name,
+      role: b.role,
+      persona: b.persona,
+      section: b.section,
+      isMaster: b.isMaster,
+    }));
+
+    const providerList = providers
+      .list()
+      .filter((p) => isProviderUsable(p, airGap))
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        model: p.model,
+        cliName: p.cliName,
+        isDefault: p.isDefault,
+      }));
+
+    let installedClis: OrgEnvironmentContext["installedClis"] = [];
+    try {
+      const cliItems = await probeCodingAgents();
+      installedClis = cliItems
+        .filter((c) => c.installed || c.ready)
+        .map((c) => ({ id: c.id, label: c.label, installed: c.installed, ready: c.ready }));
+    } catch {
+      installedClis = [];
+    }
+
+    const installedPlugins = (pluginKernel?.list() ?? []).map((p) => ({
+      id: p.id,
+      name: p.manifest?.name || p.id,
+      description: p.manifest?.description,
+      enabled: p.enabled,
+    }));
+
+    const mcpServers = (allMcpServers() ?? []).map((s) => ({
+      id: s.id,
+      name: s.name || s.id,
+      enabled: s.enabled !== false,
+    }));
+
+    const skillList = (skills.list() ?? [])
+      .filter((sk: any) => sk.enabled !== false && !sk.owner)
+      .map((sk) => ({
+        key: sk.key,
+        name: sk.name,
+        description: sk.description,
+      }));
+
+    return {
+      existingBots,
+      providers: providerList,
+      installedClis,
+      installedPlugins,
+      mcpServers,
+      skills: skillList,
+      preferredCwd: opts?.preferredCwd?.trim() || undefined,
+      preferredTier: opts?.preferredTier,
+      strictIsolation: opts?.strictIsolation,
+    };
+  };
+
+  const requireAiProvider = (requestedProviderId?: string): Provider => {
+    const airGap = Boolean(governor?.get().airGapMode);
+    const all = providers.list();
+    const usable = all.filter((p) => isProviderUsable(p, airGap));
+
+    if (requestedProviderId?.trim()) {
+      const explicit = usable.find((p) => p.id === requestedProviderId.trim());
+      if (explicit) return explicit;
+    }
+
+    if (usable.length === 0) {
+      if (airGap) {
+        throw new Error(
+          "当前处于绝密断网模式（Air-Gap），且未配置本机模型（Ollama / LMStudio）。请先配置本地模型或关闭绝密模式后再由 AI 生成部门搭配。",
+        );
+      }
+      throw new Error(
+        "未检测到可用的 AI 模型或已接入的 Coding CLI。请先在「设置 → 模型中心」配置大模型 / 本地 Ollama 或关联已登录的 Coding CLI 后再生成。",
+      );
+    }
+
+    if (governor) {
+      const routed = governor.routeProvider("chat", usable).provider;
+      if (routed && usable.some((x) => x.id === routed.id)) return routed;
+    }
+    return usable.find((p) => p.isDefault) ?? usable[0]!;
+  };
+
+  ipcMain.handle("orgArchitect:environment", async () => {
+    const env = await collectEnvContext();
+    return {
+      ...env,
+      defaultWorkspace: workspace,
+      airGapMode: Boolean(governor?.get().airGapMode),
+    };
+  });
+
+  ipcMain.handle(
+    "orgArchitect:generate",
+    async (
+      _e,
+      scenarioInput: string,
+      opts?: {
+        preferredCwd?: string;
+        preferredTier?: OrgVariantTier;
+        strictIsolation?: boolean;
+        providerId?: string;
+      },
+    ): Promise<OrgArchitectResult> => {
+      const scenario = String(scenarioInput || "").trim();
+      if (!scenario) {
+        throw new Error("请先输入你的任务或业务场景描述。");
+      }
+
+      const llmProv = requireAiProvider(opts?.providerId);
+      const env = await collectEnvContext(opts);
+
+      const cliSummary = (env.installedClis ?? []).map((c) => c.id).join(", ") || "无";
+      const mcpSummary =
+        (env.mcpServers ?? [])
+          .filter((m) => m.enabled)
+          .map((m) => m.id)
+          .slice(0, 12)
+          .join(", ") || "无";
+      const pluginSummary =
+        (env.installedPlugins ?? [])
+          .filter((p) => p.enabled)
+          .map((p) => p.id)
+          .slice(0, 10)
+          .join(", ") || "无";
+      const existingBotSummary =
+        (env.existingBots ?? [])
+          .slice(0, 12)
+          .map((b) => `${b.name}(${b.role}${b.section ? `,${b.section}` : ""}${b.isMaster ? ",主控" : ""})`)
+          .join("；") || "暂无";
+
+      const systemPrompt = `你是 Harness OS 多智能体组织架构师。
+【硬性执行约束】
+- 严禁调用任何工具（不要读文件、不要执行命令、不要联网搜索、不要反问用户）！
+- 直接一次性输出严格合法的紧凑 JSON（不要任何前后解释文字），文字尽量精炼高密度（每条职责/红线 15~30 字以内），以最快速度输出完整方案。
+- 必须紧扣用户具体业务场景，给出 3 套差异化梯度方案：tier="lite"(2人精简)、tier="balanced"(3~4人推荐制衡)、tier="enterprise"(5~6人跨部门全编制)。
+- 执行与独立审阅/合规/风控必须分权：审阅/合规/安全岗默认 computer="off" 且 consentMode="ask"；仅确需改代码/跑命令的执行岗设 computer="host"。
+
+输出 JSON 结构：
+{
+  "domainLabel": "场景领域短标题",
+  "recommendedTier": "lite"|"balanced"|"enterprise",
+  "rationale": "1句核心拆分与边界理由",
+  "variants": [
+    {
+      "tier": "lite"|"balanced"|"enterprise",
+      "title": "方案名",
+      "badge": "如 3部门 · 4成员",
+      "summary": "1句适用场景与优势",
+      "departments": [{"name":"部门名","mission":"1句使命","boundaryNote":"1句权限边界"}],
+      "members": [
+        {
+          "name": "岗位名",
+          "role": "头衔",
+          "persona": "简短风格词",
+          "section": "所属部门名",
+          "isMaster": false,
+          "chiefOfStaff": false,
+          "managedSections": [],
+          "reasoning": "auto"|"always"|"off",
+          "basePrompt": "1~2句贴合场景的执行指令",
+          "boundary": {
+            "responsibilities": ["职责1","职责2"],
+            "forbidden": ["红线1","红线2"],
+            "humanGates": ["人工拍板节点1"],
+            "handoffTo": ["交接岗位名"],
+            "consentMode": "ask"|"auto",
+            "computer": "off"|"host",
+            "allowBrowser": false,
+            "agentCli": "可选CLI"
+          }
+        }
+      ],
+      "groups": [{"name":"协同群名","goal":"群目标","memberNames":["成员1","成员2"],"maxTurns":6}],
+      "routines": [{"name":"可选例行名","botName":"成员名","cron":"0 9 * * 1-5","prompt":"简短巡检指令"}],
+      "pipelines": [],
+      "recommendedPlugins": ["@harness/context-guard"]
+    }
+  ]
+}`;
+
+      const userPrompt = [
+        `请直接输出纯 JSON（严禁调用任何工具），为以下场景定制 3 套多智能体部门与边界搭配方案：`,
+        `【场景描述】${scenario.slice(0, 1400)}`,
+        `【本机环境】CLI: ${cliSummary} | 插件: ${pluginSummary} | MCP: ${mcpSummary}`,
+        `【现有智能体】${existingBotSummary}`,
+        opts?.preferredCwd ? `【绑定目录】${opts.preferredCwd}` : "",
+        opts?.strictIsolation ? `【严格隔离】全员默认 consentMode="ask"，非必要一律 computer="off"。` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const rawText = await runStreamedAiJson(llmProv, "generate", systemPrompt, userPrompt, 180_000);
+      const parsed = extractBalancedJsonObject(rawText);
+      if (!parsed) {
+        throw new Error(
+          `AI 模型（${formatProviderModelLabel(llmProv)}）未返回合法的 JSON 结构，请点击重试或切换其他模型。`,
+        );
+      }
+
+      const result = normalizeAiArchitectPayload(parsed, {
+        scenario,
+        providerId: llmProv.id,
+        providerName: llmProv.name,
+        modelLabel: formatProviderModelLabel(llmProv),
+        env,
+      });
+
+      if (!result) {
+        throw new Error(
+          `AI 模型（${formatProviderModelLabel(llmProv)}）生成的方案缺少有效部门或成员，请补充场景细节后重试。`,
+        );
+      }
+
+      return result;
+    },
+  );
+
+  ipcMain.handle(
+    "orgArchitect:refine",
+    async (
+      _e,
+      input: {
+        scenario: string;
+        instruction: string;
+        currentVariant: OrgBlueprintVariant;
+        strictIsolation?: boolean;
+        providerId?: string;
+      },
+    ): Promise<OrgRefineResult> => {
+      const instruction = String(input.instruction || "").trim();
+      if (!instruction) {
+        throw new Error("请输入你希望 AI 优化或调整边界的指令。");
+      }
+
+      const llmProv = requireAiProvider(input.providerId);
+      const env = await collectEnvContext({ strictIsolation: input.strictIsolation });
+      const current = attachExistingBotMatches(input.currentVariant, env.existingBots, {
+        preserveUserChoices: true,
+      });
+
+      const systemPrompt = `你是 Harness OS 多智能体组织架构师。
+【硬性执行约束】
+- 严禁调用任何工具（不要读文件、不要搜索、不要提问），直接输出严格合法的紧凑 JSON！
+- 基于【当前草案 JSON】按用户指令做精准增量修改，保留未要求改动的合理字段，并列出 changeLog。
+输出格式：
+{"rationale":"1句优化思路","changeLog":["改动1","改动2"],"variant":{...更新后的完整variant对象}}`;
+
+      const compactCurrent = {
+        tier: current.tier,
+        title: current.title,
+        badge: current.badge,
+        summary: current.summary,
+        departments: current.departments.map((d) => ({
+          name: d.name,
+          mission: d.mission,
+          boundaryNote: d.boundaryNote,
+        })),
+        members: current.members.map((m) => ({
+          name: m.name,
+          enabled: m.enabled,
+          role: m.role,
+          persona: m.persona,
+          section: m.section,
+          isMaster: m.isMaster,
+          chiefOfStaff: m.chiefOfStaff,
+          managedSections: m.managedSections,
+          reasoning: m.reasoning,
+          basePrompt: m.basePrompt,
+          boundary: m.boundary,
+        })),
+        groups: current.groups,
+        routines: current.routines,
+        pipelines: current.pipelines,
+        recommendedPlugins: current.recommendedPlugins,
+      };
+
+      const userPrompt = [
+        `请直接输出纯 JSON（严禁调用任何工具），按指令增量优化当前草案：`,
+        `【原始场景】${String(input.scenario || "").slice(0, 600)}`,
+        `【当前草案】${JSON.stringify(compactCurrent)}`,
+        `【本次优化与边界指令】${instruction.slice(0, 600)}`,
+      ].join("\n\n");
+
+      const rawText = await runStreamedAiJson(llmProv, "refine", systemPrompt, userPrompt, 150_000);
+      const parsed = extractBalancedJsonObject(rawText);
+      if (!parsed || !parsed.variant || typeof parsed.variant !== "object") {
+        throw new Error(
+          `AI 模型（${formatProviderModelLabel(llmProv)}）未返回有效的优化草案 JSON，已保留当前编辑内容，请重试或换用其他模型。`,
+        );
+      }
+
+      const normalized = normalizeAiVariant(parsed.variant as Record<string, unknown>, {
+        defaultTier: current.tier,
+        previousVariant: current,
+        env,
+        preserveUserChoices: true,
+      });
+
+      if (!normalized) {
+        throw new Error(
+          `AI 模型（${formatProviderModelLabel(llmProv)}）优化后的草案缺少有效成员，已保留原方案不变，请调整指令后重试。`,
+        );
+      }
+
+      const prevByName = new Map(current.members.map((m) => [m.name, m]));
+      normalized.members = normalized.members.map((m) => {
+        const prev = prevByName.get(m.name);
+        if (!prev) return m;
+        return {
+          ...m,
+          id: prev.id,
+          providerId: prev.providerId,
+          mergeStrategy: prev.mergeStrategy,
+        };
+      });
+
+      const rawLogs = Array.isArray(parsed.changeLog)
+        ? parsed.changeLog.map((x) => String(x).trim()).filter(Boolean)
+        : [];
+
+      return {
+        variant: normalized,
+        source: "llm",
+        providerId: llmProv.id,
+        providerName: llmProv.name,
+        modelLabel: formatProviderModelLabel(llmProv),
+        changeLog: rawLogs.length > 0 ? rawLogs.slice(0, 8) : [`已按「${instruction.slice(0, 32)}」完成 AI 优化`],
+        rationale: String(parsed.rationale ?? "已完成 AI 增量优化。").trim().slice(0, 240),
+      };
+    },
+  );
+}

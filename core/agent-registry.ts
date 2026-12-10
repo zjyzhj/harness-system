@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Bot } from "./types";
 import type { Store } from "./store";
+import type { ConsentCenter } from "./consent-center";
 import { defaultAvatar } from "./avatar";
+import {
+  applyBotPermissionProfile,
+  type PermissionEnvContext,
+} from "./bot-permission-profile";
 import {
   buildSystemPrompt,
   extractModel,
@@ -34,13 +39,22 @@ export class AgentRegistry {
     return (this.parser && (await this.parser.parseCreate(text).catch(() => null))) || ruleParse(text);
   }
 
-  async createBotFromText(text: string, opts?: { defaultProviderId?: string; petEnabled?: boolean; skipLlmParse?: boolean }): Promise<Bot> {
+  async createBotFromText(
+    text: string,
+    opts?: {
+      defaultProviderId?: string;
+      petEnabled?: boolean;
+      skipLlmParse?: boolean;
+      consent?: ConsentCenter;
+      permissionEnv?: PermissionEnvContext;
+    },
+  ): Promise<Bot> {
     const parsed = opts?.skipLlmParse ? ruleParse(text) : await this.draftFromText(text);
     const providerId = parsed.providerId || opts?.defaultProviderId || this.store.getDefaultProvider()?.id || "default";
     const id = randomUUID();
     const fallbackAvatar = defaultAvatar(id);
     const archetypeColor = inferArchetypeColor(`${parsed.name} ${parsed.role} ${parsed.persona}`);
-    const bot: Bot = {
+    let bot: Bot = {
       id,
       name: parsed.name,
       role: parsed.role,
@@ -53,6 +67,20 @@ export class AgentRegistry {
       createdAt: Date.now(),
       avatar: archetypeColor ? { shape: fallbackAvatar.shape, color: archetypeColor } : fallbackAvatar,
     };
+    if (opts?.consent) {
+      const { botPatch } = applyBotPermissionProfile({
+        bot,
+        consent: opts.consent,
+        env: opts.permissionEnv,
+      });
+      bot = {
+        ...bot,
+        ...(botPatch.disabledPlugins?.length ? { disabledPlugins: botPatch.disabledPlugins } : {}),
+        ...(botPatch.disabledMcpServers?.length ? { disabledMcpServers: botPatch.disabledMcpServers } : {}),
+        ...(botPatch.disabledSkills?.length ? { disabledSkills: botPatch.disabledSkills } : {}),
+        ...(botPatch.computer ? { computer: botPatch.computer } : {}),
+      };
+    }
     this.store.saveBot(bot);
     return bot;
   }

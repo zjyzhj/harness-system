@@ -27,6 +27,7 @@ import {
   extractActiveMentionQuery,
   parseOmnibarCommand,
 } from "../../lib/omnibarParse";
+import { detectScenarioArchitectIntent } from "@core/org-architect";
 
 interface MentionCandidate {
   id: string;
@@ -546,6 +547,25 @@ export function TeamOmnibar() {
       )}
 
       {/* Apple Intelligence × Raycast 流光全息指挥舱 */}
+      {detectScenarioArchitectIntent(value).matched && (
+        <div className="mb-1.5 flex items-center justify-between gap-2 rounded-2xl border border-[var(--accent)]/40 bg-[var(--bg-popover)]/95 px-3.5 py-1.5 text-xs shadow-lg backdrop-blur-xl">
+          <div className="flex min-w-0 items-center gap-1.5 text-[var(--fg-secondary)]">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+            <span className="truncate">检测到部门/团队搭配需求，可先预览多套方案并确认职责与沙箱边界</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const draftText = value.trim();
+              setValue("");
+              useAppStore.getState().openOrgArchitect({ scenario: draftText, autoGenerate: true });
+            }}
+            className="shrink-0 cursor-pointer rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90"
+          >
+            智能生成部门搭配
+          </button>
+        </div>
+      )}
       <div className="omnibar-aura-shell">
         <form
           onSubmit={(e) => void handleDispatch(e)}
@@ -617,6 +637,18 @@ export function TeamOmnibar() {
           {/* 空输入时展示高阶快捷战术芯片 */}
           {!value.trim() && (
             <div className="hidden shrink-0 items-center gap-1 md:flex">
+              <button
+                type="button"
+                onClick={() => {
+                  playSound("tick", soundEnabled);
+                  useAppStore.getState().openOrgArchitect();
+                }}
+                title="描述场景智能生成部门、角色搭配与权限边界"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)]/80 px-2.5 py-1 text-[10.5px] font-semibold text-[var(--accent)] transition-colors hover:border-[var(--accent)]"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                场景编组
+              </button>
               <button
                 type="button"
                 onClick={() => {

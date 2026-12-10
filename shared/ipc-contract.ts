@@ -66,6 +66,15 @@ export interface IpcEventMap {
   "theme:changed": { dark: boolean; mode?: "auto" | "light" | "dark" };
   "plugins:ui-event": { pluginId: string; event: string; payload: unknown };
   "plugins:open-panel": { pluginId: string; panelId: string };
+  "org:openArchitect": { scenario: string };
+  "orgArchitect:progress": {
+    mode: "generate" | "refine";
+    phase: "connecting" | "thinking" | "generating";
+    providerLabel: string;
+    thinkingChars: number;
+    outputChars: number;
+    elapsedMs: number;
+  };
 }
 
 export type IpcEventChannel = keyof IpcEventMap;

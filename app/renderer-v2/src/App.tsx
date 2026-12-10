@@ -87,6 +87,7 @@ const StudioHub = lazyWithChunkRecovery(() => import("./components/StudioHub").t
 const CommandPalette = lazyWithChunkRecovery(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const ShortcutsModal = lazyWithChunkRecovery(() => import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })));
 const BotConfigModal = lazyWithChunkRecovery(() => import("./components/BotConfigModal").then((m) => ({ default: m.BotConfigModal })));
+const ScenarioOrgArchitectModal = lazyWithChunkRecovery(() => import("./components/ScenarioOrgArchitectModal").then((m) => ({ default: m.ScenarioOrgArchitectModal })));
 const CinematicOnboardingModal = lazyWithChunkRecovery(() => import("./components/CinematicOnboardingModal").then((m) => ({ default: m.CinematicOnboardingModal })));
 
 function PanelFallback() {
@@ -119,6 +120,7 @@ export function App() {
   const cmdOpen = useAppStore((s) => s.cmdOpen);
   const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
   const editingBotId = useAppStore((s) => s.editingBotId);
+  const orgArchitectOpen = useAppStore((s) => s.orgArchitectOpen);
   const warRoomMode = useAppStore((s) => s.warRoomMode);
   const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
   const zenMode = useAppStore((s) => s.zenMode);
@@ -261,6 +263,7 @@ export function App() {
         !cmdOpen &&
         !shortcutsOpen &&
         !editingBotId &&
+        !orgArchitectOpen &&
         space !== "chat" &&
         space !== "mission" &&
         space !== "board"
@@ -270,7 +273,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [space, setSpace, setCmdOpen, setShortcutsOpen, stageOpen, openStage, closeStage, cmdOpen, shortcutsOpen, editingBotId, warRoomMode, setWarRoomMode]);
+  }, [space, setSpace, setCmdOpen, setShortcutsOpen, stageOpen, openStage, closeStage, cmdOpen, shortcutsOpen, editingBotId, orgArchitectOpen, warRoomMode, setWarRoomMode]);
 
   // 副屏拆窗模式：全窗专注显示 Diff/时间轴/画布 或 任务看板
   if (detachedMode === "board") {
@@ -339,6 +342,7 @@ export function App() {
           <CommandPalette />
           <ShortcutsModal />
           <BotConfigModal />
+          <ScenarioOrgArchitectModal />
           <CinematicOnboardingModal />
         </Suspense>
       </AppErrorBoundary>

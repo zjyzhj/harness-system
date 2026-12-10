@@ -752,6 +752,7 @@ export const BUILTIN_TOOL_DESCRIPTIONS = `- fs.read: 读本机文件（任意可
 - pet.say: 桌宠气泡说一句（不跑整轮对话）。参数: text, action?, hold?
 - pet.fx: 叠加特效（不改皮肤）。play 时尽量带 phrase（如「龟派气功」）；没起名会即兴发明。action=play|list|pin|unpin|forget|gc
 - app.createGroup: 建群聊（会写入欢迎房与起步建议）。参数: name, members（其他 bot 名数组，默认包含你自己）, goal?（群目标）
+- app.architectOrg: 当用户描述一个新任务或业务场景、需要智能生成部门架构与多智能体角色/工具搭配并确认权限边界时调用（会弹出可视化 AI 组织架构师供用户确认边界与二次调优，绝不静默乱建）。参数: scenario（完整场景与需求描述）
 - app.updateGroup: 改群聊成员或名字。参数: group（群名）, add?（要加的 bot 名数组）, remove?（要移出的 bot 名数组）, rename?
 - skill.list: 列出你能用的技能。无参数
 - skill.get: 查看技能全文。参数: key

@@ -65,6 +65,8 @@ export interface RuntimeDeps {
   onAppChanged?: (what: string) => void;
   /** 工具创建 bot 后：主进程刷新侧栏并跳到欢迎会话 */
   onBotCreated?: (ev: { botId: string; sessionId: string }) => void;
+  /** 对话中唤起 AI 场景组织架构师工作台（由用户确认边界与优化后再落盘） */
+  onOpenOrgArchitect?: (ev: { scenario: string }) => void;
   // 桌宠不进 RuntimeDeps — 见 core/pet/sidecar.ts → attachPetEntertainment
   /** 演示→技能：录制本机工具轨迹（可选；无则 demo.* 不可用） */
   demo?: DemoSkillEngine;

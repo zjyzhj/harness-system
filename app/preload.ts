@@ -13,7 +13,7 @@ const api = {
     list: () => ipcRenderer.invoke("bots:list"),
     previews: () => ipcRenderer.invoke("bots:previews"),
     draft: (text: string) => ipcRenderer.invoke("bots:draft", text) as Promise<{ name: string; role: string; persona: string; systemPrompt?: string; model?: string }>,
-    create: (text: string, opts?: { name?: string; role?: string; persona?: string; systemPrompt?: string; avatar?: { shape: string; color: string } }) => ipcRenderer.invoke("bots:create", text, opts),
+    create: (text: string, opts?: { name?: string; role?: string; persona?: string; systemPrompt?: string; avatar?: { shape: string; color: string }; permissionMode?: "ask" | "auto" | "always" }) => ipcRenderer.invoke("bots:create", text, opts),
     remove: (id: string) => ipcRenderer.invoke("bots:delete", id),
     update: (id: string, patch: {
       name?: string; role?: string; persona?: string; systemPrompt?: string | null; providerId?: string; model?: string | null; isMaster?: boolean; order?: number;
@@ -22,6 +22,7 @@ const api = {
       agentCli?: string | null; agentResume?: "auto" | "always" | "once" | null;
       computer?: "off" | "host" | "desktop-local" | "desktop-cloud" | null;
       chiefOfStaff?: boolean; managedSections?: string[] | null; syncThreadModels?: boolean;
+      applySmartPermissions?: boolean; permissionMode?: "ask" | "auto" | "always";
     }) => ipcRenderer.invoke("bots:update", id, patch),
     setPet: (id: string, enabled: boolean) => ipcRenderer.invoke("bots:setPet", id, enabled),
     setSkin: (id: string, skinId: string) => ipcRenderer.invoke("bots:setSkin", id, skinId),
@@ -112,6 +113,65 @@ const api = {
     termPaths: (botId?: string) => ipcRenderer.invoke("consent:termPaths", botId),
     revokeTermPath: (botId: string, cwd?: string) => ipcRenderer.invoke("consent:revokeTermPath", botId, cwd),
     overview: (botId: string) => ipcRenderer.invoke("consent:overview", botId),
+    diagnoseProfile: (
+      botId: string,
+      draft?: {
+        name?: string;
+        role?: string;
+        persona?: string;
+        systemPrompt?: string;
+        isMaster?: boolean;
+        agentCwd?: string;
+        disabledPlugins?: string[];
+        disabledMcpServers?: string[];
+        disabledSkills?: string[];
+        permMode?: "ask" | "auto" | "always";
+      },
+    ) =>
+      ipcRenderer.invoke("consent:diagnoseProfile", botId, draft) as Promise<{
+        aligned: boolean;
+        severity: "ok" | "under" | "over" | "mixed";
+        issues: string[];
+        recommendation: {
+          profileId: string;
+          label: string;
+          summary: string;
+          permissionMode: "ask" | "auto" | "always";
+          grants: string[];
+          allowCommands: string[];
+          trustedDirs: string[];
+          recommendedComputer?: "host" | "off";
+          disabledPlugins: string[];
+          disabledMcpServers: string[];
+          disabledSkills: string[];
+          untrustedLocked?: boolean;
+        };
+      }>,
+    applyProfile: (
+      botId: string,
+      draft?: {
+        name?: string;
+        role?: string;
+        persona?: string;
+        systemPrompt?: string;
+        isMaster?: boolean;
+        agentCwd?: string;
+      },
+    ) =>
+      ipcRenderer.invoke("consent:applyProfile", botId, draft) as Promise<{
+        recommendation: {
+          profileId: string;
+          label: string;
+          summary: string;
+          permissionMode: "ask" | "auto" | "always";
+          grants: string[];
+          allowCommands: string[];
+          trustedDirs: string[];
+          disabledPlugins: string[];
+          disabledMcpServers: string[];
+          disabledSkills: string[];
+        };
+      }>,
   },
   coding: {
     presence: (botId: string) => ipcRenderer.invoke("coding:presence", botId),
@@ -402,6 +462,26 @@ const api = {
   sections: {
     rename: (from: string, to: string) => ipcRenderer.invoke("sections:rename", from, to),
     remove: (name: string) => ipcRenderer.invoke("sections:delete", name),
+  },
+  orgArchitect: {
+    environment: () => ipcRenderer.invoke("orgArchitect:environment") as Promise<any>,
+    generate: (
+      scenario: string,
+      opts?: {
+        preferredCwd?: string;
+        preferredTier?: "lite" | "balanced" | "enterprise";
+        strictIsolation?: boolean;
+        providerId?: string;
+      },
+    ) => ipcRenderer.invoke("orgArchitect:generate", scenario, opts) as Promise<any>,
+    refine: (input: {
+      scenario: string;
+      instruction: string;
+      currentVariant: any;
+      strictIsolation?: boolean;
+      providerId?: string;
+    }) => ipcRenderer.invoke("orgArchitect:refine", input) as Promise<any>,
+    cancel: () => ipcRenderer.invoke("orgArchitect:cancel") as Promise<{ ok: boolean }>,
   },
   chief: {
     faults: (chiefId: string) => ipcRenderer.invoke("chief:faults", chiefId),
@@ -1163,6 +1243,8 @@ const exposedBridge = {
   onPluginUiEvent: on("plugins:ui-event"),
   onPluginOpenPanel: on("plugins:open-panel"),
   onPluginInstallProgress: on("plugins:install-progress"),
+  onOpenOrgArchitect: on("org:openArchitect"),
+  onOrgArchitectProgress: on("orgArchitect:progress"),
   theme: {
     set: (mode: "auto" | "light" | "dark") => ipcRenderer.send("theme:set", mode),
   },

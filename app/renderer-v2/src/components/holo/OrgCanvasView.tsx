@@ -75,6 +75,7 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
   const moveBotToSection = useAppStore((s) => s.moveBotToSection);
   const renameSection = useAppStore((s) => s.renameSection);
   const deleteSection = useAppStore((s) => s.deleteSection);
+  const openOrgArchitect = useAppStore((s) => s.openOrgArchitect);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [zoom, setZoom] = useState(0.95);
@@ -645,6 +646,18 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
             新建部门
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={() => {
+            playSound("tick", soundEnabled);
+            openOrgArchitect();
+          }}
+          className="glass-panel inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)]/70 px-3 py-2 text-xs font-semibold text-[var(--accent)] transition-all hover:border-[var(--accent)] hover:opacity-95"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          AI 场景编组
+        </button>
       </div>
 
       {/* 顶部右上：透视镜切换 + 「显示屏幕」活体监控开关 */}
@@ -779,14 +792,24 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
             <p className="mt-1.5 text-xs leading-relaxed text-[var(--fg-muted)]">
               创建一个专属智能体，或前往「效能遥测」一键部署全栈研发、深度科研等专业小队。
             </p>
-            <button
-              type="button"
-              onClick={() => onQuickCreateBot()}
-              className="mt-5 inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-medium text-white shadow-sm hover:opacity-90"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              新建第一个智能体
-            </button>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => openOrgArchitect()}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-90"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                描述场景智能生成部门
+              </button>
+              <button
+                type="button"
+                onClick={() => onQuickCreateBot()}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2 text-xs font-medium text-[var(--fg-primary)] hover:border-[var(--accent)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                新建单个智能体
+              </button>
+            </div>
           </div>
         ) : (
           <div className="flex flex-wrap items-start justify-center gap-6">

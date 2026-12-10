@@ -1,4 +1,10 @@
 import { capLabel, type Cap, type CliAgentPathGrant, type CommandRule, type ConsentCenter, type Grant, type PermissionMode, type TermOpenPathGrant } from "./consent-center";
+import {
+  diagnoseBotPermissionMismatch,
+  type BotPermissionDiagnosis,
+  type BotPermissionInput,
+  type PermissionEnvContext,
+} from "./bot-permission-profile";
 
 export type GatewayAccessInfo = {
   enabled: boolean;
@@ -37,6 +43,8 @@ export type BotAccessOverview = {
   /** 给人看的短句清单 */
   canDo: string[];
   warnings: string[];
+  /** 智能职责权限画像与错配诊断（传入 bot 实体时附带） */
+  diagnosis?: BotPermissionDiagnosis;
 };
 
 const MODE_HINT: Record<PermissionMode, string> = {
@@ -72,6 +80,8 @@ export function gatewayBindAllowed(gw: { host?: string; allowRemote?: boolean } 
 export function buildBotAccessOverview(input: {
   botId: string;
   consent: ConsentCenter;
+  bot?: BotPermissionInput;
+  env?: PermissionEnvContext;
   routines?: Array<{ id: string; name: string; enabled: boolean; webhookToken?: string }>;
   gateway?: GatewayAccessInfo | null;
   /** 短链桥 base，有则优先公网 /w/:token */
@@ -138,6 +148,22 @@ export function buildBotAccessOverview(input: {
     warnings.push(`网关曾配置非回环 host，但未设 allowRemote，当前未对外绑定。`);
   }
 
+  const diagnosis = input.bot
+    ? diagnoseBotPermissionMismatch({
+        bot: { ...input.bot, id: botId },
+        consent,
+        env: input.env,
+      })
+    : undefined;
+  if (diagnosis) {
+    canDo.unshift(
+      `岗位画像：${diagnosis.recommendation.label}（${diagnosis.aligned ? "权限已匹配职责" : "存在职责—权限错配"}）`,
+    );
+    for (const issue of diagnosis.issues) {
+      warnings.push(issue);
+    }
+  }
+
   return {
     botId,
     mode,
@@ -158,6 +184,7 @@ export function buildBotAccessOverview(input: {
     recentAudit,
     canDo,
     warnings,
+    ...(diagnosis ? { diagnosis } : {}),
   };
 }
 
