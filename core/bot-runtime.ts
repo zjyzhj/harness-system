@@ -1331,15 +1331,24 @@ export class BotRuntime {
         });
         return { output: lines.join("\n") };
       });
-      R.register("issue.create", "在任务看板创建任务单（支持指派队友、声明前置依赖 blockedBy、autoStart 自动派工）。参数: title, description?, assignee?, priority?, blockedBy?, parentId?, repoPath?, autoStart?", (ctx) => {
+      R.register("issue.create", "在任务看板创建任务单（支持指派队友、声明前置依赖 blockedBy、autoStart 自动派工）。参数: title, description?, assignee?, priority?, blockedBy?, parentId?, repoPath?, autoStart?, requireReview?", (ctx) => {
         const assignee = resolveBot(ctx.args.assignee ? String(ctx.args.assignee) : undefined);
         const blockedBy = Array.isArray(ctx.args.blockedBy) ? ctx.args.blockedBy.map(String) : [];
+        // 若主控已为自己建了 in_progress 的总纲单且未显式传 parentId，自动挂载到该总纲单下以便统筹收口
+        const explicitParent = ctx.args.parentId ? String(ctx.args.parentId) : undefined;
+        const autoUmbrella =
+          !explicitParent && assignee && assignee.id !== ctx.bot.id
+            ? board.list({ assigneeBotId: ctx.bot.id, status: "in_progress" })[0]?.id
+            : undefined;
         const created = board.create({
           title: String(ctx.args.title ?? ""),
           description: ctx.args.description ? String(ctx.args.description) : "",
           priority: (["urgent", "high", "medium", "low"].includes(String(ctx.args.priority)) ? String(ctx.args.priority) : "medium") as any,
           assigneeBotId: assignee?.id,
-          parentId: ctx.args.parentId ? String(ctx.args.parentId) : undefined,
+          createdByBotId: ctx.bot.id,
+          originSessionId: ctx.sessionId,
+          requireReview: ctx.args.requireReview === true,
+          parentId: explicitParent || autoUmbrella,
           blockedBy,
           repoPath: ctx.args.repoPath ? String(ctx.args.repoPath) : undefined,
           status: ctx.args.autoStart && assignee ? "in_progress" : undefined,
@@ -1349,7 +1358,7 @@ export class BotRuntime {
         }
         return { output: `已创建任务单 ${created.id}「${created.title}」（状态：${created.status}${assignee ? `，指派给 ${assignee.name}` : ""}）` };
       });
-      R.register("issue.update", "更新看板任务单状态或追加进度/阻塞说明（完成改仓后建议设为 in_review 等待验收）。参数: id, status?, comment?, kind?", (ctx) => {
+      R.register("issue.update", "更新看板任务单状态或追加进度/阻塞说明（常规子任务完工请设为 done 以自动解锁唤醒下游依赖；仅需人工拍板时设 in_review）。参数: id, status?, comment?, kind?", (ctx) => {
         const id = String(ctx.args.id ?? "").trim();
         if (!id) return { output: "❌ issue.update 需要 id" };
         if (ctx.args.comment) {
@@ -1361,7 +1370,19 @@ export class BotRuntime {
           });
         }
         if (ctx.args.status) {
-          const r = board.update(id, { status: String(ctx.args.status) as any });
+          let nextStatus = String(ctx.args.status) as any;
+          const existing = board.get(id);
+          // 防止智能体惯性调 in_review 卡死全自动流水线：在 Always 信任或 AI 编排子单（未显式要求人工审阅）下自动直通 done 解锁下游
+          if (nextStatus === "in_review" && existing && !existing.requireReview) {
+            const selfAlways = this.deps.consent?.permissionMode(ctx.bot.id) === "always";
+            const creatorAlways =
+              Boolean(existing.createdByBotId) &&
+              this.deps.consent?.botPermissionMode(existing.createdByBotId!) === "always";
+            if (selfAlways || creatorAlways || Boolean(existing.createdByBotId)) {
+              nextStatus = "done";
+            }
+          }
+          const r = board.update(id, { status: nextStatus });
           if (!r.ok) return { output: `❌ ${r.error}` };
           const woke = r.unlocked.length ? `；并自动唤醒下游任务：${r.unlocked.map((u) => u.id).join("、")}` : "";
           return { output: `已更新 ${id} 状态为 ${r.issue.status}${woke}` };

@@ -29,6 +29,12 @@ export interface IssueItem {
   priority: IssuePriority;
   assigneeBotId?: string;
   reviewerBotId?: string;
+  /** 发起创建该看板任务的智能体（例如主控拆单派工），用于权限继承与完工自动收口 */
+  createdByBotId?: string;
+  /** 发起该看板任务的源对话会话 ID（用于里程碑回传，不污染普通流式步骤） */
+  originSessionId?: string;
+  /** 是否显式要求人工 Review Gate 拍板；缺省时由 AI 编排流水线或 Always 信任自动直通 */
+  requireReview?: boolean;
   parentId?: string;
   blockedBy: string[];
   repoPath?: string;
@@ -142,6 +148,9 @@ export class IssueBoard {
     priority?: IssuePriority;
     assigneeBotId?: string;
     reviewerBotId?: string;
+    createdByBotId?: string;
+    originSessionId?: string;
+    requireReview?: boolean;
     parentId?: string;
     blockedBy?: string[];
     repoPath?: string;
@@ -170,6 +179,9 @@ export class IssueBoard {
       priority: input.priority ?? "medium",
       assigneeBotId: input.assigneeBotId || undefined,
       reviewerBotId: input.reviewerBotId || undefined,
+      createdByBotId: input.createdByBotId || undefined,
+      originSessionId: input.originSessionId || undefined,
+      ...(input.requireReview !== undefined ? { requireReview: Boolean(input.requireReview) } : {}),
       parentId: input.parentId || undefined,
       blockedBy,
       repoPath: input.repoPath?.trim() || undefined,
@@ -188,7 +200,7 @@ export class IssueBoard {
     id: string,
     patch: Partial<Pick<
       IssueItem,
-      "title" | "description" | "priority" | "assigneeBotId" | "reviewerBotId" | "blockedBy" | "repoPath" | "worktreePath" | "worktreeBranch" | "sessionId" | "labels"
+      "title" | "description" | "priority" | "assigneeBotId" | "reviewerBotId" | "blockedBy" | "repoPath" | "worktreePath" | "worktreeBranch" | "sessionId" | "labels" | "requireReview"
     >> & { status?: IssueStatus },
   ): { ok: true; issue: IssueItem; unlocked: IssueItem[] } | { ok: false; error: string } {
     const it = this.get(id);
@@ -221,6 +233,7 @@ export class IssueBoard {
     if (patch.worktreeBranch !== undefined) it.worktreeBranch = patch.worktreeBranch || undefined;
     if (patch.sessionId !== undefined) it.sessionId = patch.sessionId || undefined;
     if (patch.labels !== undefined) it.labels = [...new Set(patch.labels.map((s) => String(s).trim()).filter(Boolean))];
+    if (patch.requireReview !== undefined) it.requireReview = Boolean(patch.requireReview);
     if (patch.status !== undefined) it.status = patch.status;
     it.updatedAt = Date.now();
 
@@ -242,6 +255,32 @@ export class IssueBoard {
             createdAt: Date.now(),
           });
           unlocked.push(candidate);
+        }
+      }
+
+      // 若存在主控统筹父单（parentId 或同源主控创建的统筹单），且其名下所有子任务均已 done，则自动收口父单
+      for (const parent of this.issues) {
+        if (parent.id === it.id || parent.status !== "in_progress") continue;
+        const children = this.issues.filter(
+          (c) =>
+            c.id !== parent.id &&
+            (c.parentId === parent.id ||
+              (parent.assigneeBotId &&
+                c.createdByBotId === parent.assigneeBotId &&
+                c.assigneeBotId !== parent.assigneeBotId &&
+                (!parent.originSessionId || !c.originSessionId || c.originSessionId === parent.originSessionId))),
+        );
+        if (children.length > 0 && children.every((c) => c.status === "done")) {
+          parent.status = "done";
+          parent.updatedAt = Date.now();
+          parent.comments.push({
+            id: `c_${randomUUID().slice(0, 8)}`,
+            authorId: "system",
+            authorName: "依赖调度器",
+            kind: "review",
+            body: `名下 ${children.length} 项关联子任务已全部交付完成，统筹总单自动收口归档 ✅`,
+            createdAt: Date.now(),
+          });
         }
       }
     }
@@ -346,4 +385,36 @@ export class IssueBoard {
     this.emit({ kind: "changed", issue: removed! });
     return true;
   }
+}
+
+/**
+ * 判断一条处于 in_progress 但当前无活跃子进程的任务单是否为「主控统筹父单」（而非异常崩溃的僵尸进程）：
+ * - 显式有未完成的子单（child.parentId === issue.id），或
+ * - 该单负责人是主控（或创建了其它子单），且看板上仍有未完成的下游协作子任务。
+ */
+export function isUmbrellaCoordinatorIssue(
+  issue: Pick<IssueItem, "id" | "status" | "assigneeBotId" | "originSessionId">,
+  allIssues: ReadonlyArray<Pick<IssueItem, "id" | "status" | "parentId" | "assigneeBotId" | "createdByBotId" | "originSessionId">>,
+  masterBotIds?: ReadonlySet<string>,
+): boolean {
+  if (issue.status !== "in_progress") return false;
+  const hasExplicitActiveChild = allIssues.some(
+    (c) => c.id !== issue.id && c.parentId === issue.id && c.status !== "done",
+  );
+  if (hasExplicitActiveChild) return true;
+  if (!issue.assigneeBotId) return false;
+  const isCreatorOfActiveSub = allIssues.some(
+    (c) =>
+      c.id !== issue.id &&
+      c.createdByBotId === issue.assigneeBotId &&
+      c.assigneeBotId !== issue.assigneeBotId &&
+      c.status !== "done",
+  );
+  if (isCreatorOfActiveSub) return true;
+  if (masterBotIds?.has(issue.assigneeBotId)) {
+    return allIssues.some(
+      (c) => c.id !== issue.id && c.assigneeBotId !== issue.assigneeBotId && c.status !== "done",
+    );
+  }
+  return false;
 }

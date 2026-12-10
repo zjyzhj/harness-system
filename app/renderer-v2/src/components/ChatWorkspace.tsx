@@ -232,6 +232,8 @@ export function ChatWorkspace() {
   const groupProgress = useAppStore((s) => s.groupProgress);
   const b2bRelays = useAppStore((s) => s.b2bRelays);
   const consents = useAppStore((s) => s.consents);
+  const issues = useAppStore((s) => s.issues);
+  const liveIssueRuns = useAppStore((s) => s.liveIssueRuns);
   const planBySession = useAppStore((s) => s.planBySession);
   const contextStats = useAppStore((s) => s.contextStats);
   const checkpoints = useAppStore((s) => s.checkpoints);
@@ -1358,6 +1360,27 @@ export function ChatWorkspace() {
   };
 
   const pendingConsents = consents.filter((c) => !activeSessionId || !c.sessionId || c.sessionId === activeSessionId);
+  // 后台其他会话（例如看板 issue-iss-* 异步任务）挂起的权限请求：以单行微胶囊提示，既不污染当前聊天流，又绝不静默卡死
+  const backgroundConsents = useMemo(
+    () => consents.filter((c) => Boolean(activeSessionId && c.sessionId && c.sessionId !== activeSessionId)),
+    [consents, activeSessionId],
+  );
+  const reviewGateIssues = useMemo(
+    () => issues.filter((i) => i.status === "in_review"),
+    [issues],
+  );
+  const blockedByReviewCount = useMemo(() => {
+    if (reviewGateIssues.length === 0) return 0;
+    const revIds = new Set(reviewGateIssues.map((r) => r.id));
+    return issues.filter((i) => i.status !== "done" && i.blockedBy.some((b) => revIds.has(b))).length;
+  }, [issues, reviewGateIssues]);
+  const backgroundLiveIssues = useMemo(
+    () =>
+      Object.values(liveIssueRuns).filter(
+        (r) => !activeSessionId || r.sessionId !== activeSessionId,
+      ),
+    [liveIssueRuns, activeSessionId],
+  );
   // 若当前会话存在活跃流式草稿，过滤掉可能来自数据库 400ms 崩溃保护的尾部 partial 草稿，杜绝同条消息双份显示
   const displayMessages = useMemo(() => {
     if (!live || messages.length === 0) return messages;
@@ -2090,6 +2113,145 @@ export function ChatWorkspace() {
                   </span>
                 ))}
               </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 零打扰单行后台协同胶囊：仅当后台看板有静默挂起的权限审批、人工待验收或活跃子任务时显示单行微条，绝不刷屏干扰会话 */}
+      {(backgroundConsents.length > 0 || reviewGateIssues.length > 0 || backgroundLiveIssues.length > 0) && (
+        <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-5 py-1.5 text-[11px]">
+          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2">
+            {backgroundConsents.length > 0 ? (
+              (() => {
+                const bg = backgroundConsents[0]!;
+                const bgBotName = bg.botName || bots.find((b) => b.id === bg.botId)?.name || "后台成员";
+                return (
+                  <>
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-amber-600 dark:text-amber-300">
+                      <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-500" />
+                      <span className="truncate font-medium">
+                        后台协同等待权限 · @{bgBotName}（{bg.capLabel || bg.cap}）：
+                        <span className="ml-1 font-normal text-[var(--fg-secondary)]">
+                          {(bg.description || "").replace(/\s+/g, " ").slice(0, 64)}
+                        </span>
+                      </span>
+                      {backgroundConsents.length > 1 && (
+                        <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px]">
+                          +{backgroundConsents.length - 1}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playSound("tick", soundEnabled);
+                          void respondConsent(bg.id, "deny");
+                        }}
+                        className="cursor-pointer rounded-lg border border-[var(--border-subtle)] px-2 py-0.5 text-[10.5px] text-[var(--fg-muted)] hover:text-rose-500"
+                      >
+                        拒绝
+                      </button>
+                      {!bg.onceOnly && (Boolean(bg.rememberPath) || !bg.requiresStrongConsent) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playSound("approve", soundEnabled);
+                            void respondConsent(bg.id, bg.rememberPath ? "allow-command" : "allow");
+                          }}
+                          className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fg-primary)] hover:border-[var(--accent)]"
+                        >
+                          {bg.rememberPath ? "始终允许目录" : "始终允许"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playSound("approve", soundEnabled);
+                          void respondConsent(bg.id, "allow-once");
+                        }}
+                        className="cursor-pointer rounded-lg bg-amber-500 px-2.5 py-0.5 text-[10.5px] font-semibold text-black hover:bg-amber-400"
+                      >
+                        允许本次
+                      </button>
+                    </div>
+                  </>
+                );
+              })()
+            ) : reviewGateIssues.length > 0 ? (
+              (() => {
+                const firstRev = reviewGateIssues[0]!;
+                const revAssignee = bots.find((b) => b.id === firstRev.assigneeBotId)?.name || "智能体";
+                return (
+                  <>
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[var(--fg-secondary)]">
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" />
+                      <span className="truncate">
+                        <strong className="text-[var(--fg-primary)]">看板待验收（{reviewGateIssues.length}）</strong>
+                        {" · "}
+                        {firstRev.id} {firstRev.title}（@{revAssignee}
+                        {blockedByReviewCount > 0 ? ` · 解锁后唤醒下游 ${blockedByReviewCount} 项` : ""}）
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const api = getBridge();
+                          if (!api?.issues?.review) return;
+                          for (const it of reviewGateIssues) {
+                            await api.issues.review(it.id, "approve");
+                          }
+                          await refreshIssues();
+                          playSound("chime", soundEnabled);
+                          pushToast({
+                            tone: "success",
+                            title:
+                              reviewGateIssues.length > 1
+                                ? `已一键通过 ${reviewGateIssues.length} 项待验收任务并唤醒下游`
+                                : `${firstRev.id} 已验收通过并唤醒下游依赖`,
+                          });
+                        }}
+                        className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-0.5 text-[10.5px] font-semibold text-white hover:bg-emerald-500"
+                      >
+                        {reviewGateIssues.length > 1 ? "全部放行并继续" : "✓ 通过并解锁下游"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSpace("board")}
+                        className="cursor-pointer rounded-lg border border-[var(--border-subtle)] px-2 py-0.5 text-[10.5px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                      >
+                        查看看板
+                      </button>
+                    </div>
+                  </>
+                );
+              })()
+            ) : (
+              (() => {
+                const run = backgroundLiveIssues[0]!;
+                const runBotName = bots.find((b) => b.id === run.botId)?.name || "成员";
+                return (
+                  <>
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[var(--fg-muted)]">
+                      <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
+                      <span className="truncate">
+                        后台看板 {backgroundLiveIssues.length} 项并行执行中 · {run.issueId} @{runBotName}
+                        {run.currentTool ? ` · ${run.currentTool}` : ""}
+                        {run.stepCount > 0 ? `（${run.stepCount} 步）` : ""}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSpace("board")}
+                      className="shrink-0 cursor-pointer text-[10.5px] text-[var(--accent)] hover:underline"
+                    >
+                      任务板 ↗
+                    </button>
+                  </>
+                );
+              })()
             )}
           </div>
         </div>

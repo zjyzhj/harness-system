@@ -185,11 +185,50 @@ export function IssueBoardView() {
   const botName = (id?: string) => bots.find((b) => b.id === id)?.name || (id ? id : "未指派");
   const botColor = (id?: string) => bots.find((b) => b.id === id)?.avatar?.color || "#64748b";
 
+  const masterBotIds = useMemo(
+    () => new Set(bots.filter((b) => b.isMaster).map((b) => b.id)),
+    [bots],
+  );
+
   const isIssueWaitingConsent = (it: IssueCardItem) =>
-    !!it.sessionId && consents.some((c) => c.sessionId === it.sessionId);
+    consents.some(
+      (c) =>
+        (Boolean(it.sessionId) && c.sessionId === it.sessionId) ||
+        (!c.sessionId && Boolean(it.assigneeBotId) && c.botId === it.assigneeBotId),
+    );
+
+  const isIssueCoordinating = (it: IssueCardItem) => {
+    if (it.status !== "in_progress" || liveIssueRuns[it.id] || isIssueWaitingConsent(it)) {
+      return false;
+    }
+    if (issues.some((c) => c.id !== it.id && c.parentId === it.id && c.status !== "done")) {
+      return true;
+    }
+    if (!it.assigneeBotId) return false;
+    if (
+      issues.some(
+        (c) =>
+          c.id !== it.id &&
+          c.createdByBotId === it.assigneeBotId &&
+          c.assigneeBotId !== it.assigneeBotId &&
+          c.status !== "done",
+      )
+    ) {
+      return true;
+    }
+    if (masterBotIds.has(it.assigneeBotId)) {
+      return issues.some(
+        (c) => c.id !== it.id && c.assigneeBotId !== it.assigneeBotId && c.status !== "done",
+      );
+    }
+    return false;
+  };
 
   const isIssueZombie = (it: IssueCardItem) =>
-    it.status === "in_progress" && !liveIssueRuns[it.id] && !isIssueWaitingConsent(it);
+    it.status === "in_progress" &&
+    !liveIssueRuns[it.id] &&
+    !isIssueWaitingConsent(it) &&
+    !isIssueCoordinating(it);
 
   const zombieIssues = useMemo(
     () => issues.filter((it) => isIssueZombie(it)),
@@ -738,6 +777,7 @@ export function IssueBoardView() {
                         const active = it.id === selectedId;
                         const liveRun = liveIssueRuns[it.id];
                         const waitingConsent = isIssueWaitingConsent(it);
+                        const coordinating = isIssueCoordinating(it);
                         const zombie = isIssueZombie(it);
                         const isBlocked = it.status === "blocked" || it.blockedBy.some((bid) => issues.find((x) => x.id === bid)?.status !== "done");
                         const assignedBot = it.assigneeBotId ? bots.find((b) => b.id === it.assigneeBotId) : undefined;
@@ -821,6 +861,16 @@ export function IssueBoardView() {
                               </div>
                             )}
 
+                            {coordinating && (
+                              <div className="mt-2 rounded-xl border border-indigo-400/35 bg-indigo-500/12 px-2.5 py-1.5 text-[10.5px] text-indigo-300">
+                                <div className="flex items-center gap-1 font-semibold">
+                                  <CheckCircle2 className="h-3 w-3 shrink-0 text-indigo-400" />
+                                  <span>主控统筹跟进中</span>
+                                </div>
+                                <div className="mt-0.5 text-[10px] opacity-85">正在等待下游子任务流水线交付，全部完成后自动收口归档</div>
+                              </div>
+                            )}
+
                             {zombie && (
                               <div className="mt-2 rounded-xl border border-amber-400/40 bg-[var(--amber-soft)]/70 px-2.5 py-1.5 text-[10.5px] text-amber-300">
                                 <div className="flex items-center gap-1 font-semibold">
@@ -901,6 +951,19 @@ export function IssueBoardView() {
                                     <Square className="h-2.5 w-2.5 fill-current" /> 停止
                                   </button>
                                 </>
+                              )}
+                              {col.id === "in_progress" && coordinating && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await getBridge()?.issues.update(it.id, { status: "done", autoDispatch: false });
+                                    await refreshIssues();
+                                    flash(`${it.id} 已手动收口归档`, "success");
+                                  }}
+                                  className="cursor-pointer rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-[11px] text-[var(--fg-secondary)] hover:border-emerald-400/50 hover:text-emerald-300"
+                                >
+                                  提前归档
+                                </button>
                               )}
                               {col.id === "in_progress" && zombie && (
                                 <>

@@ -2,7 +2,8 @@ import { describe, test, expect } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { IssueBoard } from "../core/issue-board";
+import { IssueBoard, isUmbrellaCoordinatorIssue } from "../core/issue-board";
+import { ConsentCenter } from "../core/consent-center";
 import { Store } from "../core/store";
 import { MemorySystem } from "../core/memory-system";
 import { SkillRegistry } from "../core/skill-registry";
@@ -135,5 +136,101 @@ describe("G17 IssueBoard（任务单 / 依赖唤醒 / 防环 / Review Gate）", 
     expect(seenUsers[1]).toContain("用户实时纠偏指令");
     expect(seenUsers[1]).toContain("改用 TypeScript 严格模式输出");
     expect(r.text).toContain("TypeScript 严格模式");
+  });
+
+  test("主控拆单协同闭环：统筹总单识别不误报僵尸、子单调 in_review 自动直通解锁下游、全部子单完工自动收口总单", async () => {
+    const home = mkdtempSync(join(tmpdir(), "harness-g17-umbrella-"));
+    const store = new Store(home);
+    const board = new IssueBoard(home);
+    const consent = new ConsentCenter(home);
+    consent.setPermissionMode("lead", "always");
+
+    const dispatched: string[] = [];
+    const lead: Bot = { id: "lead", name: "项目总控官", role: "首席幕僚", persona: "", providerId: "", petEnabled: false, isMaster: true, createdAt: Date.now() };
+    const ios: Bot = { id: "ios", name: "iOS架构师", role: "全栈开发", persona: "", providerId: "", petEnabled: false, createdAt: Date.now() };
+    const qa: Bot = { id: "qa", name: "QA验收官", role: "自动化测试", persona: "", providerId: "", petEnabled: false, createdAt: Date.now() };
+    store.saveBot(lead);
+    store.saveBot(ios);
+    store.saveBot(qa);
+
+    const providers = new ProviderCenter(store);
+    const rt = new BotRuntime({
+      store,
+      providers,
+      memory: new MemorySystem(home),
+      skills: new SkillRegistry(join(home, "skills")),
+      issues: board,
+      consent,
+      onIssueDispatch: (id) => dispatched.push(id),
+    });
+
+    const reg = rt.toolRegistry();
+    // 1. 主控建立自己的统筹总单（in_progress）
+    await reg.run({
+      bot: lead,
+      tool: "issue.create",
+      args: { title: "[项目总控] RunSheet MVP", assignee: "项目总控官", autoStart: true },
+      originalText: "",
+      depth: 0,
+      sessionId: "s-lead-1",
+    });
+    const umbrella = board.get("ISS-1")!;
+    expect(umbrella.status).toBe("in_progress");
+
+    // 2. 主控拆出 M1 与依赖 M1 的 M2（自动绑定 parentId = ISS-1、createdByBotId = lead、originSessionId = s-lead-1）
+    await reg.run({
+      bot: lead,
+      tool: "issue.create",
+      args: { title: "[M1] 架构建仓", assignee: "iOS架构师", autoStart: true },
+      originalText: "",
+      depth: 0,
+      sessionId: "s-lead-1",
+    });
+    await reg.run({
+      bot: lead,
+      tool: "issue.create",
+      args: { title: "[M2] QA 验收", assignee: "QA验收官", blockedBy: ["ISS-2"] },
+      originalText: "",
+      depth: 0,
+      sessionId: "s-lead-1",
+    });
+
+    const m1 = board.get("ISS-2")!;
+    const m2 = board.get("ISS-3")!;
+    expect(m1.parentId).toBe("ISS-1");
+    expect(m1.createdByBotId).toBe("lead");
+    expect(m1.originSessionId).toBe("s-lead-1");
+    expect(m2.status).toBe("blocked");
+
+    // 统筹总单在子任务未完成时被准确识别为 coordinating，绝不误判为中断僵尸
+    expect(isUmbrellaCoordinatorIssue(board.get("ISS-1")!, board.list(), new Set(["lead"]))).toBe(true);
+
+    // 3. 子成员完工时即使习惯性传了 status: "in_review"，流水线也自动直通 done 并立即解锁 M2！
+    const upd1 = await reg.run({
+      bot: ios,
+      tool: "issue.update",
+      args: { id: "ISS-2", status: "in_review", comment: "单测全绿，移交下游 QA" },
+      originalText: "",
+      depth: 0,
+      sessionId: "issue-iss-2",
+    });
+    expect(upd1.output).toContain("done");
+    expect(board.get("ISS-2")?.status).toBe("done");
+    expect(board.get("ISS-3")?.status).toBe("in_progress");
+
+    // 4. 下游 M2 也完成后，统筹总单 ISS-1 自动收口为 done
+    await reg.run({
+      bot: qa,
+      tool: "issue.update",
+      args: { id: "ISS-3", status: "done", comment: "QA 全矩阵通过" },
+      originalText: "",
+      depth: 0,
+      sessionId: "issue-iss-3",
+    });
+    expect(board.get("ISS-3")?.status).toBe("done");
+    expect(board.get("ISS-1")?.status).toBe("done");
+    expect(isUmbrellaCoordinatorIssue(board.get("ISS-1")!, board.list(), new Set(["lead"]))).toBe(false);
+
+    store.close();
   });
 });

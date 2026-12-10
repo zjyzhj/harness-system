@@ -56,6 +56,9 @@ export interface IssueCardItem {
   priority: "urgent" | "high" | "medium" | "low";
   assigneeBotId?: string;
   reviewerBotId?: string;
+  createdByBotId?: string;
+  originSessionId?: string;
+  requireReview?: boolean;
   parentId?: string;
   blockedBy: string[];
   repoPath?: string;

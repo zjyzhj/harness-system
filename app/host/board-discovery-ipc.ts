@@ -4,7 +4,7 @@
 import { ipcMain } from "electron";
 import { join } from "node:path";
 import type { BotRuntime } from "../../core/bot-runtime";
-import type { IssueBoard, IssuePriority, IssueStatus } from "../../core/issue-board";
+import type { IssueBoard, IssueItem, IssuePriority, IssueStatus } from "../../core/issue-board";
 import type { DurableRunJournal } from "../../core/run-journal";
 import { createWorktree, isGitRepo, listWorktrees, removeWorktree, worktreeDiffSummary, mergeWorktreeBranch } from "../../core/git-worktree";
 import { scanLocalRuntimes, type LocalModelCandidate } from "../../core/auto-discover";
@@ -30,6 +30,17 @@ export interface BoardDiscoveryIpcDeps {
   getRuntime: () => BotRuntime;
   getRunJournal?: () => DurableRunJournal | null;
   setBotStatus?: (botId: string, state: "running" | "idle" | "error", task?: string, sessionId?: string) => void;
+  /** 绑定看板后台执行的会话与发起主控委派关系，使权限审批 sessionId 准确落位且继承主控 Always 信任 */
+  bindIssueExecutionContext?: (botId: string, sessionId: string | null, creatorBotId?: string) => void;
+  /** 判断看板任务执行完后是否免人工 Review Gate 直接进 done 并自动解锁唤醒下游 */
+  shouldAutoApproveIssue?: (issue: IssueItem) => boolean;
+  /** 子任务全部收口或阻塞时的轻量级里程碑通知（绝不刷屏干扰主对话） */
+  onIssueMilestone?: (ev: {
+    kind: "all_children_done" | "review_needed";
+    issue: IssueItem;
+    botName: string;
+    unlockedIds: string[];
+  }) => void;
   onIssueBlocked?: (info: { issueId: string; title: string; botName: string; sessionId: string; error: string }) => void;
   sendUi: (channel: string, payload: unknown) => void;
 }
@@ -92,6 +103,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
       ctrl,
     };
     liveRuns.set(issueId, liveEntry);
+    deps.bindIssueExecutionContext?.(bot.id, sid, it.createdByBotId);
     setBotStatus?.(bot.id, "running", `[${it.id}] ${it.title}`, sid);
     emitLiveRuns();
 
@@ -160,8 +172,34 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
           body: summary,
         });
         const latest = board.get(issueId);
-        if (latest && latest.status === "in_progress") {
-          board.update(issueId, { status: "in_review" });
+        if (latest && (latest.status === "in_progress" || latest.status === "in_review")) {
+          const autoPass = deps.shouldAutoApproveIssue ? deps.shouldAutoApproveIssue(latest) : false;
+          if (autoPass) {
+            const r = board.update(issueId, { status: "done" });
+            const unlockedIds = r.ok ? r.unlocked.map((u) => u.id) : [];
+            // 检查同源流水线是否已全部收口完成
+            if (latest.originSessionId) {
+              const siblings = board
+                .list()
+                .filter((x) => x.originSessionId === latest.originSessionId);
+              if (siblings.length > 0 && siblings.every((x) => x.status === "done")) {
+                deps.onIssueMilestone?.({
+                  kind: "all_children_done",
+                  issue: board.get(issueId) ?? latest,
+                  botName: bot.name,
+                  unlockedIds,
+                });
+              }
+            }
+          } else if (latest.status === "in_progress") {
+            board.update(issueId, { status: "in_review" });
+            deps.onIssueMilestone?.({
+              kind: "review_needed",
+              issue: board.get(issueId) ?? latest,
+              botName: bot.name,
+              unlockedIds: [],
+            });
+          }
         }
         if (jRun) journal?.finishRun(jRun.runId, "completed");
         sendUi("messages:new", { sessionId: sid, from: bot.id, to: "user" });
@@ -182,6 +220,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
         }
       } finally {
         liveRuns.delete(issueId);
+        deps.bindIssueExecutionContext?.(bot.id, null, it.createdByBotId);
         setBotStatus?.(bot.id, "idle");
         emitLiveRuns();
         sendUi("chat:stream", { type: "stream_end", sessionId: sid, botId: bot.id });

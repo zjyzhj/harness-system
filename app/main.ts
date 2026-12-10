@@ -7055,6 +7055,7 @@ registerBrowserCodingIpc({
 });
 
 let extremeRunJournal: import("../core/run-journal").DurableRunJournal | null = null;
+const issueBoundSessions = new Map<string, string>();
 const { dispatchIssue } = registerBoardDiscoveryIpc({
   home,
   board: issueBoard,
@@ -7062,6 +7063,54 @@ const { dispatchIssue } = registerBoardDiscoveryIpc({
   providers,
   getRuntime: () => runtime,
   getRunJournal: () => extremeRunJournal,
+  bindIssueExecutionContext: (botId, sid, creatorBotId) => {
+    if (sid) {
+      issueBoundSessions.set(botId, sid);
+      // 仅当该 Bot 当前未占用前台流式会话时写入 activeSession，确保后台审批卡精确关联 issue 会话
+      if (!activeSession.has(botId)) {
+        activeSession.set(botId, sid);
+      }
+      if (creatorBotId && creatorBotId !== botId && !delegatedBy.has(botId)) {
+        delegatedBy.set(botId, creatorBotId);
+      }
+    } else {
+      const prevSid = issueBoundSessions.get(botId);
+      issueBoundSessions.delete(botId);
+      if (prevSid && activeSession.get(botId) === prevSid) {
+        activeSession.delete(botId);
+      }
+      if (creatorBotId && delegatedBy.get(botId) === creatorBotId) {
+        delegatedBy.delete(botId);
+      }
+    }
+  },
+  shouldAutoApproveIssue: (issue) => {
+    // 1. 负责人、建单主控或当前团队主控开启了「全自动信任 (Always)」→ 免人工卡 Review Gate，自动进 done 并唤醒下游
+    if (issue.assigneeBotId && consent.botPermissionMode(issue.assigneeBotId) === "always") return true;
+    if (issue.createdByBotId && consent.botPermissionMode(issue.createdByBotId) === "always") return true;
+    const masterBot = store.listBots().find((b) => b.isMaster);
+    if (masterBot && consent.botPermissionMode(masterBot.id) === "always" && !issue.requireReview) return true;
+    // 2. 由智能体自动拆单编排且未显式要求人工审阅的流水线子单 → 自动流转不阻塞下游队友
+    if (issue.createdByBotId && !issue.requireReview) return true;
+    return false;
+  },
+  onIssueMilestone: ({ kind, issue, botName }) => {
+    if (kind === "all_children_done" && issue.originSessionId && store.getSession(issue.originSessionId)) {
+      const doneSiblings = issueBoard
+        .list()
+        .filter((x) => x.originSessionId === issue.originSessionId && x.status === "done");
+      store.addMessage({
+        sessionId: issue.originSessionId,
+        from: "system",
+        to: "user",
+        role: "assistant",
+        content: `✅ 看板协同流水线已全部收口（共完成 ${doneSiblings.length} 项任务，最后交付：${issue.id} · @${botName}）`,
+        kind: "event",
+        createdAt: Date.now(),
+      });
+      sendUi("messages:new", { sessionId: issue.originSessionId, from: "system", to: "user" });
+    }
+  },
   setBotStatus: (botId, state, task, sid) => {
     statuses.set(botId, { botId, state, lastRunAt: Date.now(), currentTask: task, sessionId: sid });
     sendUi("status:changed", { botId, state, currentTask: task });
