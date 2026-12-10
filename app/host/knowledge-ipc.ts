@@ -16,8 +16,8 @@ import type { AgentStatus } from "../../core/types";
 import { registerCloudInboundTokens, unregisterCloudInboundTokens } from "../../core/share-bridge";
 import { buildCalendarEvents, startOfLocalDay, statusLabel, type CalView } from "../../core/routine-calendar";
 
-export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem; skills: SkillRegistry; scheduler: Scheduler; mcp: McpClient; providers: ProviderCenter; executor: ToolExecutor; statuses: Map<string, AgentStatus>; home: string }) {
-  const { store, memory, skills, scheduler, mcp, providers, executor, statuses, home } = deps;
+export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem; skills: SkillRegistry; scheduler: Scheduler; mcp: McpClient; providers: ProviderCenter; executor: ToolExecutor; statuses: Map<string, AgentStatus>; home: string; onMcpRemoved?: (serverId: string) => void }) {
+  const { store, memory, skills, scheduler, mcp, providers, executor, statuses, home, onMcpRemoved } = deps;
   const syncRegister = (token?: string | null) => {
     if (!token) return;
     void registerCloudInboundTokens([token]).catch(() => {});
@@ -49,22 +49,52 @@ export function registerKnowledgeIpc(deps: { store: Store; memory: MemorySystem;
   ipcMain.handle("tools:run", async (_e, tool: string, args: any) => executor.run(tool, args));
   ipcMain.handle("mcp:list", () => mcp.listTools());
   ipcMain.handle("mcp:servers", () => mcp.status());
-  /** 保存 MCP server 列表到 config 并重连 */
+  /** 保存 MCP server 列表到 config 并重连（删除远程 MCP 时自动清理对应 OAuth 2.1 令牌） */
   ipcMain.handle("mcp:saveServers", async (_e, servers: McpServerConfig[]) => {
+    const prevIds = new Set(((store.readConfig().mcpServers as McpServerConfig[] | undefined) ?? []).map((s) => s.id));
     // 内置电脑操控不可删：UI 若漏传也会被补回
     const next = ensureBuiltinMcpServers(servers.filter((s) => !isBuiltinMcpId(s.id) || s.builtin !== false), home);
+    const nextIds = new Set(next.map((s) => s.id));
+    for (const oldId of prevIds) {
+      if (!nextIds.has(oldId)) onMcpRemoved?.(oldId);
+    }
     store.writeConfig({ ...store.readConfig(), mcpServers: next });
     await mcp.reload(mcpServersForClient(next, home));
     return mcp.status();
   });
   ipcMain.handle("mcp:call", async (_e, serverId: string, tool: string, args: any) => mcp.callTool(serverId, tool, args));
+  ipcMain.handle("mcp:ping", async (_e, serverId: string) => mcp.pingServer(String(serverId || "")));
+  ipcMain.handle("mcp:resources", (_e, serverId?: string) => mcp.listResources(serverId ? String(serverId) : undefined));
+  ipcMain.handle("mcp:readResource", async (_e, serverId: string, uri: string) => mcp.readResource(String(serverId || ""), String(uri || "")));
+  ipcMain.handle("mcp:prompts", (_e, serverId?: string) => mcp.listPrompts(serverId ? String(serverId) : undefined));
+  ipcMain.handle("mcp:getPrompt", async (_e, serverId: string, name: string, args?: Record<string, string>) =>
+    mcp.getPrompt(String(serverId || ""), String(name || ""), args ?? {}),
+  );
+  ipcMain.handle("mcp:diagnostics", (_e, serverId?: string) => mcp.diagnostics(serverId ? String(serverId) : undefined));
+  /** 单 Server 增量更新/重连（不重启其他在线 MCP 进程） */
+  ipcMain.handle("mcp:reloadServer", async (_e, server: McpServerConfig) => {
+    const cur = ensureBuiltinMcpServers((store.readConfig().mcpServers as McpServerConfig[] | undefined) ?? [], home);
+    const next = ensureBuiltinMcpServers([...cur.filter((s) => s.id !== server.id), server], home);
+    store.writeConfig({ ...store.readConfig(), mcpServers: next });
+    const resolved = mcpServersForClient(next, home).find((s) => s.id === server.id) ?? server;
+    return mcp.reloadServer(resolved);
+  });
   ipcMain.handle("mcp:serversAll", () => {
     const cfg = (store.readConfig().mcpServers as McpServerConfig[] | undefined) ?? [];
     const all = ensureBuiltinMcpServers(cfg, home);
     const live = mcp.status();
     return all.map((s) => {
       const st = live.find((x) => x.id === s.id);
-      return { ...s, tools: st?.tools ?? 0, error: s.enabled === false ? undefined : st?.error, connected: s.enabled !== false && !!st && !st.error };
+      return {
+        ...s,
+        tools: st?.tools ?? 0,
+        resources: st?.resources ?? 0,
+        prompts: st?.prompts ?? 0,
+        latencyMs: st?.latencyMs,
+        stderrTail: st?.stderrTail,
+        error: s.enabled === false ? undefined : st?.error,
+        connected: s.enabled !== false && !!st && !st.error,
+      };
     });
   });
   ipcMain.handle("status:list", () => [...statuses.values()]);

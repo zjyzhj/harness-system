@@ -7,7 +7,24 @@ import type { IpcMainInvokeEvent } from "electron";
 import type { StreamBlock } from "../app/preload";
 
 export interface IpcEventMap {
-  "pet:event": { type: string; text?: string; title?: string };
+  "pet:event": {
+    type: string;
+    text?: string;
+    title?: string;
+    xp?: number;
+    xpGain?: number;
+    edge?: "left" | "right" | "none";
+    dir?: "left" | "right";
+    role?: string;
+    peerId?: string;
+    peerName?: string;
+    appName?: string;
+    moving?: boolean;
+    roaming?: boolean;
+    anchor?: "bottom" | "top";
+    cmd?: string;
+    arg?: number;
+  };
   "chat:stream": StreamBlock;
   "window:open-session": string | null;
   "bot:created": { botId: string; sessionId: string };
@@ -47,6 +64,8 @@ export interface IpcEventMap {
   "places:changed": Record<string, unknown>;
   "plan:state": { sessionId: string; title?: string; steps: Array<{ title: string; status: string }> };
   "theme:changed": { dark: boolean; mode?: "auto" | "light" | "dark" };
+  "plugins:ui-event": { pluginId: string; event: string; payload: unknown };
+  "plugins:open-panel": { pluginId: string; panelId: string };
 }
 
 export type IpcEventChannel = keyof IpcEventMap;

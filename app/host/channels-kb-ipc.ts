@@ -4,7 +4,7 @@
  */
 import { app, dialog, ipcMain, shell, type BrowserWindow } from "electron";
 import { realpathSync } from "node:fs";
-import { ChannelBridgeManager, type ChannelKind } from "../../core/channel-bridge";
+import { ChannelBridgeManager, verifyChannelCredentials, type ChannelKind } from "../../core/channel-bridge";
 import type { FileCheckpointStore } from "../../core/file-checkpoint";
 import type { LocalKnowledgeBase } from "../../core/local-rag";
 import type { ProviderCenter } from "../../core/provider-center";
@@ -89,8 +89,14 @@ export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
         signSecret?: string;
         targetEmail?: string;
         remoteApproval?: boolean;
+        requireMention?: boolean;
       },
     ) => channelBridges.upsert(input),
+  );
+  ipcMain.handle("channels:verify", async (_e, input: any) => verifyChannelCredentials(input));
+  ipcMain.handle("channels:reconnect", (_e, id: string) => channelBridges.reconnect(String(id || "")));
+  ipcMain.handle("channels:events", (_e, channelId?: string, limit?: number) =>
+    channelBridges.recentEvents(channelId ? String(channelId) : undefined, limit ? Number(limit) : 30),
   );
   ipcMain.handle("channels:setEnabled", (_e, id: string, enabled: boolean) => channelBridges.setEnabled(String(id || ""), !!enabled));
   ipcMain.handle("channels:remove", (_e, id: string) => channelBridges.remove(String(id || "")));

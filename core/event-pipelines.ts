@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { readJsonSafe, writeJsonAtomic } from "./atomic-fs";
 import { isValidCron, nextCronTime } from "./scheduler";
 
-export type PipelineTriggerKind = "folder_watch" | "git_change" | "schedule" | "webhook_inbound" | "manual";
+export type PipelineTriggerKind = "folder_watch" | "git_change" | "schedule" | "webhook_inbound" | "plugin_event" | "manual";
 
 export interface PipelineTriggerConfig {
   kind: PipelineTriggerKind;
@@ -29,6 +29,8 @@ export interface PipelineTriggerConfig {
   cron?: string;
   /** webhook_inbound 专属触发令牌 */
   webhookToken?: string;
+  /** plugin_event 插件发射的自定义事件键（如 "rss.new_item" 或 "*"） */
+  pluginEventKey?: string;
   /** 防抖毫秒数（默认 2500ms） */
   debounceMs?: number;
 }
@@ -713,6 +715,31 @@ export class EventPipelineManager {
     const runId = `prun_${randomUUID().slice(0, 8)}`;
     void this.triggerPipeline(p.id, { payload: payload.slice(0, 6000), runId }).catch(() => {});
     return { ok: true, accepted: true, runId, pipelineName: p.name };
+  }
+
+  /** G21：由自定义插件发射事件唤醒所有订阅了该事件的自动化流水线 */
+  async emitPluginEvent(
+    eventKey: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ triggered: number }> {
+    const key = String(eventKey || "").trim();
+    if (!key) return { triggered: 0 };
+    const matched = this.items.filter(
+      (p) =>
+        p.enabled &&
+        p.trigger.kind === "plugin_event" &&
+        (!p.trigger.pluginEventKey ||
+          p.trigger.pluginEventKey === "*" ||
+          p.trigger.pluginEventKey === key),
+    );
+    let triggered = 0;
+    const payloadStr = `[插件事件 ${key}] ${JSON.stringify(payload).slice(0, 4_000)}`;
+    for (const p of matched) {
+      if (this.inFlight.has(p.id)) continue;
+      triggered += 1;
+      void this.triggerPipeline(p.id, { payload: payloadStr }).catch(() => {});
+    }
+    return { triggered };
   }
 
   async triggerPipeline(

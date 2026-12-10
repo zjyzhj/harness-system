@@ -7,7 +7,7 @@ export type { StreamDraft };
 export { applyStreamBlockToDraft, createEmptyStreamDraft };
 
 export type SpaceId = "mission" | "inbox" | "board" | "chat" | "automation" | "assets" | "capabilities" | "settings";
-export type StageTab = "diffs" | "browser" | "terminal" | "artifact" | "timeline";
+export type StageTab = "diffs" | "browser" | "terminal" | "artifact" | "timeline" | "plugins";
 export type ThemeMode = "auto" | "light" | "dark";
 export type PaletteId = "default" | "titanium" | "aurora" | "forest" | "midnight";
 export type DensityMode = "comfortable" | "standard" | "compact";
@@ -115,7 +115,13 @@ export interface BotItem {
   computer?: "off" | "host" | "desktop-local" | "desktop-cloud";
   order?: number;
   disabledSkills?: string[];
+  disabledPlugins?: string[];
+  disabledMcpServers?: string[];
   avatar?: { shape: string; color: string };
+  avatarPath?: string;
+  petEnabled?: boolean;
+  skinId?: string;
+  prevSkinId?: string;
   untrustedTemplate?: boolean;
 }
 
@@ -247,6 +253,7 @@ interface AppState {
   stageTab: StageTab;
   stageWidth: number;
   activeArtifact: ArtifactItem | null;
+  activePluginPanel: { pluginId: string; panelId: string } | null;
   checkpoints: CheckpointItem[];
   browserState: BrowserSnapshot | null;
 
@@ -322,6 +329,7 @@ interface AppState {
   closeStage: () => void;
   setStageWidth: (w: number) => void;
   setActiveArtifact: (artifact: ArtifactItem | null) => void;
+  setActivePluginPanel: (target: { pluginId: string; panelId: string } | null) => void;
   refreshCheckpoints: (sessionId?: string) => Promise<void>;
   refreshInbox: () => Promise<void>;
   refreshNotifyStatus: () => Promise<void>;
@@ -494,6 +502,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   stageTab: "diffs",
   stageWidth: (typeof localStorage !== "undefined" ? Math.min(760, Math.max(360, Number(localStorage.getItem("harness_stage_w")) || 460)) : 460),
   activeArtifact: null,
+  activePluginPanel: null,
   checkpoints: [],
   browserState: null,
 
@@ -747,6 +756,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       }));
     });
     api.onOpenAbout?.(() => set({ space: "settings", hubSection: "about" }));
+    api.onPluginOpenPanel?.((ev: { pluginId: string; panelId: string }) => {
+      if (ev?.pluginId && ev?.panelId) {
+        const botId = get().activeBotId;
+        if (botId) void getBridge()?.browser.show(botId, false);
+        set({ space: "chat", stageOpen: true, stageTab: "plugins", activePluginPanel: ev });
+      }
+    });
     api.onThemeChanged?.((mode: string) => {
       if (mode === "auto" || mode === "light" || mode === "dark") {
         set({ theme: mode, dark: applyThemeClass(mode) });
@@ -946,6 +962,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const clamped = Math.round(Math.min(maxW, Math.max(360, w)));
     try { localStorage.setItem("harness_stage_w", String(clamped)); } catch { /* ignore */ }
     set({ stageWidth: clamped });
+  },
+
+  setActivePluginPanel: (target) => {
+    const botId = get().activeBotId;
+    if (botId) void getBridge()?.browser.show(botId, false);
+    set({ activePluginPanel: target, ...(target ? { stageOpen: true, stageTab: "plugins" as StageTab } : {}) });
   },
 
   setActiveArtifact: (artifact) => {

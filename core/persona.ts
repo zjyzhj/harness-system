@@ -146,7 +146,12 @@ export class PersonaGenerator {
       personaCard: card,
       avatar,
       avatarPath: undefined,
-      ...(appliedSkin?.id === SHAPE_SKIN_ID ? { skinId: SHAPE_SKIN_ID } : {}),
+      ...(appliedSkin?.id === SHAPE_SKIN_ID
+        ? {
+            skinId: SHAPE_SKIN_ID,
+            prevSkinId: bot.skinId && bot.skinId !== SHAPE_SKIN_ID ? bot.skinId : bot.prevSkinId,
+          }
+        : {}),
     });
 
     const tips = suggestions.slice(0, 5).map((s) =>

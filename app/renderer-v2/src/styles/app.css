@@ -516,21 +516,26 @@ html[data-density="comfortable"] {
   transform: none;
 }
 
-/* 金属棱镜主按钮与激活胶囊 */
+/* 金属棱镜主按钮与激活胶囊（动态跟随当前主题 --accent，杜绝森绿/暖金等主题撞色） */
 .btn-apex-primary {
-  background: linear-gradient(180deg, #38bdf8 0%, #2563eb 54%, #1d4ed8 100%);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 84%, #ffffff 16%) 0%,
+    var(--accent) 56%,
+    color-mix(in srgb, var(--accent) 82%, #000000 18%) 100%
+  );
   color: #ffffff;
   box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.42) inset,
-    0 -1px 0 rgba(0, 0, 0, 0.25) inset,
-    0 6px 18px -3px rgba(37, 99, 235, 0.52);
+    0 1px 0 rgba(255, 255, 255, 0.34) inset,
+    0 -1px 0 rgba(0, 0, 0, 0.22) inset,
+    0 6px 18px -3px var(--accent-glow);
   transition: transform 160ms ease, box-shadow 180ms ease, filter 180ms ease;
 }
 .btn-apex-primary:hover {
-  filter: brightness(1.08);
+  filter: brightness(1.07);
   box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.55) inset,
-    0 8px 24px -2px rgba(56, 189, 248, 0.58);
+    0 1px 0 rgba(255, 255, 255, 0.48) inset,
+    0 8px 22px -2px var(--accent-glow);
 }
 
 /* Apple Intelligence / Raycast 级流光彩虹全息指挥舱边框 */

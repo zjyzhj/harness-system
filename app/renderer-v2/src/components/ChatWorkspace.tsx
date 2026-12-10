@@ -566,16 +566,89 @@ export function ChatWorkspace() {
     });
   }, [findOpen, activeSearchMsgIdx, messages.length, visibleMsgLimit, setStick]);
 
-  // 斜杠命令（/）与 @成员 自动补全候选
+  // G23：动态聚合已装插件斜杠命令、MCP Prompt 模板、主界面声明式状态条与输入框快捷胶囊
+  const [pluginSlashCmds, setPluginSlashCmds] = useState<Array<{ pluginId: string; pluginName: string; id: string; slash: string; title: string }>>([]);
+  const [mcpPromptItems, setMcpPromptItems] = useState<Array<{ serverId: string; name: string; description?: string }>>([]);
+  const [pluginStatusBars, setPluginStatusBars] = useState<Array<{ pluginId: string; pluginName: string; id: string; text: string; badge?: string; tooltip?: string; tone?: string; commandId?: string; panelId?: string }>>([]);
+  const [pluginComposerActs, setPluginComposerActs] = useState<Array<{ pluginId: string; pluginName: string; id: string; label: string; description?: string; commandId?: string; panelId?: string; prompt?: string }>>([]);
+
+  useEffect(() => {
+    const api = getBridge();
+    if (!api) return;
+    const loadExt = async () => {
+      try {
+        const snap = await api.plugins?.snapshot?.();
+        const cmds: Array<{ pluginId: string; pluginName: string; id: string; slash: string; title: string }> = [];
+        for (const p of snap?.installed ?? []) {
+          if (!p.enabled) continue;
+          for (const c of p.registeredCommands ?? []) {
+            const rawSlash = c.slash ? (c.slash.startsWith("/") ? c.slash : `/${c.slash}`) : `/${p.id.replace(/^@harness\//, "")}:${c.id}`;
+            cmds.push({ pluginId: p.id, pluginName: p.manifest?.name || p.id, id: c.id, slash: rawSlash, title: c.title || c.description || c.id });
+          }
+        }
+        setPluginSlashCmds(cmds);
+        setPluginStatusBars(Array.isArray(snap?.statusBarItems) ? snap.statusBarItems : []);
+        setPluginComposerActs(Array.isArray(snap?.composerActions) ? snap.composerActions : []);
+      } catch { /* ignore */ }
+      try {
+        const prompts = await api.mcp?.prompts?.();
+        setMcpPromptItems(Array.isArray(prompts) ? prompts : []);
+      } catch { /* ignore */ }
+    };
+    void loadExt();
+    const off = api.onAppChanged?.((what) => {
+      if (what === "plugins" || what === "mcp") void loadExt();
+    });
+    return () => { off?.(); };
+  }, []);
+
+  const activeBot = activeBotId ? botMap.get(activeBotId) : undefined;
+
+  const visibleStatusBars = useMemo(() => {
+    const blocked = new Set(activeBot?.disabledPlugins ?? []);
+    return pluginStatusBars.filter((x) => !blocked.has(x.pluginId));
+  }, [pluginStatusBars, activeBot?.disabledPlugins]);
+
+  const visibleComposerActs = useMemo(() => {
+    const blocked = new Set(activeBot?.disabledPlugins ?? []);
+    return pluginComposerActs.filter((x) => !blocked.has(x.pluginId));
+  }, [pluginComposerActs, activeBot?.disabledPlugins]);
+
+  // 斜杠命令（/）与 @成员 自动补全候选（自动聚合内置命令 + 插件斜杠命令 + MCP Prompt 模板）
   const suggestionMenu = useMemo(() => {
     if (isBusy) return null;
     if (input.startsWith("/") && !input.includes(" ")) {
       const kw = input.toLowerCase();
-      const matched = SLASH_COMMANDS.filter((c) => c.cmd.trim().toLowerCase().startsWith(kw));
+      const blockedPlugins = new Set(activeBot?.disabledPlugins ?? []);
+      const blockedMcps = new Set(activeBot?.disabledMcpServers ?? []);
+      const dynamicSlash: Array<{ key: string; label: string; sub: string; badge: string; insert: string }> = [
+        ...SLASH_COMMANDS.map((c) => ({ key: c.cmd, label: c.cmd.trim(), sub: c.desc, badge: c.badge, insert: c.cmd })),
+        ...pluginSlashCmds
+          .filter((c) => !blockedPlugins.has(c.pluginId))
+          .map((c) => ({
+            key: `plg:${c.pluginId}:${c.id}`,
+            label: c.slash,
+            sub: `${c.title} · ${c.pluginName}`,
+            badge: "插件命令",
+            insert: c.slash,
+          })),
+        ...mcpPromptItems
+          .filter((p) => !blockedMcps.has(p.serverId))
+          .map((p) => ({
+            key: `mcpp:${p.serverId}:${p.name}`,
+            label: `/mcp:${p.serverId}/${p.name}`,
+            sub: p.description || `加载 ${p.serverId} 的 MCP Prompt 模板`,
+            badge: "MCP 模板",
+            insert: `/mcp:${p.serverId}/${p.name}`,
+          })),
+      ];
+      const matched = dynamicSlash.filter(
+        (c) => c.label.toLowerCase().startsWith(kw) || c.label.toLowerCase().includes(kw.slice(1)),
+      );
       if (!matched.length) return null;
       return {
         kind: "slash" as const,
-        items: matched.map((c) => ({ key: c.cmd, label: c.cmd.trim(), sub: c.desc, badge: c.badge, insert: c.cmd })),
+        items: matched.slice(0, 10),
       };
     }
     const atMatch = input.match(/(?:^|\s)@([^\s@]*)$/);
@@ -599,7 +672,7 @@ export function ChatWorkspace() {
       };
     }
     return null;
-  }, [input, isBusy, activeGroup, botMap, bots]);
+  }, [input, isBusy, activeGroup, botMap, bots, pluginSlashCmds, mcpPromptItems, activeBot?.disabledPlugins, activeBot?.disabledMcpServers]);
 
   useEffect(() => {
     setSuggestIdx(0);
@@ -755,6 +828,44 @@ export function ChatWorkspace() {
         });
         await refreshIssues();
         pushToast({ tone: "success", title: `已创建任务单：${issueTitle}` });
+        return;
+      }
+    }
+    // G23：执行 MCP Prompt 模板（/mcp:<server>/<prompt>）→ 渲染后填入输入框供确认发送
+    if (text.startsWith("/mcp:")) {
+      const rest = text.slice(5).trim();
+      const slashIdx = rest.indexOf("/");
+      if (slashIdx > 0) {
+        const srvId = rest.slice(0, slashIdx);
+        const promptName = rest.slice(slashIdx + 1).split(/\s+/)[0]!;
+        setInput("");
+        try {
+          const rendered = await getBridge()?.mcp?.getPrompt?.(srvId, promptName, {});
+          if (rendered) {
+            setInput(String(rendered));
+            pushToast({ tone: "success", title: `已载入 MCP 模板「${promptName}」`, detail: "已填入输入框，可微调后发送" });
+            requestAnimationFrame(() => textareaRef.current?.focus());
+          }
+        } catch (err) {
+          pushToast({ tone: "error", title: "加载 MCP 模板失败", detail: formatError(err) });
+        }
+        return;
+      }
+    }
+    // G23：执行已注册的插件斜杠命令
+    if (text.startsWith("/")) {
+      const [cmdToken, ...argParts] = text.split(/\s+/);
+      const hitPluginCmd = pluginSlashCmds.find((c) => c.slash.toLowerCase() === cmdToken?.toLowerCase());
+      if (hitPluginCmd) {
+        setInput("");
+        try {
+          const r = await getBridge()?.plugins?.executeCommand?.(hitPluginCmd.pluginId, hitPluginCmd.id, {
+            input: argParts.join(" "),
+          });
+          pushToast({ tone: "success", title: `${hitPluginCmd.pluginName} · ${hitPluginCmd.title}`, detail: r?.output || "命令已执行" });
+        } catch (err) {
+          pushToast({ tone: "error", title: "插件命令执行失败", detail: formatError(err) });
+        }
         return;
       }
     }
@@ -2418,6 +2529,71 @@ export function ChatWorkspace() {
                 </span>
               </button>
             ))}
+          </div>
+        )}
+
+        {/* G23：受控声明式主界面插件扩展槽位（statusbar 状态条 + composer-action 快捷胶囊，停用/卸载自动零残留撤除） */}
+        {(visibleStatusBars.length > 0 || visibleComposerActs.length > 0) && (
+          <div className="mx-auto mb-1.5 flex max-w-4xl flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {visibleStatusBars.map((sb) => (
+                <button
+                  key={`${sb.pluginId}:${sb.id}`}
+                  type="button"
+                  title={sb.tooltip || `${sb.pluginName} 状态条`}
+                  onClick={() => {
+                    if (sb.panelId) {
+                      useAppStore.getState().setActivePluginPanel({ pluginId: sb.pluginId, panelId: sb.panelId });
+                    } else if (sb.commandId) {
+                      void getBridge()?.plugins?.executeCommand?.(sb.pluginId, sb.commandId, {}).then((r) => {
+                        pushToast({ tone: "info", title: sb.pluginName, detail: r?.output || "已执行" });
+                      });
+                    }
+                  }}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 transition-colors hover:opacity-90 ${
+                    sb.tone === "success"
+                      ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-400"
+                      : sb.tone === "warn"
+                        ? "border-amber-500/35 bg-amber-500/10 text-amber-400"
+                        : sb.tone === "accent"
+                          ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)]"
+                  }`}
+                >
+                  <span className="max-w-52 truncate font-medium">{sb.text}</span>
+                  {sb.badge && (
+                    <span className="rounded-full bg-black/15 px-1.5 py-0.2 font-mono text-[9.5px] opacity-90">
+                      {sb.badge}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {visibleComposerActs.map((act) => (
+                <button
+                  key={`${act.pluginId}:${act.id}`}
+                  type="button"
+                  title={act.description || `${act.pluginName} 快捷动作`}
+                  onClick={() => {
+                    if (act.panelId) {
+                      useAppStore.getState().setActivePluginPanel({ pluginId: act.pluginId, panelId: act.panelId });
+                    } else if (act.prompt) {
+                      setInput((prev) => (prev ? `${prev}\n${act.prompt}` : act.prompt!));
+                      textareaRef.current?.focus();
+                    } else if (act.commandId) {
+                      void getBridge()?.plugins?.executeCommand?.(act.pluginId, act.commandId, {}).then((r) => {
+                        pushToast({ tone: "info", title: act.label, detail: r?.output || "已执行" });
+                      });
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                >
+                  <span>⚡</span>
+                  <span>{act.label}</span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
 

@@ -53,6 +53,7 @@ import {
   Upload,
   FileText,
   Terminal,
+  Blocks,
 } from "lucide-react";
 import { useAppStore, type StageTab } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
@@ -62,6 +63,7 @@ import { TimeTravelReplayPanel } from "./stage/TimeTravelReplayPanel";
 import { GenerativeWidgetHost, parseGenerativeWidget } from "./stage/GenerativeWidgetHost";
 import { BrowserStageTab } from "./stage/BrowserStageTab";
 import { TerminalStageTab } from "./stage/TerminalStageTab";
+import { PluginStageTab } from "./stage/PluginStageTab";
 import {
   ArtifactPreview,
   canVisualPreview,
@@ -81,6 +83,7 @@ const TABS: Array<{ id: StageTab; label: string; tooltip: string; Icon: React.Co
   { id: "browser", label: "浏览器", tooltip: "Bot 专属活体浏览器", Icon: Globe },
   { id: "terminal", label: "终端", tooltip: "Coding CLI / Shell PTY 实时终端接管", Icon: Terminal },
   { id: "artifact", label: "画布", tooltip: "实时交互预览与编辑画布", Icon: Code2 },
+  { id: "plugins", label: "插件", tooltip: "自定义插件实时交互舞台", Icon: Blocks },
   { id: "timeline", label: "时间轴", tooltip: "执行轨迹瀑布流与安全审计", Icon: History },
 ];
 
@@ -1711,6 +1714,8 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
       {stageTab === "browser" && <BrowserStageTab />}
 
       {stageTab === "terminal" && <TerminalStageTab />}
+
+      {stageTab === "plugins" && <PluginStageTab />}
 
       {/* Tab 3: Artifact 实时预览与编辑画布（打通代码块 + 落盘文件 + 截图） */}
       {stageTab === "artifact" && (

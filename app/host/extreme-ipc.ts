@@ -31,6 +31,7 @@ import {
 } from "../../core/os-sandbox";
 import { SelfEvolveLoop, buildTimeCapsuleTrace } from "../../core/self-evolve-loop";
 import { HarnessLocalMcpServer } from "../../core/mcp-server-bridge";
+import { writeHarnessMcpToExternalClient, type ExternalMcpWriteTarget } from "../../core/external-ecosystem-importer";
 
 export interface ExtremeIpcDeps {
   home: string;
@@ -310,8 +311,8 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
     }
   });
 
-  ipcMain.handle("extreme:tearOffStage", (_e, mode: "diffs" | "timeline" | "artifact" | "board", ctx?: { botId?: string; sessionId?: string }) => {
-    const safeMode = ["diffs", "timeline", "artifact", "board"].includes(mode) ? mode : "diffs";
+  ipcMain.handle("extreme:tearOffStage", (_e, mode: "diffs" | "timeline" | "artifact" | "plugins" | "board", ctx?: { botId?: string; sessionId?: string }) => {
+    const safeMode = ["diffs", "timeline", "artifact", "plugins", "board"].includes(mode) ? mode : "diffs";
     const query: Record<string, string> = { detached: safeMode };
     if (ctx?.botId) query.botId = String(ctx.botId);
     if (ctx?.sessionId) query.sessionId = String(ctx.sessionId);
@@ -330,7 +331,7 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
       height: 780,
       minWidth: 460,
       minHeight: 480,
-      title: `Harness Bot · ${safeMode === "board" ? "任务看板" : safeMode === "diffs" ? "Diff 审阅舞台" : safeMode === "timeline" ? "行动时间轴" : "Artifact 画布"}`,
+      title: `Harness Bot · ${safeMode === "board" ? "任务看板" : safeMode === "diffs" ? "Diff 审阅舞台" : safeMode === "timeline" ? "行动时间轴" : safeMode === "plugins" ? "自定义插件舞台" : "Artifact 画布"}`,
       backgroundColor: isDark ? "#0a0b0e" : "#f6f5f1",
       webPreferences: {
         preload: join(distDir, "preload.cjs"),
@@ -385,6 +386,18 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
   ipcMain.handle("extreme:localMcpStatus", () => localMcp.status());
   ipcMain.handle("extreme:localMcpSetEnabled", (_e, enabled: boolean, port?: number) => localMcp.setEnabled(!!enabled, port));
   ipcMain.handle("extreme:localMcpRotateToken", () => localMcp.rotateToken());
+  ipcMain.handle("extreme:localMcpWriteClient", async (_e, target: ExternalMcpWriteTarget) => {
+    const cfg = localMcp.getConfig();
+    if (!cfg.enabled) {
+      await localMcp.setEnabled(true, cfg.port);
+    }
+    const st = localMcp.status();
+    return writeHarnessMcpToExternalClient({
+      target,
+      endpointUrl: st.endpoint,
+      token: st.token,
+    });
+  });
 
   return { sqliteIndex, runJournal, governor, dlp, dryRunStage, selfEvolve, localMcp, syncDlpSecrets };
 }

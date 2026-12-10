@@ -4,12 +4,15 @@
  * - install：下载 spritesheet + pet.json 到 assets/skins/pd-<slug>/，返回可注册的 PetSkin
  * V1 atlas 9 行；V2 多 2 行 16 向注视（11 行），列数恒为 8。
  */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+import { randomUUID } from "node:crypto";
+import { writeJsonAtomic } from "./atomic-fs";
 import { EMOJI_FALLBACK, type PetSkin } from "./pet-skin";
 
 export const PETDEX_URL = "https://petdex.dev";
 const MANIFEST_TTL_MS = 24 * 3600_000;
+const MAX_SKIN_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 
 export interface PetdexEntry {
   slug: string;
@@ -58,21 +61,84 @@ export const RECOMMENDED_PETDEX: { slug: string; name: string; group: string }[]
   { slug: "anon-nailong", name: "奶龙装少女", group: "奶龙" },
 ];
 
+/** 清洗皮肤 ID / slug，严防 ../ 路径穿越 */
+export function sanitizeSkinSlug(raw: string): string {
+  const cleaned = String(raw ?? "").trim().replace(/[^a-zA-Z0-9._-]/g, "-").replace(/^\.+|\.+$/g, "").slice(0, 80);
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    throw new Error(`非法皮肤标识：${String(raw).slice(0, 40)}`);
+  }
+  return cleaned;
+}
+
+/** 校验目标子目录严格落在 skinsRoot 内 */
+export function resolveSafeSkinDir(assetsDir: string, id: string): string {
+  const safeId = sanitizeSkinSlug(id);
+  const root = resolve(assetsDir, "skins");
+  const target = resolve(root, safeId);
+  if (target !== root && !target.startsWith(root + sep)) {
+    throw new Error(`非法皮肤路径：${id}`);
+  }
+  return target;
+}
+
+export function validateSkinUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`非法皮肤下载地址：${String(rawUrl).slice(0, 80)}`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`皮肤下载仅支持 HTTP(S) 协议：${parsed.protocol}`);
+  }
+  return parsed;
+}
+
+export function detectSpriteExt(rawUrl: string, contentType?: string | null): "png" | "webp" | "gif" {
+  const ct = (contentType || "").toLowerCase();
+  if (ct.includes("image/png")) return "png";
+  if (ct.includes("image/gif")) return "gif";
+  if (ct.includes("image/webp")) return "webp";
+  const pathname = rawUrl.split(/[?#]/)[0]!.toLowerCase();
+  if (pathname.endsWith(".png")) return "png";
+  if (pathname.endsWith(".gif")) return "gif";
+  return "webp";
+}
+
 export function petdexSkinId(slug: string) {
-  return `pd-${slug}`;
+  return `pd-${sanitizeSkinSlug(slug)}`;
 }
 
 export async function fetchPetdexManifest(cacheDir: string, fetcher: typeof fetch = fetch): Promise<PetdexEntry[]> {
   const file = join(cacheDir, "petdex-manifest.json");
+  const readCached = (): PetdexEntry[] | null => {
+    if (!existsSync(file)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as { pets?: unknown };
+      return Array.isArray(parsed?.pets) ? (parsed.pets as PetdexEntry[]) : null;
+    } catch {
+      return null;
+    }
+  };
   if (existsSync(file) && Date.now() - statSync(file).mtimeMs < MANIFEST_TTL_MS) {
-    try { return JSON.parse(readFileSync(file, "utf8")).pets; } catch { /* 缓存损坏则重新拉取 */ }
+    const cached = readCached();
+    if (cached) return cached;
   }
-  const res = await fetcher(`${PETDEX_URL}/api/manifest`, { headers: { Referer: `${PETDEX_URL}/` } });
-  if (!res.ok) throw new Error(`petdex manifest HTTP ${res.status}`);
-  const data = (await res.json()) as { pets: PetdexEntry[] };
-  mkdirSync(cacheDir, { recursive: true });
-  writeFileSync(file, JSON.stringify(data), "utf8");
-  return data.pets;
+  try {
+    const res = await fetcher(`${PETDEX_URL}/api/manifest`, {
+      headers: { Referer: `${PETDEX_URL}/` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`petdex manifest HTTP ${res.status}`);
+    const data = (await res.json()) as { pets?: unknown };
+    if (!Array.isArray(data?.pets)) throw new Error("petdex manifest 格式异常：缺少 pets 数组");
+    writeJsonAtomic(file, { pets: data.pets });
+    return data.pets as PetdexEntry[];
+  } catch (err) {
+    const stale = readCached();
+    if (stale) return stale;
+    throw err;
+  }
 }
 
 export function searchPetdex(pets: PetdexEntry[], query: string, limit = 60): PetdexEntry[] {
@@ -99,18 +165,34 @@ export function searchPetdex(pets: PetdexEntry[], query: string, limit = 60): Pe
 
 export async function installPetdex(entry: PetdexEntry, assetsDir: string, displayName?: string, fetcher: typeof fetch = fetch): Promise<PetSkin> {
   const id = petdexSkinId(entry.slug);
-  const dir = join(assetsDir, "skins", id);
+  const dir = resolveSafeSkinDir(assetsDir, id);
   mkdirSync(dir, { recursive: true });
-  const get = async (url: string) => {
-    const r = await fetcher(url, { headers: { Referer: `${PETDEX_URL}/` } });
+  const get = async (url: string): Promise<{ buf: Buffer; contentType: string | null }> => {
+    validateSkinUrl(url);
+    const r = await fetcher(url, {
+      headers: { Referer: `${PETDEX_URL}/` },
+      signal: AbortSignal.timeout(20_000),
+    });
     if (!r.ok) throw new Error(`下载失败 ${url} → HTTP ${r.status}`);
-    return Buffer.from(await r.arrayBuffer());
+    const len = Number(r.headers?.get?.("content-length") || 0);
+    if (len > MAX_SKIN_DOWNLOAD_BYTES) throw new Error(`皮肤资源过大（>${Math.round(MAX_SKIN_DOWNLOAD_BYTES / 1048576)}MB）`);
+    const ab = await r.arrayBuffer();
+    if (ab.byteLength > MAX_SKIN_DOWNLOAD_BYTES) throw new Error(`皮肤资源过大（>${Math.round(MAX_SKIN_DOWNLOAD_BYTES / 1048576)}MB）`);
+    return { buf: Buffer.from(ab), contentType: r.headers?.get?.("content-type") ?? null };
   };
-  const ext = entry.spritesheetUrl.endsWith(".png") ? "png" : "webp";
-  const [sheet, petJson] = await Promise.all([get(entry.spritesheetUrl), get(entry.petJsonUrl).catch(() => null)]);
+  const writeAtomicBuf = (dest: string, buf: Buffer) => {
+    const tmp = `${dest}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmp, buf);
+    renameSync(tmp, dest);
+  };
+  const [sheet, petJson] = await Promise.all([
+    get(entry.spritesheetUrl),
+    entry.petJsonUrl ? get(entry.petJsonUrl).catch(() => null) : Promise.resolve(null),
+  ]);
+  const ext = detectSpriteExt(entry.spritesheetUrl, sheet.contentType);
   const path = join(dir, `spritesheet.${ext}`);
-  writeFileSync(path, sheet);
-  if (petJson) writeFileSync(join(dir, "pet.json"), petJson);
+  writeAtomicBuf(path, sheet.buf);
+  if (petJson) writeAtomicBuf(join(dir, "pet.json"), petJson.buf);
   const rows = entry.spriteVersionNumber === 2 ? 11 : 9;
   return {
     id,

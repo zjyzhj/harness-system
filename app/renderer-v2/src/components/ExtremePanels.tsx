@@ -103,17 +103,25 @@ export function ExtremeGovernancePanel() {
 
   return (
     <div className="space-y-4">
-      {/* 预算熔断 + 安全与路由模式 */}
-      <div className="craft-card space-y-4 rounded-2xl p-4 text-xs">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 font-semibold text-[var(--fg-primary)]">
-            <Shield className="h-4 w-4 text-[var(--accent)]" />
-            <span>极限治理：预算熔断、物理沙箱与生物审批</span>
+      {/* 防误操作保护 + 安全策略 + 费用熔断 */}
+      <div id="sec-governance" className="craft-card scroll-mt-4 space-y-4 rounded-2xl p-4 text-xs">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 font-semibold text-[var(--fg-primary)]">
+              <Shield className="h-4 w-4 text-[var(--accent)]" />
+              <span>防误操作保护、指纹审批与费用上限</span>
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+              给 AI 系上安全带：防止误删文件、防止读取私密目录、防止 Token 跑超预算。点击下方卡片即可立即生效，带「推荐」的选项适合日常常开。
+            </p>
           </div>
           {ftsStats && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] px-2.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]">
+            <span
+              title="本机全文检索索引状态，用于加速记忆与文档搜索"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--bg-elevated)] px-2.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]"
+            >
               <Database className="h-3 w-3 text-emerald-500" />
-              {ftsStats.backend} · {ftsStats.indexedDocs} 条索引
+              本机索引 {ftsStats.indexedDocs} 条
             </span>
           )}
         </div>
@@ -121,7 +129,7 @@ export function ExtremeGovernancePanel() {
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <button
             type="button"
-            onClick={() => void updateGov({ airGapMode: !gov.airGapMode }, !gov.airGapMode ? "已开启隐私飞行模式（仅限本机模型 + 断网沙箱）" : "已关闭隐私飞行模式")}
+            onClick={() => void updateGov({ airGapMode: !gov.airGapMode }, !gov.airGapMode ? "已开启离线隐私模式（仅限本机模型 + 断网沙箱）" : "已关闭离线隐私模式")}
             className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors ${
               gov.airGapMode ? "border-emerald-500/45 bg-[var(--emerald-soft)]" : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
             }`}
@@ -129,8 +137,8 @@ export function ExtremeGovernancePanel() {
             <div className="flex items-start gap-2">
               <Plane className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
               <div>
-                <div className="font-semibold text-[var(--fg-primary)]">隐私飞行模式 (Air-Gap)</div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">仅本机模型 + 拦截外网/云端工具 + 强制断网 Seatbelt 沙箱</div>
+                <div className="font-semibold text-[var(--fg-primary)]">离线隐私模式（绝密断网）</div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--fg-muted)]">只用本机大模型、彻底禁止联网和云端工具。适合处理公司机密或敏感资料。</div>
               </div>
             </div>
             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${gov.airGapMode ? "bg-emerald-600 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
@@ -140,7 +148,7 @@ export function ExtremeGovernancePanel() {
 
           <button
             type="button"
-            onClick={() => void updateGov({ dryRunMode: !gov.dryRunMode }, !gov.dryRunMode ? "已开启影子演练模式" : "已关闭影子演练模式")}
+            onClick={() => void updateGov({ dryRunMode: !gov.dryRunMode }, !gov.dryRunMode ? "已开启改动前先预演（影子演练）" : "已关闭改动前先预演")}
             className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors ${
               gov.dryRunMode ? "border-amber-500/45 bg-[var(--amber-soft)]" : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
             }`}
@@ -148,8 +156,8 @@ export function ExtremeGovernancePanel() {
             <div className="flex items-start gap-2">
               <FlaskConical className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
               <div>
-                <div className="font-semibold text-[var(--fg-primary)]">影子演练模式 (Dry-Run)</div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">高风险改动先演练出预览，批准后再落盘</div>
+                <div className="font-semibold text-[var(--fg-primary)]">改动前先预演（影子演练）</div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--fg-muted)]">高风险改代码或跑命令前，先生成改动预览清单，等你确认后才真正写入硬盘。</div>
               </div>
             </div>
             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${gov.dryRunMode ? "bg-amber-500 text-black" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
@@ -159,7 +167,7 @@ export function ExtremeGovernancePanel() {
 
           <button
             type="button"
-            onClick={() => void updateGov({ autoRouteFastModel: !gov.autoRouteFastModel }, "已更新分层模型路由策略")}
+            onClick={() => void updateGov({ autoRouteFastModel: !gov.autoRouteFastModel }, "已更新省钱智能路由策略")}
             className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors ${
               gov.autoRouteFastModel ? "border-[var(--accent)]/45 bg-[var(--accent-soft)]/50" : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
             }`}
@@ -167,8 +175,11 @@ export function ExtremeGovernancePanel() {
             <div className="flex items-start gap-2">
               <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" />
               <div>
-                <div className="font-semibold text-[var(--fg-primary)]">多模型分层路由</div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">摘要/标题/自检优先走本机或快速低价模型</div>
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                  <span>省钱智能路由</span>
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-500">推荐</span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--fg-muted)]">起标题、做摘要等简单活自动交给更快的低价/本机模型，复杂任务再调主力模型。</div>
               </div>
             </div>
             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${gov.autoRouteFastModel ? "bg-[var(--accent)] text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
@@ -182,7 +193,7 @@ export function ExtremeGovernancePanel() {
             onClick={async () => {
               if (!gov.requireTouchIdHighRisk) {
                 if (!touchIdAvail) {
-                  pushToast({ tone: "warn", title: "当前硬件不支持 Touch ID，无法开启生物审批" });
+                  pushToast({ tone: "warn", title: "当前硬件不支持 Touch ID，无法开启指纹确认" });
                   return;
                 }
                 const ok = await getBridge()?.extreme.touchIdAuth("验证指纹以启用高危操作 Touch ID 审批");
@@ -191,7 +202,7 @@ export function ExtremeGovernancePanel() {
                   return;
                 }
               }
-              await updateGov({ requireTouchIdHighRisk: !gov.requireTouchIdHighRisk }, "已更新 Touch ID 高危审批策略");
+              await updateGov({ requireTouchIdHighRisk: !gov.requireTouchIdHighRisk }, "已更新 Touch ID 指纹审批策略");
             }}
             className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
               gov.requireTouchIdHighRisk ? "border-violet-500/45 bg-violet-500/10" : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
@@ -200,9 +211,9 @@ export function ExtremeGovernancePanel() {
             <div className="flex items-start gap-2">
               <Fingerprint className="mt-0.5 h-4 w-4 shrink-0 text-violet-500" />
               <div>
-                <div className="font-semibold text-[var(--fg-primary)]">macOS Touch ID 高危审批</div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
-                  {touchIdAvail ? "高危权限/删文件前指纹确认" : "当前硬件不支持 Touch ID"}
+                <div className="font-semibold text-[var(--fg-primary)]">Touch ID 指纹确认高危操作</div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+                  {touchIdAvail ? "删除重要文件、授出高危权限前弹出指纹确认，防止误点或他人操作。" : "当前这台 Mac 不支持或未启用 Touch ID。"}
                 </div>
               </div>
             </div>
@@ -214,7 +225,7 @@ export function ExtremeGovernancePanel() {
           <button
             type="button"
             disabled={!seatbeltAvail && !gov.seatbeltSandbox}
-            onClick={() => void updateGov({ seatbeltSandbox: !gov.seatbeltSandbox }, !gov.seatbeltSandbox ? "已开启 Seatbelt 物理沙箱（bash.run 将通过 sandbox-exec 执行）" : "已关闭 Seatbelt 物理沙箱")}
+            onClick={() => void updateGov({ seatbeltSandbox: !gov.seatbeltSandbox }, !gov.seatbeltSandbox ? "已开启文件隔离沙箱（终端命令仅限当前项目目录）" : "已关闭文件隔离沙箱")}
             className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
               gov.seatbeltSandbox || gov.airGapMode ? "border-emerald-500/45 bg-[var(--emerald-soft)]" : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
             }`}
@@ -222,11 +233,14 @@ export function ExtremeGovernancePanel() {
             <div className="flex items-start gap-2">
               <Shield className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
               <div>
-                <div className="font-semibold text-[var(--fg-primary)]">Seatbelt 物理沙箱 (sandbox-exec)</div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                  <span>文件隔离沙箱</span>
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-500">推荐</span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--fg-muted)]">
                   {seatbeltAvail
-                    ? gov.airGapMode ? "飞行模式已强制启用（含断网隔离）" : "限制 Shell 仅可写工作区，禁读 ~/.ssh / ~/.aws 等凭证"
-                    : "当前系统不支持 /usr/bin/sandbox-exec"}
+                    ? gov.airGapMode ? "离线隐私模式已自动强制启用（同时阻断外网访问）。" : "AI 跑终端命令时限制只能改当前项目目录，禁止读取 ~/.ssh、~/.aws 等私密钥匙。"
+                    : "当前系统不支持 macOS 原生沙箱命令 (sandbox-exec)。"}
                 </div>
               </div>
             </div>
@@ -237,7 +251,7 @@ export function ExtremeGovernancePanel() {
 
           <button
             type="button"
-            onClick={() => void updateGov({ autoSnapshotBeforeShell: !gov.autoSnapshotBeforeShell }, !gov.autoSnapshotBeforeShell ? "已开启 Shell/CLI 前自动 APFS 快照" : "已关闭自动 APFS 快照")}
+            onClick={() => void updateGov({ autoSnapshotBeforeShell: !gov.autoSnapshotBeforeShell }, !gov.autoSnapshotBeforeShell ? "已开启跑命令前自动留备份" : "已关闭自动留备份")}
             className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors ${
               gov.autoSnapshotBeforeShell ? "border-sky-500/45 bg-sky-500/10" : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
             }`}
@@ -245,8 +259,11 @@ export function ExtremeGovernancePanel() {
             <div className="flex items-start gap-2">
               <Camera className="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
               <div>
-                <div className="font-semibold text-[var(--fg-primary)]">Shell 前自动 APFS 快照</div>
-                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">每轮执行 bash.run / cli.agent 前自动拍工作区 CoW 快照</div>
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                  <span>跑命令前自动留备份</span>
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-500">推荐</span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--fg-muted)]">每次让 AI 运行终端命令或代码工具前，零开销瞬间拍一份文件夹备份，改坏了随时还原。</div>
               </div>
             </div>
             <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${gov.autoSnapshotBeforeShell ? "bg-sky-600 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
@@ -255,8 +272,9 @@ export function ExtremeGovernancePanel() {
           </button>
         </div>
 
-        {/* 预算熔断阈值 */}
+        {/* 防超支自动熔断阈值 */}
         <form
+          id="sec-budget"
           onSubmit={async (e) => {
             e.preventDefault();
             await updateGov(
@@ -264,71 +282,101 @@ export function ExtremeGovernancePanel() {
                 maxDailyTokens: Math.max(0, Number.parseInt(dailyInput, 10) || 0),
                 maxSessionTurns: Math.max(0, Number.parseInt(turnsInput, 10) || 0),
               },
-              "已保存预算熔断上限",
+              "已保存防超支熔断上限",
             );
           }}
-          className="flex flex-wrap items-end gap-2.5 border-t border-[var(--border-subtle)] pt-3"
+          className="scroll-mt-4 space-y-2.5 border-t border-[var(--border-subtle)] pt-3"
         >
-          <div className="min-w-36 flex-1">
-            <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
-              <label>每日 Token 硬上限（0=不限）</label>
-              {todayTokens !== null && (
-                <span className="font-mono text-[10px] tabular-nums">今日已用 {todayTokens.toLocaleString()}</span>
-              )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-semibold text-[var(--fg-primary)]">防超支自动熔断（达上限自动暂停）</div>
+              <div className="text-[11px] text-[var(--fg-muted)]">防止 AI 长时间无人值守或陷入死循环一直消耗 API 费用；填 0 表示不限制。</div>
             </div>
-            <input
-              type="number"
-              min={0}
-              step={50000}
-              value={dailyInput}
-              onChange={(e) => setDailyInput(e.target.value)}
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
-            />
+            <div className="flex items-center gap-1 text-[10.5px]">
+              <span className="text-[var(--fg-muted)]">快捷预设：</span>
+              {[
+                { label: "不限", tokens: "0", turns: "0" },
+                { label: "日限 50万", tokens: "500000", turns: "25" },
+                { label: "日限 200万", tokens: "2000000", turns: "50" },
+              ].map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => {
+                    setDailyInput(p.tokens);
+                    setTurnsInput(p.turns);
+                  }}
+                  className="cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="min-w-36 flex-1">
-            <label className="mb-1 block text-[11px] text-[var(--fg-muted)]">单会话最大轮次（0=不限）</label>
-            <input
-              type="number"
-              min={0}
-              step={5}
-              value={turnsInput}
-              onChange={(e) => setTurnsInput(e.target.value)}
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
-            />
+
+          <div className="flex flex-wrap items-end gap-2.5">
+            <div className="min-w-40 flex-1">
+              <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
+                <label>每日最大 Token 消耗（0=不限）</label>
+                {todayTokens !== null && (
+                  <span className="font-mono text-[10px] tabular-nums">今日已用 {todayTokens.toLocaleString()}</span>
+                )}
+              </div>
+              <input
+                type="number"
+                min={0}
+                step={50000}
+                value={dailyInput}
+                onChange={(e) => setDailyInput(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+            <div className="min-w-40 flex-1">
+              <label className="mb-1 block text-[11px] text-[var(--fg-muted)]">单次对话最多自动执行轮数（0=不限）</label>
+              <input
+                type="number"
+                min={0}
+                step={5}
+                value={turnsInput}
+                onChange={(e) => setTurnsInput(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+            <button type="submit" className="cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 py-1.5 font-medium text-white hover:bg-[var(--accent-hover)]">
+              保存上限
+            </button>
+            <button
+              type="button"
+              title="将当前的智能体、记忆、技能和设置立刻打包备份到本地备份目录"
+              onClick={async () => {
+                const b = await getBridge()?.extreme.createBackup("manual");
+                if (b?.ok) {
+                  pushToast({
+                    tone: "success",
+                    title: `已热备 ${b.files.length} 个核心数据文件`,
+                    detail: b.backupDir,
+                    action: { label: "打开备份目录", onClick: () => { void getBridge()?.system.openPath(b.backupDir); } },
+                  });
+                }
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 hover:bg-[var(--bg-elevated)]"
+            >
+              <HardDrive className="h-3.5 w-3.5" /> 备份软件配置
+            </button>
           </div>
-          <button type="submit" className="cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 py-1.5 font-medium text-white">
-            保存熔断阈值
-          </button>
-          <button
-            type="button"
-            onClick={async () => {
-              const b = await getBridge()?.extreme.createBackup("manual");
-              if (b?.ok) {
-                pushToast({
-                  tone: "success",
-                  title: `已热备 ${b.files.length} 个核心数据文件`,
-                  detail: b.backupDir,
-                  action: { label: "打开备份目录", onClick: () => { void getBridge()?.system.openPath(b.backupDir); } },
-                });
-              }
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 hover:bg-[var(--bg-elevated)]"
-          >
-            <HardDrive className="h-3.5 w-3.5" /> 数据热备
-          </button>
         </form>
       </div>
 
-      {/* APFS 瞬间工作区快照（Shell 级全量回滚） */}
+      {/* 工作区时光机快照（改坏一键还原） */}
       <div className="craft-card space-y-3 rounded-2xl p-4 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
               <Camera className="h-4 w-4 text-emerald-500" />
-              <span>APFS 写时复制瞬间工作区快照（全命令事务回滚）</span>
+              <span>工作区时光机快照（改坏一键还原）</span>
             </div>
-            <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
-              对工程目录执行 macOS APFS clonefile 零开销快照，连破坏性 Shell 命令都可一键恢复。
+            <p className="mt-1 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+              给你的项目或文档文件夹拍一份零额外空间占用的瞬间备份（利用 macOS APFS 技术）。哪怕 AI 跑错命令删了文件，点「恢复」也能立刻回到拍照前的状态。
             </p>
           </div>
           <button
@@ -342,7 +390,7 @@ export function ExtremeGovernancePanel() {
                 const r = await getBridge()?.extreme.snapshotCapture(dir, "手动快照");
                 if (r?.ok) {
                   await load();
-                  pushToast({ tone: "success", title: `快照已创建（${r.meta.cow ? "APFS 写时复制" : "标准复制"} · ${r.meta.fileCount} 项）` });
+                  pushToast({ tone: "success", title: `快照已创建（${r.meta.cow ? "APFS 瞬间克隆" : "标准复制"} · ${r.meta.fileCount} 项）` });
                 } else {
                   pushToast({ tone: "error", title: r?.error || "创建快照失败" });
                 }
@@ -352,14 +400,18 @@ export function ExtremeGovernancePanel() {
                 setBusySnap(false);
               }
             }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
           >
             <Camera className="h-3.5 w-3.5" />
-            {busySnap ? "快照中…" : "选目录拍快照"}
+            {busySnap ? "快照中…" : "选文件夹拍快照"}
           </button>
         </div>
 
-        {snaps.length > 0 && (
+        {snaps.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-4 text-center text-[11px] text-[var(--fg-muted)]">
+            还没有任何快照。开启上方「跑命令前自动留备份」，或点右上角「选文件夹拍快照」即可随时留底。
+          </div>
+        ) : (
           <div className="space-y-1.5">
             {snaps.slice(0, 5).map((s) => {
               const confirming = confirmRestoreId === s.id;
@@ -373,7 +425,7 @@ export function ExtremeGovernancePanel() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 font-mono font-medium">
                       <span className="truncate">{s.workspaceDir}</span>
-                      {s.cow && <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] text-emerald-500">APFS CoW</span>}
+                      {s.cow && <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] text-emerald-500">瞬间备份</span>}
                     </div>
                     <div className="mt-0.5 text-[10.5px] text-[var(--fg-muted)]">
                       {s.label} · {s.fileCount} 顶层项 · {new Date(s.createdAt).toLocaleString()}

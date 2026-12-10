@@ -20,7 +20,9 @@ export interface PetHost {
     { ok: true; id: string; label: string; worn: boolean } | { ok: false; error: string }
   >;
   maySpawn: () => boolean;
-  mayVisit?: () => boolean;
+  mayVisit?: (botId?: string) => boolean;
+  /** 新建桌宠 Bot 后在宿主消息总线注册处理器 */
+  registerBot?: (bot: import("../types").Bot) => void;
   /** from 去拜访 to；返回文案或错误 */
   visit?: (fromId: string, toId: string) =>
     | { ok: true; line: string }
@@ -55,6 +57,9 @@ export interface PetHost {
   remind?: (botId: string, delayMs: number, text: string) => { ok: true; at: number } | { ok: false; error: string };
   /** 让桌宠做动作：idle/walk/jump/sleep/celebrate/work/think（娱乐，不占工作回合） */
   act?: (botId: string, action: string, holdSec?: number) => { ok: true; action: string } | { ok: false; error: string };
+  /** 真实移动桌宠窗口到屏幕指定方位/鼠标旁/自由漫游 */
+  move?: (botId: string, args: { to?: string; distancePx?: number; roam?: "on" | "off" | "follow-cursor"; durationSec?: number }) =>
+    { ok: true; message: string } | { ok: false; error: string };
   /** 气泡说一句（不跑整轮对话）；可选顺带做动作 */
   say?: (botId: string, text: string, opts?: { title?: string; action?: string; holdSec?: number }) =>
     { ok: true } | { ok: false; error: string };

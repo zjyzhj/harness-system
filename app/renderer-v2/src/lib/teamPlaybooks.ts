@@ -46,6 +46,8 @@ export interface TeamPlaybookPackage {
   members: PlaybookMemberSpec[];
   groups: PlaybookGroupSpec[];
   routines?: PlaybookRoutineSpec[];
+  /** G21：部署本行业团队剧本时推荐一键配齐的官方/市场插件 ID */
+  recommendedPlugins?: string[];
   exportedAt?: string;
   custom?: boolean;
 }
@@ -75,6 +77,7 @@ export const BUILTIN_TEAM_PLAYBOOKS: TeamPlaybookPackage[] = [
     tagline: "主控拆单 · 并行改仓 · 独立 Diff 审阅",
     description: "覆盖需求架构拆解、Worktree 并行编码、安全漏洞与回归 Diff 审阅的完整研发部门。",
     accent: "#2563eb",
+    recommendedPlugins: ["@harness/context-guard", "@harness/git-radar", "@harness/diagram-architect"],
     members: [
       {
         name: "架构主控",

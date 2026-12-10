@@ -30,8 +30,8 @@ interface VisitState {
 export interface VisitDeps {
   bots: () => Bot[];
   now?: () => number;
-  /** 是否允许自发串门（prefs） */
-  enabled?: () => boolean;
+  /** 是否允许自发串门（支持按 botId 检查单宠覆盖或全局开关） */
+  enabled?: (botId?: string) => boolean;
   /** 当前是否在桌面可见；自发串门只挑可见的 */
   isShown?: (botId: string) => boolean;
   /** bot 正忙（工作回合中）则不串门——娱乐不抢活 */
@@ -52,7 +52,7 @@ const LINES = [
 ];
 
 /** 按双方人设挑更贴角色的串门台词（仍是模板，不是整段 LLM） */
-function linesFor(from: Bot, to: Bot): { from: string; to: string } {
+function linesFor(from: Bot, to: Bot, nowTs = Date.now()): { from: string; to: string } {
   const fromTraits = (from.personaCard?.traits || []).join("");
   const toTraits = (to.personaCard?.traits || []).join("");
   const fromCatch = from.personaCard?.catchphrase?.slice(0, 16);
@@ -80,8 +80,11 @@ function linesFor(from: Bot, to: Bot): { from: string; to: string } {
   if (toCatch) {
     pool.unshift({ from: LINES[1].from, to: `${toCatch} {from} 来了。` });
   }
-  const now = Date.now();
-  return pool[Math.floor(Math.abs(now / 1000 + from.id.length + to.id.length) % pool.length)];
+  return pool[Math.floor(Math.abs(nowTs / 1000 + from.id.length + to.id.length) % pool.length)];
+}
+
+function fillLineTemplate(tpl: string, fromName: string, toName: string): string {
+  return tpl.replace(/\{(from|to)\}/g, (_m, k) => (k === "from" ? fromName : toName)).slice(0, 80);
 }
 
 function pairKey(a: string, b: string) {
@@ -91,10 +94,16 @@ function pairKey(a: string, b: string) {
 export class PetVisitEngine {
   private file: string;
   private state: VisitState;
+  private inflightPairs = new Set<string>();
 
   constructor(home: string, private deps: VisitDeps) {
     this.file = join(home, "pet-visits.json");
-    this.state = readJsonSafe(this.file, { lastPair: {}, history: [] });
+    const loaded = readJsonSafe<VisitState>(this.file, { lastPair: {}, history: [] });
+    this.state = {
+      lastPair: loaded?.lastPair && typeof loaded.lastPair === "object" ? loaded.lastPair : {},
+      history: Array.isArray(loaded?.history) ? loaded.history : [],
+      affinity: loaded?.affinity && typeof loaded.affinity === "object" ? loaded.affinity : {},
+    };
   }
 
   list(botId?: string, limit = 40): PetVisitRecord[] {
@@ -113,7 +122,20 @@ export class PetVisitEngine {
         pairChanged = true;
       }
     }
-    if (this.state.history.length === before && !pairChanged) return;
+    let affChanged = false;
+    if (this.state.affinity) {
+      if (botId in this.state.affinity) {
+        delete this.state.affinity[botId];
+        affChanged = true;
+      }
+      for (const row of Object.values(this.state.affinity)) {
+        if (row && botId in row) {
+          delete row[botId];
+          affChanged = true;
+        }
+      }
+    }
+    if (this.state.history.length === before && !pairChanged && !affChanged) return;
     writeJsonAtomic(this.file, this.state);
   }
 
@@ -130,15 +152,15 @@ export class PetVisitEngine {
     const last = this.state.lastPair[key];
     if (!opts?.force && last != null && now - last < 2 * HOUR) return null;
 
-    const tpl = opts?.lines || linesFor(from, to);
+    const tpl = opts?.lines || linesFor(from, to, now);
     const rec: PetVisitRecord = {
       id: randomUUID(),
       fromId: from.id,
       toId: to.id,
       fromName: from.name,
       toName: to.name,
-      lineFrom: tpl.from.replace(/\{to\}/g, to.name).replace(/\{from\}/g, from.name).slice(0, 80),
-      lineTo: tpl.to.replace(/\{to\}/g, to.name).replace(/\{from\}/g, from.name).slice(0, 80),
+      lineFrom: fillLineTemplate(tpl.from, from.name, to.name),
+      lineTo: fillLineTemplate(tpl.to, from.name, to.name),
       at: now,
     };
     this.state.lastPair[key] = now;
@@ -160,32 +182,38 @@ export class PetVisitEngine {
     row[peerId] = Math.min(100, (row[peerId] || 0) + delta);
   }
 
-  /** 异步互访：优先 inventLines，失败用模板 */
+  /** 异步互访：优先 inventLines，失败用模板；带并发互斥锁防止异步期间重复串门 */
   async visitSmart(from: Bot, to: Bot, opts?: { force?: boolean }): Promise<PetVisitRecord | null> {
     if (from.id === to.id) return null;
     if (!from.petEnabled || !to.petEnabled) return null;
     const now = this.deps.now?.() ?? Date.now();
     const key = pairKey(from.id, to.id);
+    if (this.inflightPairs.has(key)) return null;
     const last = this.state.lastPair[key];
     if (!opts?.force && last != null && now - last < 2 * HOUR) return null;
 
-    let lines: { from: string; to: string } | undefined;
-    if (this.deps.inventLines) {
-      try {
-        const invented = await this.deps.inventLines(from, to);
-        if (invented?.from?.trim() && invented?.to?.trim()) {
-          lines = { from: invented.from.trim().slice(0, 80), to: invented.to.trim().slice(0, 80) };
-        }
-      } catch { /* 模板兜底 */ }
+    this.inflightPairs.add(key);
+    try {
+      let lines: { from: string; to: string } | undefined;
+      if (this.deps.inventLines) {
+        try {
+          const invented = await this.deps.inventLines(from, to);
+          if (invented?.from?.trim() && invented?.to?.trim()) {
+            lines = { from: invented.from.trim().slice(0, 80), to: invented.to.trim().slice(0, 80) };
+          }
+        } catch { /* 模板兜底 */ }
+      }
+      return this.visit(from, to, { force: opts?.force, lines });
+    } finally {
+      this.inflightPairs.delete(key);
     }
-    return this.visit(from, to, { force: true, lines }); // 冷却已在上面查过
   }
 
   /** 空闲时按亲密度加权挑一对串门（同分再随机） */
   async tick(): Promise<PetVisitRecord | null> {
-    if (this.deps.enabled && !this.deps.enabled()) return null;
     const pets = this.deps.bots().filter((b) => {
       if (!b.petEnabled) return false;
+      if (this.deps.enabled && !this.deps.enabled(b.id)) return false;
       if (this.deps.isShown && !this.deps.isShown(b.id)) return false;
       if (this.deps.isBusy?.(b.id)) return false;
       return true;

@@ -68,6 +68,10 @@ export interface Bot {
   managedSections?: string[];
   /** 对该 bot 关闭的共享技能 key（账号级技能仍在；按角色关掉） */
   disabledSkills?: string[];
+  /** G21：对该 bot 关闭的插件 ID（全局启用时仍可按角色精准屏蔽） */
+  disabledPlugins?: string[];
+  /** G23：对该 bot 关闭的 MCP Server ID（按角色精准隔离 MCP 工具与资源） */
+  disabledMcpServers?: string[];
   /** 模型路由：复杂任务先让推理模型想清楚再执行并自检。默认主控 auto、其他 off */
   reasoning?: "auto" | "always" | "off";
   /** 外部模板导入的 bot：首次使用账号级密钥前需用户确认一次 */
@@ -348,6 +352,8 @@ export interface PetState {
   visible: boolean;
   /** G3：多显示器记忆 — 记录所在显示器 id，重启后恢复到同一屏幕 */
   displayId?: number;
+  /** 窗口内纵向锚点：贴近屏幕上沿时自动切 top，气泡/面板向下展开，允许拖到屏幕最顶部 */
+  anchor?: "bottom" | "top";
   /** G5.5：宠物成长经验（回复/任务完成触发，展示等级与经验条） */
   xp?: number;
 }
@@ -483,6 +489,8 @@ export interface ScheduledTask {
   sessionId?: string;
   /** 关联技能（演示→例行、模板例行） */
   skillKey?: string;
+  /** G23：例行执行完成后自动推送结果摘要到指定的外部消息渠道 ID 列表 */
+  notifyChannelIds?: string[];
   /** 来源：聊天 / 演示 / 手动 / 模板 */
   source?: "manual" | "demo" | "chat" | "template";
   /**

@@ -14,6 +14,7 @@ import { ensureGrokSkillBody, GROK_SKILL_BODY_GUIDE } from "./skill-norm";
  */
 export class SkillRegistry {
   private skills = new Map<string, Skill>();
+  private ephemeralSkills = new Map<string, Skill>();
 
   constructor(private skillsDir: string) {
     this.loadAll();
@@ -35,7 +36,23 @@ export class SkillRegistry {
   }
 
   list(): Skill[] {
-    return [...this.skills.values()];
+    const merged = new Map<string, Skill>(this.ephemeralSkills);
+    for (const [k, v] of this.skills) merged.set(k, v);
+    return [...merged.values()];
+  }
+
+  /** G21：插件随包动态挂载临时技能（不污染用户永久 skills 目录，停用插件即自动卸载） */
+  mountEphemeral(key: string, markdown: string): () => void {
+    const parsed = parseSkill(key, `plugin://${key}/SKILL.md`, markdown);
+    if (!parsed) return () => {};
+    const skill: Skill = {
+      ...parsed,
+      body: ensureGrokSkillBody(parsed.name, parsed.body, { description: parsed.description }),
+    };
+    this.ephemeralSkills.set(key, skill);
+    return () => {
+      this.ephemeralSkills.delete(key);
+    };
   }
 
   /** 某个 bot 能用的技能：共享技能 + 它自己的私有技能（不论是否对该 bot 关闭） */
@@ -78,7 +95,7 @@ export class SkillRegistry {
   }
 
   get(key: string): Skill | null {
-    return this.skills.get(key) ?? null;
+    return this.skills.get(key) ?? this.ephemeralSkills.get(key) ?? null;
   }
 
   /** 创建技能：传入目录名 + SKILL.md 内容（可含 frontmatter），自动落盘并补齐 Grok 六段 */
@@ -129,7 +146,7 @@ export class SkillRegistry {
 
   /** 实际调用技能：返回完整 body 指令 */
   loadBody(key: string): string | null {
-    return this.skills.get(key)?.body ?? null;
+    return (this.skills.get(key) ?? this.ephemeralSkills.get(key))?.body ?? null;
   }
 }
 

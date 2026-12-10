@@ -51,8 +51,19 @@ export interface ChannelBridgeConfig {
   lastError?: string;
   /** 是否将待拍板高危审批推送到此渠道以支持手机远程「允许/拒绝」（默认开启） */
   remoteApproval?: boolean;
+  /** 群聊防误触：true 时仅消息中包含 @ 才触发 Bot 响应（避免群聊闲聊消耗 Token） */
+  requireMention?: boolean;
   /** Telegram getUpdates 持久化游标，防止进程重启后重复消费旧消息 */
   telegramOffset?: number;
+}
+
+export interface ChannelActivityEvent {
+  id: string;
+  channelId: string;
+  channelName: string;
+  kind: "inbound" | "outbound" | "approval" | "command" | "blocked" | "error" | "system";
+  summary: string;
+  at: number;
 }
 
 export interface ChannelBridgePublic
@@ -65,6 +76,10 @@ export interface ChannelBridgePublic
   /** true = 具备真正双向收发能力（长轮询 / Socket Mode / Gateway WS / OpenAPI 双向） */
   supportsInbound: boolean;
   transportLabel: string;
+  inboundCount?: number;
+  outboundCount?: number;
+  reconnectAttempts?: number;
+  lastConnectedAt?: number;
 }
 
 export interface ChannelInboundEvent {
@@ -425,7 +440,133 @@ export function channelTransportLabel(cfg: ChannelBridgeConfig): string {
   return "Webhook";
 }
 
-/** 向外部渠道发送文本消息（全 7 渠道统一出站） */
+/** 按自然段落智能切分超长消息，避免硬切破坏 Markdown 代码块或半句话 */
+export function splitChannelChunks(text: string, maxLen: number): string[] {
+  const s = String(text || "").trim();
+  if (!s) return [];
+  if (s.length <= maxLen) return [s];
+  const chunks: string[] = [];
+  let rest = s;
+  while (rest.length > maxLen) {
+    let cut = rest.lastIndexOf("\n\n", maxLen);
+    if (cut < maxLen * 0.45) cut = rest.lastIndexOf("\n", maxLen);
+    if (cut < maxLen * 0.45) cut = maxLen;
+    chunks.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+/** 凭证保存前一键在线验真（不落盘、不启长连，直接调官方轻接口验证并回显机器人真名） */
+export async function verifyChannelCredentials(
+  input: Partial<ChannelBridgeConfig> & { kind: ChannelKind },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; botLabel?: string; detail: string }> {
+  try {
+    if (input.kind === "telegram") {
+      if (!input.botToken?.trim()) return { ok: false, detail: "请先填写 Telegram Bot Token" };
+      const r = await fetchImpl(`https://api.telegram.org/bot${input.botToken.trim()}/getMe`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      const j = (await r.json()) as { ok?: boolean; result?: { username?: string; first_name?: string }; description?: string };
+      if (!r.ok || !j.ok) return { ok: false, detail: `Telegram 校验失败：${j.description || `HTTP ${r.status}`}` };
+      const label = j.result?.username ? `@${j.result.username}` : j.result?.first_name || "Telegram Bot";
+      return { ok: true, botLabel: label, detail: `凭证有效！已识别机器人 ${label}` };
+    }
+    if (input.kind === "feishu") {
+      if (input.appId?.trim() && input.appSecret?.trim()) {
+        const r = await fetchImpl("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ app_id: input.appId.trim(), app_secret: input.appSecret.trim() }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const j = (await r.json()) as { code?: number; msg?: string };
+        if (!r.ok || j.code !== 0) return { ok: false, detail: `飞书凭证校验失败：${j.msg || `HTTP ${r.status}`}` };
+        return { ok: true, botLabel: input.appId.trim(), detail: "飞书 App ID / Secret 校验通过（支持零域名长连接双向遥控）" };
+      }
+      if (input.webhookUrl?.trim()) {
+        new URL(input.webhookUrl.trim());
+        return { ok: true, detail: "飞书群机器人 Webhook 地址格式正确（保存后可点测试推送）" };
+      }
+      return { ok: false, detail: "请填写飞书 App ID + App Secret（双向）或 Webhook URL（单向推送）" };
+    }
+    if (input.kind === "dingtalk") {
+      if (input.appId?.trim() && input.appSecret?.trim()) {
+        const r = await fetchImpl("https://api.dingtalk.com/v1.0/gateway/connections/open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            clientId: input.appId.trim(),
+            clientSecret: input.appSecret.trim(),
+            subscriptions: [{ type: "CALLBACK", topic: "/v1.0/im/bot/messages/get" }],
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const j = (await r.json()) as { endpoint?: string; message?: string };
+        if (!r.ok || !j.endpoint) return { ok: false, detail: `钉钉 Stream 凭证校验失败：${j.message || `HTTP ${r.status}`}` };
+        return { ok: true, botLabel: input.appId.trim(), detail: "钉钉 Stream Client ID / Secret 校验通过（支持零域名双向）" };
+      }
+      if (input.webhookUrl?.trim()) {
+        new URL(input.webhookUrl.trim());
+        return { ok: true, detail: "钉钉群机器人 Webhook 格式正确" };
+      }
+      return { ok: false, detail: "请填写钉钉 Client ID + Secret（双向）或 Webhook URL" };
+    }
+    if (input.kind === "slack") {
+      if (input.botToken?.trim()) {
+        const r = await fetchImpl("https://slack.com/api/auth.test", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${input.botToken.trim()}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+        const j = (await r.json()) as { ok?: boolean; team?: string; user?: string; error?: string };
+        if (!r.ok || !j.ok) return { ok: false, detail: `Slack Token 校验失败：${j.error || `HTTP ${r.status}`}` };
+        return { ok: true, botLabel: j.user || j.team, detail: `Slack 校验通过：${j.team || ""} / @${j.user || "bot"}` };
+      }
+      if (input.webhookUrl?.trim()) {
+        new URL(input.webhookUrl.trim());
+        return { ok: true, detail: "Slack Webhook 格式正确" };
+      }
+      return { ok: false, detail: "请填写 Slack Bot Token（xoxb-...）或 Webhook URL" };
+    }
+    if (input.kind === "discord") {
+      if (input.botToken?.trim()) {
+        const r = await fetchImpl("https://discord.com/api/v10/users/@me", {
+          headers: { Authorization: `Bot ${input.botToken.trim()}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+        const j = (await r.json()) as { username?: string; message?: string };
+        if (!r.ok || !j.username) return { ok: false, detail: `Discord Token 校验失败：${j.message || `HTTP ${r.status}`}` };
+        return { ok: true, botLabel: j.username, detail: `Discord 校验通过：已识别机器人 ${j.username}` };
+      }
+      if (input.webhookUrl?.trim()) {
+        new URL(input.webhookUrl.trim());
+        return { ok: true, detail: "Discord Webhook 格式正确" };
+      }
+      return { ok: false, detail: "请填写 Discord Bot Token 或 Webhook URL" };
+    }
+    if (input.kind === "wecom") {
+      if (!input.webhookUrl?.trim()) return { ok: false, detail: "请填写企业微信群机器人 Webhook URL" };
+      const u = new URL(input.webhookUrl.trim());
+      if (!/^https?:$/.test(u.protocol)) return { ok: false, detail: "Webhook URL 必须以 http/https 开头" };
+      return { ok: true, detail: "企业微信 Webhook URL 格式校验通过" };
+    }
+    if (input.kind === "email") {
+      if (!input.targetEmail?.includes("@")) return { ok: false, detail: "请填写有效的收件人邮箱地址" };
+      if (!input.botToken?.trim() && !input.webhookUrl?.trim()) {
+        return { ok: false, detail: "请填写 Resend API Key 或自定义邮件中继 Webhook" };
+      }
+      return { ok: true, detail: `Email 配置完整（目标：${input.targetEmail.trim()}）` };
+    }
+    return { ok: false, detail: `不支持的渠道类型：${input.kind}` };
+  } catch (e) {
+    return { ok: false, detail: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** 向外部渠道发送文本消息（全 7 渠道统一出站，自动按平台上限智能段落分片） */
 export async function sendChannelMessage(
   cfg: ChannelBridgeConfig,
   text: string,
@@ -440,11 +581,11 @@ export async function sendChannelMessage(
       if (!cfg.botToken) return { ok: false, error: "未配置 Telegram Bot Token" };
       const chatId = opts?.chatId || cfg.allowedChatIds?.[0];
       if (!chatId) return { ok: false, error: "缺少目标 chat_id（请先给机器人发条消息或在白名单填入你的 chat_id）" };
-      for (let i = 0; i < content.length; i += 3900) {
+      for (const part of splitChannelChunks(content, 3900)) {
         const res = await f(`https://api.telegram.org/bot${cfg.botToken}/sendMessage`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chat_id: chatId, text: content.slice(i, i + 3900) }),
+          body: JSON.stringify({ chat_id: chatId, text: part }),
           signal: AbortSignal.timeout(20_000),
         });
         if (!res.ok) return { ok: false, error: `Telegram ${res.status}: ${(await res.text()).slice(0, 180)}` };
@@ -455,14 +596,14 @@ export async function sendChannelMessage(
     if (cfg.kind === "discord") {
       const channelId = opts?.chatId || cfg.allowedChatIds?.[0];
       if (cfg.botToken && channelId) {
-        for (let i = 0; i < content.length; i += 1900) {
+        for (const part of splitChannelChunks(content, 1900)) {
           const res = await f(`https://discord.com/api/v10/channels/${channelId}/messages`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
               Authorization: `Bot ${cfg.botToken}`,
             },
-            body: JSON.stringify({ content: content.slice(i, i + 1900) }),
+            body: JSON.stringify({ content: part }),
             signal: AbortSignal.timeout(15_000),
           });
           if (!res.ok) return { ok: false, error: `Discord API ${res.status}: ${(await res.text()).slice(0, 180)}` };
@@ -470,30 +611,34 @@ export async function sendChannelMessage(
         return { ok: true };
       }
       if (!cfg.webhookUrl) return { ok: false, error: "请配置 Discord Webhook URL 或 Bot Token + 频道 ID" };
-      const res = await f(cfg.webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: content.slice(0, 1950) }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!res.ok) return { ok: false, error: `Discord Webhook ${res.status}: ${(await res.text()).slice(0, 180)}` };
+      for (const part of splitChannelChunks(content, 1950)) {
+        const res = await f(cfg.webhookUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: part }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) return { ok: false, error: `Discord Webhook ${res.status}: ${(await res.text()).slice(0, 180)}` };
+      }
       return { ok: true };
     }
 
     if (cfg.kind === "slack") {
       const channelId = opts?.chatId || cfg.allowedChatIds?.[0];
       if (cfg.botToken && channelId) {
-        const res = await f("https://slack.com/api/chat.postMessage", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${cfg.botToken}`,
-          },
-          body: JSON.stringify({ channel: channelId, text: content.slice(0, 3900) }),
-          signal: AbortSignal.timeout(15_000),
-        });
-        const json = (await res.json()) as { ok?: boolean; error?: string };
-        if (!res.ok || !json.ok) return { ok: false, error: `Slack API: ${json.error || res.status}` };
+        for (const part of splitChannelChunks(content, 3800)) {
+          const res = await f("https://slack.com/api/chat.postMessage", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${cfg.botToken}`,
+            },
+            body: JSON.stringify({ channel: channelId, text: part }),
+            signal: AbortSignal.timeout(15_000),
+          });
+          const json = (await res.json()) as { ok?: boolean; error?: string };
+          if (!res.ok || !json.ok) return { ok: false, error: `Slack API: ${json.error || res.status}` };
+        }
         return { ok: true };
       }
       if (!cfg.webhookUrl) return { ok: false, error: "请配置 Slack Webhook URL 或 Bot Token + 频道 ID" };
@@ -662,6 +807,40 @@ export class ChannelBridgeManager {
   private scrubOutbound?: (text: string) => string;
   private remoteConsentHandler?: RemoteConsentHandler;
   private onStateChange?: () => void;
+  private reconnectAttempts = new Map<string, number>();
+  private inboundCounts = new Map<string, number>();
+  private outboundCounts = new Map<string, number>();
+  private lastConnectedAt = new Map<string, number>();
+  private activityLog: ChannelActivityEvent[] = [];
+
+  private recordEvent(c: Pick<ChannelBridgeConfig, "id" | "name">, kind: ChannelActivityEvent["kind"], summary: string) {
+    this.activityLog.unshift({
+      id: `cev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      channelId: c.id,
+      channelName: c.name,
+      kind,
+      summary: summary.slice(0, 220),
+      at: Date.now(),
+    });
+    if (this.activityLog.length > 80) this.activityLog.length = 80;
+    this.onStateChange?.();
+  }
+
+  recentEvents(channelId?: string, limit = 30): ChannelActivityEvent[] {
+    const list = channelId ? this.activityLog.filter((e) => e.channelId === channelId) : this.activityLog;
+    return list.slice(0, Math.max(1, Math.min(80, limit)));
+  }
+
+  reconnect(id: string): ChannelBridgePublic | null {
+    const c = this.items.find((x) => x.id === id);
+    if (!c) return null;
+    this.reconnectAttempts.set(id, 0);
+    c.lastError = undefined;
+    this.persist();
+    this.recordEvent(c, "system", "手动触发立即重连");
+    this.syncLoop(c);
+    return this.toPublic(c);
+  }
 
   constructor(homeDir: string, private onMessage?: ChannelReplyHandler, cipher?: KeyCipher | null) {
     mkdirSync(homeDir, { recursive: true });
@@ -763,13 +942,24 @@ export class ChannelBridgeManager {
     return false;
   }
 
-  private scheduleReconnect(id: string, delayMs: number, fn: () => void): void {
+  private scheduleReconnect(id: string, baseDelayMs: number, fn: () => void): void {
+    const c = this.items.find((x) => x.id === id);
+    // 认证明确失效（如 401/invalid_auth/invalid secret）自动熔断，避免无限死循环打爆接口与写盘
+    if (c?.lastError && /(401|invalid_auth|unauthorized|app_secret|invalid.*token|not_authed)/i.test(c.lastError)) {
+      this.recordEvent(c, "error", `凭证认证失败已熔断重连：${c.lastError}`);
+      return;
+    }
     const prev = this.reconnectTimers.get(id);
     if (prev) clearTimeout(prev);
+    const attempt = (this.reconnectAttempts.get(id) ?? 0) + 1;
+    this.reconnectAttempts.set(id, attempt);
+    // 指数退避 + 15% 抖动，封顶 60 秒
+    const expDelay = Math.min(60_000, Math.max(3000, Math.round(baseDelayMs * Math.pow(1.6, Math.min(attempt - 1, 5)))));
+    const jitter = Math.round(expDelay * 0.15 * Math.random());
     const t = setTimeout(() => {
       this.reconnectTimers.delete(id);
       fn();
-    }, delayMs);
+    }, expDelay + jitter);
     this.reconnectTimers.set(id, t);
   }
 
@@ -834,6 +1024,10 @@ export class ChannelBridgeManager {
       running: this.loops.has(c.id) || this.sockets.has(c.id),
       supportsInbound: channelSupportsInbound(c),
       transportLabel: channelTransportLabel(c),
+      inboundCount: this.inboundCounts.get(c.id) ?? 0,
+      outboundCount: this.outboundCounts.get(c.id) ?? 0,
+      reconnectAttempts: this.reconnectAttempts.get(c.id) ?? 0,
+      lastConnectedAt: this.lastConnectedAt.get(c.id),
     };
   }
 
@@ -862,7 +1056,9 @@ export class ChannelBridgeManager {
       if (input.signSecret && input.signSecret !== "__keep__") existing.signSecret = input.signSecret.trim();
       if (input.targetEmail !== undefined) existing.targetEmail = input.targetEmail.trim() || undefined;
       if (input.remoteApproval !== undefined) existing.remoteApproval = input.remoteApproval;
+      if (input.requireMention !== undefined) existing.requireMention = input.requireMention;
       existing.allowedChatIds = allowed;
+      this.reconnectAttempts.set(existing.id, 0);
       this.persist();
       this.syncLoop(existing);
       return this.toPublic(existing);
@@ -882,6 +1078,7 @@ export class ChannelBridgeManager {
       signSecret: input.signSecret?.trim() || undefined,
       targetEmail: input.targetEmail?.trim() || undefined,
       remoteApproval: input.remoteApproval !== false,
+      requireMention: Boolean(input.requireMention),
       createdAt: Date.now(),
     };
     this.items.push(created);
@@ -1015,6 +1212,9 @@ export class ChannelBridgeManager {
     if (!ev.text.trim()) return;
     c.lastMessageAt = Date.now();
     if (ev.chatId) c.lastChatId = ev.chatId;
+    this.inboundCounts.set(c.id, (this.inboundCounts.get(c.id) ?? 0) + 1);
+    this.lastConnectedAt.set(c.id, Date.now());
+    this.reconnectAttempts.set(c.id, 0);
     this.persist();
 
     // 1. 若处于 90 秒自动配对窗口：捕获 chat_id 并立刻反馈，不触发 LLM 消耗，也不受会话队列阻塞
@@ -1023,7 +1223,7 @@ export class ChannelBridgeManager {
         active: false,
         captured: { chatId: ev.chatId, senderName: ev.senderName, text: ev.text.slice(0, 60), at: Date.now() },
       });
-      this.onStateChange?.();
+      this.recordEvent(c, "system", `配对成功捕获会话 ID：${ev.chatId}`);
       await sendChannelMessage(
         c,
         `✅ 配对成功！已捕获当前会话 ID：${ev.chatId}\n请回到桌面端点击「一键加入白名单」即可安全遥控。`,
@@ -1032,11 +1232,21 @@ export class ChannelBridgeManager {
       return;
     }
 
+    // 1.5 群聊防误触检查：开启 requireMention 且未包含 @ 时静默忽略（审批与内置 /status 命令放行）
+    const cleanTxt = ev.text.trim();
+    const isSysCmd = /^\/(status|help)\b/i.test(cleanTxt);
+    const approvalCmd = parseRemoteApprovalCommand(cleanTxt);
+    if (c.requireMention && !approvalCmd && !isSysCmd && !/@/.test(cleanTxt)) {
+      this.recordEvent(c, "blocked", `已忽略未 @ 机器人的群聊消息（${ev.senderName || ev.chatId}）`);
+      return;
+    }
+
     // 2. 手机远程拍板审批拦截：绕过会话串行队列直通放行，杜绝「Bot 等审批、队列等 Bot」的死锁
-    const approvalCmd = parseRemoteApprovalCommand(ev.text);
     if (approvalCmd && this.remoteConsentHandler) {
       const res = await this.remoteConsentHandler(approvalCmd.decision, approvalCmd.shortId);
       if (res.ok) {
+        this.recordEvent(c, "approval", `手机远程审批：${approvalCmd.decision === "allow" ? "允许" : "拒绝"}${approvalCmd.shortId ? ` (${approvalCmd.shortId})` : ""}`);
+        this.outboundCounts.set(c.id, (this.outboundCounts.get(c.id) ?? 0) + 1);
         await sendChannelMessage(c, this.cleanOutbound(res.message), {
           chatId: ev.chatId,
           sessionWebhook: ev.sessionWebhook,
@@ -1045,9 +1255,41 @@ export class ChannelBridgeManager {
       }
     }
 
+    // 2.5 手机端内置快捷遥控指令（/status、/help）— 毫秒响应，零 LLM 消耗
+    if (/^\/help\b/i.test(cleanTxt)) {
+      this.recordEvent(c, "command", `执行手机指令 /help`);
+      this.outboundCounts.set(c.id, (this.outboundCounts.get(c.id) ?? 0) + 1);
+      await sendChannelMessage(
+        c,
+        `📱 Harness Bot 手机遥控指令：\n• 直接发任意文字：远程指挥已绑定的智能体干活\n• 允许 / 拒绝（可带短码）：远程拍板本机高危操作审批\n• /status：查看当前渠道在线状态与收发统计\n• /help：显示本帮助`,
+        { chatId: ev.chatId, sessionWebhook: ev.sessionWebhook },
+      );
+      return;
+    }
+    if (/^\/status\b/i.test(cleanTxt)) {
+      this.recordEvent(c, "command", `执行手机指令 /status`);
+      this.outboundCounts.set(c.id, (this.outboundCounts.get(c.id) ?? 0) + 1);
+      await sendChannelMessage(
+        c,
+        `🟢 Harness Bot 渠道「${c.name}」在线\n• 传输模式：${channelTransportLabel(c)}\n• 累计接收：${this.inboundCounts.get(c.id) ?? 0} 条 · 回复：${this.outboundCounts.get(c.id) ?? 0} 条\n• 群聊防误触：${c.requireMention ? "开启（仅 @ 触发）" : "关闭"}`,
+        { chatId: ev.chatId, sessionWebhook: ev.sessionWebhook },
+      );
+      return;
+    }
+
     if (!this.onMessage) return;
+    this.recordEvent(c, "inbound", `${ev.senderName || ev.chatId}：${cleanTxt.slice(0, 80)}`);
     const sid = `chan-${c.kind}-${c.id}-${ev.chatId}`;
     await this.runInSessionQueue(sid, async () => {
+      // 超 3.5 秒仍未返回时给手机端发一条轻回执，消除干等焦虑
+      let replied = false;
+      const ackTimer = setTimeout(() => {
+        if (replied) return;
+        void sendChannelMessage(c, "⏳ 已收到指令，本机智能体正在处理中，完成后立刻汇报…", {
+          chatId: ev.chatId,
+          sessionWebhook: ev.sessionWebhook,
+        }).catch(() => {});
+      }, 3500);
       try {
         const reply = await this.onMessage!({
           channelId: c.id,
@@ -1058,16 +1300,24 @@ export class ChannelBridgeManager {
           senderName: ev.senderName,
           text: ev.text,
         });
+        replied = true;
+        clearTimeout(ackTimer);
         if (reply.trim()) {
+          this.outboundCounts.set(c.id, (this.outboundCounts.get(c.id) ?? 0) + 1);
+          this.recordEvent(c, "outbound", `已回复 ${ev.senderName || ev.chatId}（${reply.trim().length} 字）`);
           await sendChannelMessage(c, this.cleanOutbound(reply), {
             chatId: ev.chatId,
             sessionWebhook: ev.sessionWebhook,
           });
         }
       } catch (err) {
+        replied = true;
+        clearTimeout(ackTimer);
+        const emsg = err instanceof Error ? err.message : String(err);
+        this.recordEvent(c, "error", `执行失败：${emsg}`);
         await sendChannelMessage(
           c,
-          this.cleanOutbound(`❌ 执行失败：${err instanceof Error ? err.message : String(err)}`),
+          this.cleanOutbound(`❌ 执行失败：${emsg}`),
           { chatId: ev.chatId, sessionWebhook: ev.sessionWebhook },
         );
       }

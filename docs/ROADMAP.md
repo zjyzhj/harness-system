@@ -83,3 +83,8 @@ Multica 式任务看板与全链路升级：Issue 任务单/看板/指派自动�
 
 系统化视觉语言、数据可视化与交互设计规范：4 级表面层级 + CJK/SF Mono 排版系统 + 全局 Toast 与快捷键表（`⌘/`）+ 可拖拽分栏 Live Stage + 任务看板拖放换列与交互式 SVG 依赖拓扑图（DAG）+ 活跃脉冲折线图 / 分布比例条 / 上下文计量条 + 消息悬浮复制/分叉与骨架屏。  
 规格：[G18-spec](goals/G18-design-system-spec.md)。 **✅ 已实现并验绿**
+
+## G21（2026-12-10）
+
+Cordis 式可逆插件微内核、双态安全沙箱与四源开放插件市场：`EffectScope` LIFO 可逆副作用树 + `provides / inject` 服务接缝拓扑 + `activationEvents` 懒激活 + `Worker` 128MB 内存/超时硬熔断沙箱 + 5 大运行时生命周期钩子 + 随仓 8 款真·全栈官方插件 + 四阶零门槛用户创作工坊（零代码可视化拼装 / AI 一句话造插件 / 市场插件一键 Fork 二开 / 内置轻量 IDE 与试跑台）+ LiveStage 沙箱插件舞台与多屏拆窗。  
+规格：[G21-spec](goals/G21-plugin-system-spec.md)。 **✅ 已实现并验绿**

@@ -192,6 +192,8 @@ export function inferEffectFromPhrase(phrase: string): { name: string; aliases: 
     motion = "think";
   } else if (/炸|爆|轰|砰/.test(text)) {
     overlay = "burst"; color = "#fb923c"; motion = "jump";
+  } else if (/抖|晃|震动|颤/.test(text)) {
+    overlay = "shake"; motion = "jump";
   } else if (/震|波纹|冲击/.test(text)) {
     overlay = "rings"; color = "#38bdf8";
   } else if (/睡|困|呼/.test(text)) {
@@ -202,8 +204,6 @@ export function inferEffectFromPhrase(phrase: string): { name: string; aliases: 
     overlay = "hearts"; color = "#fb7185";
   } else if (/汗|慌|无语|尴尬/.test(text)) {
     overlay = "sweat"; color = "#67e8f9"; motion = "think";
-  } else if (/抖|震|晃/.test(text)) {
-    overlay = "shake"; motion = "jump";
   }
 
   if (/红|赤/.test(text)) color = "#f87171";
@@ -234,7 +234,6 @@ export function smartEffectName(text: string): string {
 
 function aliasesFrom(text: string, name: string): string[] {
   const set = new Set<string>([name, text].map((x) => x.trim()).filter(Boolean));
-  if (name.length >= 2) set.add(name.slice(0, 2));
   return [...set].slice(0, 6);
 }
 
@@ -242,10 +241,12 @@ export class PetEffectRegistry {
   private file: string;
   private state: EffectState;
   private o: Required<EffectGcOpts>;
+  private builtinUsage = new Map<string, { lastUsedAt: number; useCount: number }>();
 
   constructor(home: string, opts: EffectGcOpts = {}) {
     this.file = join(home, "pet-effects.json");
-    this.state = readJsonSafe(this.file, { customs: [] as PetEffect[] });
+    const loaded = readJsonSafe<EffectState>(this.file, { customs: [] as PetEffect[] });
+    this.state = { customs: Array.isArray(loaded?.customs) ? loaded.customs : [] };
     this.o = {
       maxCustom: opts.maxCustom ?? 40,
       unusedMs: opts.unusedMs ?? 14 * DAY,
@@ -254,12 +255,17 @@ export class PetEffectRegistry {
     this.gc(true);
   }
 
+  private hydrateBuiltin(b: PetEffect): PetEffect {
+    const st = this.builtinUsage.get(b.id);
+    return st ? { ...b, lastUsedAt: st.lastUsedAt, useCount: st.useCount } : { ...b };
+  }
+
   list(includeExpired = false): PetEffect[] {
     const now = Date.now();
     const customs = includeExpired
       ? this.state.customs
       : this.state.customs.filter((e) => !e.expiresAt || e.expiresAt > now);
-    return [...BUILTIN_EFFECTS, ...customs];
+    return [...BUILTIN_EFFECTS.map((b) => this.hydrateBuiltin(b)), ...customs];
   }
 
   get(idOrName: string): PetEffect | null {
@@ -269,7 +275,12 @@ export class PetEffectRegistry {
     return all.find((e) =>
       e.id.toLowerCase() === q
       || e.name.toLowerCase() === q
-      || e.aliases.some((a) => a.toLowerCase() === q || q.includes(a.toLowerCase()) || a.toLowerCase().includes(q)),
+      || e.aliases.some((a) => {
+        const al = a.toLowerCase();
+        if (al === q) return true;
+        if (q.length >= 2 && al.length >= 2) return q.includes(al) || al.includes(q);
+        return false;
+      }),
     ) || null;
   }
 
@@ -277,9 +288,10 @@ export class PetEffectRegistry {
   touch(id: string): PetEffect | null {
     const builtin = BUILTIN_EFFECTS.find((e) => e.id === id);
     if (builtin) {
-      builtin.lastUsedAt = Date.now();
-      builtin.useCount++;
-      return builtin;
+      const prev = this.builtinUsage.get(id) ?? { lastUsedAt: 0, useCount: 0 };
+      const next = { lastUsedAt: Date.now(), useCount: prev.useCount + 1 };
+      this.builtinUsage.set(id, next);
+      return { ...builtin, ...next };
     }
     const e = this.state.customs.find((x) => x.id === id);
     if (!e) return null;
@@ -305,7 +317,7 @@ export class PetEffectRegistry {
       if (p === name || p === e.id.toLowerCase()) score = 100;
       else if (e.aliases.some((a) => a.toLowerCase() === p)) score = 95;
       else if (p.includes(name) && name.length >= 2) score = 88;
-      else if (e.aliases.some((a) => a.length >= 2 && (p.includes(a.toLowerCase()) || a.toLowerCase().includes(p)))) score = 82;
+      else if (e.aliases.some((a) => a.length >= 2 && p.length >= 2 && (p.includes(a.toLowerCase()) || a.toLowerCase().includes(p)))) score = 82;
       else if (e.sourcePhrase && (e.sourcePhrase.toLowerCase().includes(p) || p.includes(e.sourcePhrase.toLowerCase().slice(0, 12)))) score = 78;
       else {
         const tokens = p.split(/[\s,，、]+/).filter((t) => t.length >= 2);
@@ -370,12 +382,13 @@ export class PetEffectRegistry {
       same.sourcePhrase = phrase;
       return this.touch(same.id) || same;
     }
-    return this.register({
+    const created = this.register({
       name: inferred.name,
       aliases: inferred.aliases,
       recipe: inferred.recipe,
       sourcePhrase: phrase,
     });
+    return this.touch(created.id) || created;
   }
 
   /** 显式登记一条自定义配方（Bot/工具用）；可 sticky */
@@ -461,24 +474,15 @@ export class PetEffectRegistry {
       this.state.customs = this.state.customs.filter((e) => e.id !== drop.id);
       removed.push(drop.name);
     }
-    if (!silent && removed.length) this.persist();
-    else if (silent) this.persist();
+    if (removed.length) this.persist();
     return { removed };
   }
 
-  private matchPhrase(phrase: string): PetEffect | null {
-    const p = phrase.trim().toLowerCase();
-    for (const e of this.list()) {
-      if (p.includes(e.name.toLowerCase())) return e;
-      if (e.aliases.some((a) => a.length >= 2 && p.includes(a.toLowerCase()))) return e;
-    }
-    return null;
-  }
-
   private persist() {
-    // 只持久化自定义；builtin 在代码里
-    // 控制体积：最多留 maxCustom*2 历史瞬间，但 gc 后通常 ≤ maxCustom
-    writeJsonAtomic(this.file, { customs: this.state.customs.slice(0, this.o.maxCustom + 10) });
+    // 保留全部用户钉住（sticky）的特效，仅对非钉住项做上限截断，防止头插把老的钉住特效挤丢
+    const sticky = this.state.customs.filter((e) => e.sticky);
+    const nonSticky = this.state.customs.filter((e) => !e.sticky).slice(0, this.o.maxCustom + 10);
+    writeJsonAtomic(this.file, { customs: [...sticky, ...nonSticky] });
   }
 }
 

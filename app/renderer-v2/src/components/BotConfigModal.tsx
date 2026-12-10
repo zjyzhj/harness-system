@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { X, SlidersHorizontal, FolderOpen, Shield, Trash2, Crown, Check, Terminal } from "lucide-react";
+import { X, SlidersHorizontal, FolderOpen, Shield, Trash2, Crown, Check, Terminal, Cat, Wand2 } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
 
@@ -29,6 +29,7 @@ export function BotConfigModal() {
   const refreshBots = useAppStore((s) => s.refreshBots);
   const deleteBot = useAppStore((s) => s.deleteBot);
   const pushToast = useAppStore((s) => s.pushToast);
+  const setSpace = useAppStore((s) => s.setSpace);
 
   const bot = editingBotId ? bots.find((b) => b.id === editingBotId) ?? null : null;
 
@@ -45,6 +46,13 @@ export function BotConfigModal() {
   const [permMode, setPermMode] = useState<"ask" | "auto" | "always">("auto");
   const [providers, setProviders] = useState<ProviderOption[]>([]);
   const [cliOptions, setCliOptions] = useState<Array<{ id: string; label: string; bin: string; ready: boolean; installed: boolean; version?: string }>>([]);
+  const [installedPlugins, setInstalledPlugins] = useState<Array<{ id: string; name: string; enabled: boolean }>>([]);
+  const [disabledPlugins, setDisabledPlugins] = useState<string[]>([]);
+  const [availableMcps, setAvailableMcps] = useState<Array<{ id: string; name: string; tools: number }>>([]);
+  const [disabledMcpServers, setDisabledMcpServers] = useState<string[]>([]);
+  const [petEnabled, setPetEnabled] = useState(false);
+  const [skinId, setSkinId] = useState("live2d-hiyori");
+  const [skins, setSkins] = useState<Array<{ id: string; name: string; desc?: string }>>([]);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -60,13 +68,34 @@ export function BotConfigModal() {
     setAgentCli(bot.agentCli || "");
     setAgentResume(bot.agentResume || "auto");
     setIsMaster(!!bot.isMaster);
+    setPetEnabled(!!bot.petEnabled);
+    setSkinId(bot.skinId || "live2d-hiyori");
+    setDisabledPlugins(Array.isArray(bot.disabledPlugins) ? [...bot.disabledPlugins] : []);
+    setDisabledMcpServers(Array.isArray(bot.disabledMcpServers) ? [...bot.disabledMcpServers] : []);
     setConfirmDelete(false);
 
     const api = getBridge();
     if (!api) return;
     void api.providers.list().then((r) => setProviders((r as ProviderOption[]) ?? [])).catch(() => {});
     void api.codingCli?.list?.(false).then((r) => setCliOptions(r?.items ?? [])).catch(() => {});
+    void api.plugins?.snapshot?.().then((r) => {
+      setInstalledPlugins(
+        (r?.installed ?? [])
+          .filter((p: any) => p.enabled)
+          .map((p: any) => ({ id: p.id, name: p.manifest?.name || p.id, enabled: p.enabled })),
+      );
+    }).catch(() => {});
+    void (api.mcp?.serversAll?.() ?? api.mcp?.servers?.())?.then((list: any) => {
+      setAvailableMcps(
+        (Array.isArray(list) ? list : [])
+          .filter((s: any) => s.enabled !== false)
+          .map((s: any) => ({ id: s.id, name: s.name || s.id, tools: Number(s.tools ?? 0) })),
+      );
+    }).catch(() => {});
     void api.consent.mode(bot.id).then((m) => { if (m) setPermMode(m); }).catch(() => {});
+    void api.skins?.list?.().then((list: any) => {
+      if (Array.isArray(list)) setSkins(list.map((s: any) => ({ id: s.id, name: s.name, desc: s.desc })));
+    }).catch(() => {});
   }, [bot]);
 
   useEffect(() => {
@@ -98,8 +127,16 @@ export function BotConfigModal() {
         agentCli: agentCli || null,
         agentResume,
         isMaster,
+        disabledPlugins,
+        disabledMcpServers,
       });
       await api.consent.setMode(bot.id, permMode);
+      if (Boolean(bot.petEnabled) !== petEnabled) {
+        await api.bots.setPet(bot.id, petEnabled);
+      }
+      if (skinId && skinId !== (bot.skinId || "live2d-hiyori")) {
+        await api.bots.setSkin(bot.id, skinId);
+      }
       await refreshBots();
       pushToast({ tone: "success", title: `已保存「${name.trim()}」的配置` });
       setEditingBotId(null);
@@ -329,6 +366,113 @@ export function BotConfigModal() {
               placeholder="详细定义该智能体的专业职责、边界规范、输出格式与验收标准…"
               className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-[11.5px] leading-relaxed outline-none focus:border-[var(--accent)]"
             />
+          </div>
+
+          {installedPlugins.length > 0 && (
+            <div>
+              <label className="mb-1.5 block font-medium text-[var(--fg-secondary)]">
+                本智能体可用插件（点击可按角色单独开启 / 屏蔽）
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {installedPlugins.map((plg) => {
+                  const active = !disabledPlugins.includes(plg.id);
+                  return (
+                    <button
+                      key={plg.id}
+                      type="button"
+                      onClick={() =>
+                        setDisabledPlugins((prev) =>
+                          prev.includes(plg.id) ? prev.filter((x) => x !== plg.id) : [...prev, plg.id],
+                        )
+                      }
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        active
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--fg-muted)] line-through"
+                      }`}
+                    >
+                      {active && <Check className="h-3 w-3" />}
+                      {plg.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {availableMcps.length > 0 && (
+            <div>
+              <label className="mb-1.5 block font-medium text-[var(--fg-secondary)]">
+                本智能体可用 MCP 服务（按角色隔离工具与资源，省 Token 防越权）
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {availableMcps.map((srv) => {
+                  const active = !disabledMcpServers.includes(srv.id);
+                  return (
+                    <button
+                      key={srv.id}
+                      type="button"
+                      onClick={() =>
+                        setDisabledMcpServers((prev) =>
+                          prev.includes(srv.id) ? prev.filter((x) => x !== srv.id) : [...prev, srv.id],
+                        )
+                      }
+                      className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        active
+                          ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-500"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--fg-muted)] line-through"
+                      }`}
+                    >
+                      {active && <Check className="h-3 w-3" />}
+                      <span>{srv.name}</span>
+                      {srv.tools > 0 && <span className="font-mono text-[10px] opacity-75">({srv.tools})</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--fg-primary)]">
+                <input
+                  type="checkbox"
+                  checked={petEnabled}
+                  onChange={(e) => setPetEnabled(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <Cat className="h-3.5 w-3.5 text-emerald-500" />
+                <span>开启桌面宠物悬浮窗（Live2D / 动态精灵陪伴）</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingBotId(null);
+                  setSpace("capabilities", "pets");
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-1 text-[11px] font-medium text-[var(--accent)] hover:opacity-90"
+              >
+                <Wand2 className="h-3 w-3" />
+                5000+ 形象衣橱
+              </button>
+            </div>
+            {skins.length > 0 && (
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-[11px] text-[var(--fg-muted)]">当前形象：</span>
+                <select
+                  value={skinId}
+                  onChange={(e) => setSkinId(e.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                >
+                  {skins.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}{s.desc ? ` — ${s.desc}` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2.5 text-xs text-[var(--fg-secondary)]">

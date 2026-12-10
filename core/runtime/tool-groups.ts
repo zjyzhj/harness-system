@@ -54,6 +54,12 @@ export function buildToolFilter(bot: Bot, deps: RuntimeDeps): (name: string) => 
   const hasMultiBot = deps.store.listBots().length > 1 || (deps.groups?.list(bot.id).length ?? 0) > 0;
 
   return (name: string): boolean => {
+    if (deps.plugins) {
+      const ownerPlugin = deps.plugins.ownerOfTool(name);
+      if (ownerPlugin && (bot.disabledPlugins ?? []).includes(ownerPlugin)) {
+        return false;
+      }
+    }
     const g = toolGroupOf(name);
     if (g === "browser" && !hasBrowser) return false;
     if (g === "kb" && !hasKb) return false;

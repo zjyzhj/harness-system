@@ -201,6 +201,16 @@ export function TeamPlaybooksStudio() {
         }
       }
 
+      let installedPluginsCount = 0;
+      if (pkg.recommendedPlugins?.length && api.plugins?.install) {
+        for (const pid of pkg.recommendedPlugins) {
+          try {
+            const pr = await api.plugins.install(pid);
+            if (pr?.ok) installedPluginsCount++;
+          } catch { /* 单插件异常不阻塞整团部署 */ }
+        }
+      }
+
       await Promise.all([refreshBots(), refreshGroups()]);
       playSound("chime", soundEnabled);
       const summaryParts = [
@@ -208,6 +218,7 @@ export function TeamPlaybooksStudio() {
         updatedCount > 0 ? `对齐 ${updatedCount} 位编排` : null,
         syncedGroups > 0 ? `同步 ${syncedGroups} 个协同群` : null,
         createdRoutines > 0 ? `预置 ${createdRoutines} 条例行模板（默认暂停）` : null,
+        installedPluginsCount > 0 ? `配齐 ${installedPluginsCount} 款推荐插件` : null,
       ].filter(Boolean);
       pushToast({
         tone: "success",

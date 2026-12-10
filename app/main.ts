@@ -20,9 +20,15 @@ import { registerBrowserCodingIpc } from "./host/browser-coding-ipc";
 import { registerConnectIpc } from "./host/connect-ipc";
 import { registerBoardDiscoveryIpc } from "./host/board-discovery-ipc";
 import { registerExtremeIpc } from "./host/extreme-ipc";
+import { registerPluginsIpc } from "./host/plugins-ipc";
+import { McpOAuthManager } from "../core/mcp-oauth";
+import { PluginKernel } from "../core/plugin-kernel";
+import { PluginMarketplace } from "../core/plugin-marketplace";
 import { checkGithubReleaseUpdate } from "./host/updater";
 import { GroupSessionRunner, pickGroupSession, type GroupProgress, type GroupSessionHooks } from "../core/group-session";
 import { join, resolve, extname } from "node:path";
+import { tmpdir } from "node:os";
+import { execFile as execFileCb } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { writeFileSync, mkdirSync, readFileSync, existsSync, unlinkSync, statSync, openSync, readSync, closeSync, readdirSync, watch, realpathSync } from "node:fs";
 import { createUsageBook } from "./host/usage";
@@ -92,6 +98,7 @@ import {
 import { buildInbox, infoItemsFromMessages, needsCount, waitingRunItems, type InboxConsentSource } from "../core/inbox";
 import { InboxDoneStore } from "../core/inbox-done";
 import { PetSkinRegistry } from "../core/pet-skin";
+import { classifyClipboardText, isSelfAppName, profileActiveApp } from "../core/pet/desktop-context";
 import { ConsentCenter, capLabel as capLabelOf, consentDecisionChoices, consentHeadline, type ConsentDecision } from "../core/consent-center";
 import { isDisplayState, statusLabelOf } from "../core/status-dict";
 import { CodingThreadStore } from "../core/coding-thread";
@@ -757,7 +764,8 @@ const petHost: PetHost = {
     skinLabel: (botId) => {
       const b = store.getBot(botId);
       if (!b) return "默认";
-      return petSkins.get(b.skinId)?.name || b.skinId || "默认";
+      if (b.skinId && petSkins.has(b.skinId)) return petSkins.get(b.skinId).name;
+      return b.skinId || petSkins.get(undefined).name || "默认";
     },
     isShown: (botId) => isPetShown(botId),
     xp: (botId) => store.listPets().find((p) => p.botId === botId)?.xp ?? 0,
@@ -776,7 +784,7 @@ const petHost: PetHost = {
       if (!q) {
         return RECOMMENDED_PETDEX.slice(0, 12).map((r) => ({
           slug: r.slug, name: r.name, id: petdexSkinId(r.slug),
-          installed: !!petSkins.list().find((s) => s.id === petdexSkinId(r.slug)),
+          installed: petSkins.has(petdexSkinId(r.slug)),
         }));
       }
       const pets = await fetchPetdexManifest(join(assetsDir, "skins"));
@@ -784,7 +792,7 @@ const petHost: PetHost = {
         slug: p.slug,
         name: RECOMMENDED_PETDEX.find((r) => r.slug === p.slug)?.name || p.displayName,
         id: petdexSkinId(p.slug),
-        installed: !!petSkins.list().find((s) => s.id === petdexSkinId(p.slug)),
+        installed: petSkins.has(petdexSkinId(p.slug)),
       }));
     },
     installCatalog: async (slug, opts) => {
@@ -802,7 +810,7 @@ const petHost: PetHost = {
         if (!entry) return { ok: false as const, error: `petdex 上找不到「${slug}」（需能访问 petdex.dev）` };
         const id = petdexSkinId(entry.slug);
         const label = opts?.name || RECOMMENDED_PETDEX.find((r) => r.slug === entry!.slug)?.name || entry.displayName;
-        if (!petSkins.list().find((s) => s.id === id)) {
+        if (!petSkins.has(id)) {
           const skin = await installPetdex(entry, assetsDir, label);
           petSkins.register(skin);
         }
@@ -819,7 +827,8 @@ const petHost: PetHost = {
       }
     },
     maySpawn: () => readPetPrefs().agentMaySpawn,
-    mayVisit: () => readPetPrefs().petVisit,
+    mayVisit: (botId) => readPetPrefs(botId).petVisit,
+    registerBot: (nb) => { bus.register(nb.id, defaultHandler); },
     act: (botId, action, holdSec) => {
       const allowed = new Set(["idle", "walk", "jump", "sleep", "celebrate", "work", "think"]);
       const a = String(action || "").toLowerCase();
@@ -830,10 +839,22 @@ const petHost: PetHost = {
       pushPetEvent(botId, { type: "action", action: plan.action, hold: plan.holdSec, motion: plan });
       return { ok: true as const, action: plan.action };
     },
+    move: (botId, args) => {
+      if (!store.getBot(botId)) return { ok: false as const, error: "bot 不存在" };
+      if (args.roam) {
+        return setPetRoam(botId, args.roam, args.durationSec);
+      }
+      if (args.to) {
+        return movePetWindow(botId, args.to as import("../core/pet-script").PetMoveTarget, {
+          distancePx: args.distancePx,
+        });
+      }
+      return { ok: false as const, error: "需要 to 或 roam 参数" };
+    },
     mind: (botId) => {
       const mind = loadPetMindFor(botId);
       if (!mind) return { ok: false as const, error: "bot 不存在" };
-      return { ok: true as const, mind, prompt: formatMindForPrompt(mind) };
+      return { ok: true as const, mind, prompt: formatMindForPrompt(mind, { peers: listPetPeersOf(botId) }) };
     },
     activity: (botId, limit) => listPetActivity(home, { botId: botId || undefined, limit: limit ?? 20 }),
     playScript: (botId, beats) => {
@@ -899,7 +920,7 @@ const petHost: PetHost = {
       };
     },
     visit: async (fromId, toId) => {
-      if (!readPetPrefs().petVisit) return { ok: false as const, error: "用户已关闭「多宠互访」" };
+      if (!readPetPrefs(fromId).petVisit) return { ok: false as const, error: "用户已关闭「多宠互访」" };
       const rec = await runPetVisit(fromId, toId, true);
       if (!rec) return { ok: false as const, error: "现在去不了（对方未出台或太频繁）" };
       return { ok: true as const, line: rec.lineFrom };
@@ -972,12 +993,15 @@ const petHost: PetHost = {
       }));
     },
     evolveDecide: (botId, action, id) => {
-      if (id && !petEvolve.listPending(botId).some((x) => x.id === id)) {
-        return { ok: false as const, error: "没有这条待确认提议（或已处理）" };
+      const q = id ? String(id).trim() : "";
+      if (q) {
+        const hit = petEvolve.listPending(botId).find((x) => x.id === q || (q.length >= 6 && x.id.startsWith(q)));
+        if (!hit) return { ok: false as const, error: "没有这条待确认提议（或已处理）" };
+        const p = action === "accept" ? petEvolve.accept(hit.id) : petEvolve.reject(hit.id);
+        if (!p) return { ok: false as const, error: "没有待确认的进化提议" };
+        return { ok: true as const, title: p.title, status: p.status };
       }
-      const p = id
-        ? (action === "accept" ? petEvolve.accept(id) : petEvolve.reject(id))
-        : (action === "accept" ? petEvolve.acceptLatest(botId) : petEvolve.rejectLatest(botId));
+      const p = action === "accept" ? petEvolve.acceptLatest(botId) : petEvolve.rejectLatest(botId);
       if (!p) return { ok: false as const, error: "没有待确认的进化提议" };
       return { ok: true as const, title: p.title, status: p.status };
     },
@@ -1151,6 +1175,42 @@ attachPetEntertainment(runtime, {
   },
 });
 
+// G21：Cordis 式可逆插件微内核 + 四源联邦插件市场
+const pluginKernel = new PluginKernel({
+  homeDir: home,
+  distDir: DIST_DIR,
+  toolRegistry: runtime.toolRegistry(),
+  skillRegistry: skills,
+  secrets,
+  governor: budgetGovernor,
+  audit,
+  getActiveWorkspace: (botId) => {
+    const b = botId ? store.getBot(botId) : null;
+    return b?.agentCwd || workspace;
+  },
+  llmComplete: async ({ system: sys, user }) => {
+    const picked = budgetGovernor.routeProvider("chat", providers.list()).provider ?? providers.getDefault();
+    if (!picked) throw new Error("尚未配置可用模型供应商");
+    const r = await providers.complete(picked, { system: sys, user, signal: AbortSignal.timeout(45_000) });
+    return r.text;
+  },
+  emitPipelineEvent: async (eventKey, payload) => {
+    if (!eventPipelinesRef) return { triggered: 0 };
+    return eventPipelinesRef.emitPluginEvent(eventKey, payload);
+  },
+  onChanged: () => sendUi("app:changed", "plugins"),
+  onUiEvent: (ev) => sendUi("plugins:ui-event", ev),
+  onOpenStagePanel: (ev) => sendUi("plugins:open-panel", ev),
+});
+const pluginMarketplace = new PluginMarketplace({
+  homeDir: home,
+  kernel: pluginKernel,
+});
+runtime.attachPluginSystem(pluginKernel, pluginMarketplace);
+void pluginKernel.bootAll([workspace]).catch((err) => {
+  console.warn("[plugins] bootAll error:", err);
+});
+
 
 ipcMain.handle("usage:summary", () => usage.summary());
 ipcMain.handle("embedding:get", () => semantic.getConfig());
@@ -1240,7 +1300,19 @@ const flushConsentNotes = (sid: string) => {
     last = store.addMessage({ sessionId: sid, from: "system", to: "user", role: "assistant", content, kind: "event", createdAt: Date.now() });
   }
 };
-const sendUi = (channel: string, payload: unknown) => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(channel, payload); };
+const sendUi = (channel: string, payload: unknown) => {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(channel, payload);
+  // 同步把工具授权请求/结算与主题变更广播到对应桌面宠物窗口，支持桌宠气泡内一键拍板
+  if (channel === "consent:request" || channel === "consent:resolved" || channel === "theme:changed" || channel === "app:changed") {
+    for (const [bid, w] of petWins.entries()) {
+      if (!w || w.isDestroyed()) continue;
+      if (channel === "consent:request" && payload && typeof payload === "object" && "botId" in payload && (payload as { botId?: string }).botId !== bid) {
+        continue;
+      }
+      w.webContents.send(channel, payload);
+    }
+  }
+};
 ipcMain.handle("consent:respond", async (_e, id: string, decision: ConsentDecision, meta?: { viaVoice?: boolean }) => {
   const risk = pendingConsentRisk.get(id);
   // 主进程强制生物审批卡口：任何高风险授权（不限于某一个前端按钮，含总控/快问条/外部调用）在开启 Touch ID 策略时必须先通过本机指纹校验
@@ -1509,6 +1581,81 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
     const parentActive = parentSessionId ?? activeSession.get(from.id);
     if (parentActive) activeSession.set(to.id, parentActive);
     trail(sentNote, "sent");
+    // 多宠桌面具身协同：主控派活给子 Bot 时，若双方都可见则真的小跑过去交接再走回原位
+    const fromPetWin = isPetShown(from.id) ? petWins.get(from.id) : null;
+    const toPetWin = isPetShown(to.id) ? petWins.get(to.id) : null;
+    if (fromPetWin && toPetWin && !fromPetWin.isDestroyed() && !toPetWin.isDestroyed()) {
+      const [fx, fy] = fromPetWin.getPosition();
+      const [tx, ty] = toPetWin.getPosition();
+      const savedFrom = store.listPets().find((p) => p.botId === from.id);
+      const homeX = savedFrom ? savedFrom.x : fx;
+      const homeY = savedFrom ? savedFrom.y : fy;
+      const midX = Math.round(fx + (tx - fx) * 0.58);
+      const midY = Math.round(fy + (ty - fy) * 0.42);
+      const dirGo: "left" | "right" = midX >= fx ? "right" : "left";
+      pushPetEvent(from.id, { type: "edge-peek", edge: "none" });
+      pushPetEvent(from.id, { type: "action", action: "walk", hold: 1.0, dir: dirGo, moving: true });
+      animatePetWindow(from.id, midX, midY, 680, {
+        arcLiftPx: 10,
+        onDone: () => {
+          pushPetEvent(from.id, {
+            type: "b2b-handoff",
+            role: "sender",
+            peerId: to.id,
+            peerName: to.name,
+            title: `派活 → ${to.name}`,
+            text: `交给 ${to.name}：${message.replace(/\s+/g, " ").slice(0, 48)}`,
+            action: "celebrate",
+            hold: 2,
+          });
+          pushPetEvent(to.id, {
+            type: "b2b-handoff",
+            role: "receiver",
+            peerId: from.id,
+            peerName: from.name,
+            title: `${from.name} 委派`,
+            text: `收到 ${from.name} 的任务，立即开工！`,
+            action: "work",
+            hold: 4,
+          });
+          setTimeout(() => {
+            if (fromPetWin.isDestroyed()) return;
+            const [cx] = fromPetWin.getPosition();
+            const dirBack: "left" | "right" = homeX >= cx ? "right" : "left";
+            pushPetEvent(from.id, { type: "action", action: "walk", hold: 1.0, dir: dirBack, moving: true });
+            animatePetWindow(from.id, homeX, homeY, 720, {
+              arcLiftPx: 8,
+              onDone: () => pushPetEvent(from.id, { type: "action", action: "idle", hold: 0, moving: false }),
+            });
+          }, 1500);
+        },
+      });
+    } else {
+      if (isPetShown(from.id)) {
+        pushPetEvent(from.id, {
+          type: "b2b-handoff",
+          role: "sender",
+          peerId: to.id,
+          peerName: to.name,
+          title: `派活 → ${to.name}`,
+          text: `交给 ${to.name}：${message.replace(/\s+/g, " ").slice(0, 48)}`,
+          action: "celebrate",
+          hold: 2,
+        });
+      }
+      if (isPetShown(to.id)) {
+        pushPetEvent(to.id, {
+          type: "b2b-handoff",
+          role: "receiver",
+          peerId: from.id,
+          peerName: from.name,
+          title: `${from.name} 委派`,
+          text: `收到 ${from.name} 的任务，立即开工！`,
+          action: "work",
+          hold: 4,
+        });
+      }
+    }
     const t0 = Date.now();
     // M4 非破坏性委派隔离：子 Bot 持有独立 AbortController，父会话纠偏/软停绝不误杀进行中的子任务
     const childIso = delegationHub.register({
@@ -1608,12 +1755,12 @@ function isPetShown(botId: string): boolean {
 }
 
 /** 持久化 PetState.visible，并与窗口 show/hide 对齐 */
-function persistPetVisible(botId: string, visible: boolean, pos?: { x: number; y: number; displayId?: number }) {
+function persistPetVisible(botId: string, visible: boolean, pos?: { x: number; y: number; displayId?: number; anchor?: "bottom" | "top" }) {
   const cur = store.listPets().find((p) => p.botId === botId) || { botId, x: 0, y: 0, visible: true };
   store.savePet({
     ...cur,
     visible,
-    ...(pos ? { x: pos.x, y: pos.y, displayId: pos.displayId ?? cur.displayId } : {}),
+    ...(pos ? { x: pos.x, y: pos.y, displayId: pos.displayId ?? cur.displayId, anchor: pos.anchor ?? petAnchors.get(botId) ?? cur.anchor } : {}),
   });
 }
 
@@ -1632,14 +1779,34 @@ function hidePetWindow(botId?: string) {
 }
 
 function showPetWindow(botId?: string) {
-  const targets = botId
+  let targets = botId
     ? [botId].filter((id) => store.getBot(id)?.petEnabled)
     : store.listBots().filter((b) => b.petEnabled).map((b) => b.id);
+  // 若用户从菜单栏点「宠物：全部显示」但尚无任何 Bot 开启桌宠，自动唤醒主控（或首个）Bot，拒绝无响应死按钮
+  if (!botId && targets.length === 0) {
+    const fallback = store.listBots().find((b) => b.isMaster) ?? store.listBots()[0];
+    if (fallback) {
+      store.saveBot({ ...fallback, petEnabled: true });
+      sendUi("app:changed", "bots");
+      targets = [fallback.id];
+    }
+  }
   for (const id of targets) {
+    const t = petSnoozeTimers.get(id);
+    if (t) { clearTimeout(t); petSnoozeTimers.delete(id); }
     createPetWindow(id, { forceShow: true });
     persistPetVisible(id, true);
   }
+  if (!botId) {
+    const tAll = petSnoozeTimers.get("__all__");
+    if (tAll) { clearTimeout(tAll); petSnoozeTimers.delete("__all__"); }
+  }
   updateTrayIcon();
+  try { refreshTray(); } catch { /* ignore */ }
+}
+
+function listPetPeersOf(botId: string): Array<{ id: string; name: string }> {
+  return store.listBots().filter((b) => b.id !== botId).map((b) => ({ id: b.id, name: b.name }));
 }
 
 function applyBotSkin(botId: string, skinId: string, label?: string) {
@@ -1712,7 +1879,7 @@ const companion = new CompanionEngine(home, {
   },
   isShown: (id) => isPetShown(id),
   work: async (bot) => {
-    if (statuses.get(bot.id)?.state === "running") return null;
+    if (statuses.get(bot.id)?.state === "running" || statuses.get(bot.id)?.state === "waiting") return null;
     const sid = `s-pet-idle-${bot.id}`;
     const signals = collectSignals({
       sessions: store.listSessions(bot.id),
@@ -1724,7 +1891,8 @@ const companion = new CompanionEngine(home, {
     }).slice(0, 5);
     const fact = signals.map((s) => s.fact).join("；") || "最近没有明显未完成事项";
     const mind = loadPetMindFor(bot.id);
-    statuses.set(bot.id, { botId: bot.id, state: "running", lastRunAt: Date.now(), currentTask: "空闲小事" });
+    // 严格遵守 G7 娱乐侧车边界：不把全局 bot status 标成 running，避免误杀并发真实任务或授权等待态
+    pushPetEvent(bot.id, { type: "action", action: "think", hold: 4 });
     try {
       const provider = providers.get(bot.providerId) || providers.getDefault();
       let text = "";
@@ -1733,7 +1901,7 @@ const companion = new CompanionEngine(home, {
         const r = await providers.complete(provider, {
           model: providers.get(bot.providerId) ? bot.model : undefined,
           system: `${bot.systemPrompt || `你是 ${bot.name}`}\n你是桌宠，空闲时做一件只读观察并汇报。禁止假装已执行操作/改文件。要具体、有用，引用心智里的记忆或信号，不超过 80 字。`,
-          user: `${mind ? formatMindForPrompt(mind) + "\n\n" : ""}未完成信号：${fact}\n给一句真正有用的观察或下一步提议。`,
+          user: `${mind ? formatMindForPrompt(mind, { peers: listPetPeersOf(bot.id) }) + "\n\n" : ""}未完成信号：${fact}\n给一句真正有用的观察或下一步提议。`,
           signal: AbortSignal.timeout(30_000),
         });
         text = (r.text || "").replace(/```[\s\S]*?```/g, "").replace(/\s+/g, " ").trim().slice(0, 160);
@@ -1746,6 +1914,7 @@ const companion = new CompanionEngine(home, {
         notePetDecision(home, { botId: bot.id, kind: "idleWork", via: "system", note: "无信号可汇报", blocked: true });
         return null;
       }
+      store.ensureSession(sid, bot.id, "桌宠空闲观察");
       store.addMessage({
         sessionId: sid, from: bot.id, to: "user", role: "assistant",
         content: [{ type: "text", text }], kind: "chat", createdAt: Date.now(),
@@ -1757,13 +1926,11 @@ const companion = new CompanionEngine(home, {
       console.error("[companion.work]", e);
       notePetDecision(home, { botId: bot.id, kind: "idleWork", via: "system", note: String(e).slice(0, 80), blocked: true });
       return null;
-    } finally {
-      statuses.set(bot.id, { botId: bot.id, state: "idle", lastRunAt: Date.now() });
     }
   },
   appear: async (bot) => {
-    if (statuses.get(bot.id)?.state === "running") return null;
-    statuses.set(bot.id, { botId: bot.id, state: "running", lastRunAt: Date.now(), currentTask: "自动换装" });
+    if (statuses.get(bot.id)?.state === "running" || statuses.get(bot.id)?.state === "waiting") return null;
+    pushPetEvent(bot.id, { type: "action", action: "think", hold: 3 });
     try {
       const msgs = store.listSessions(bot.id)
         .filter((s) => /^s-/.test(s.id))
@@ -1778,7 +1945,7 @@ const companion = new CompanionEngine(home, {
         .map((p) => ({
           slug: p.slug,
           name: RECOMMENDED_PETDEX.find((r) => r.slug === p.slug)?.name || p.displayName,
-          installed: !!petSkins.list().find((s) => s.id === petdexSkinId(p.slug)),
+          installed: petSkins.has(petdexSkinId(p.slug)),
         }));
       const candidates = [...local, ...searched].filter((c, i, arr) => arr.findIndex((x) => x.slug === c.slug) === i).slice(0, 16);
       if (!candidates.length) return null;
@@ -1793,7 +1960,7 @@ const companion = new CompanionEngine(home, {
           const r = await providers.complete(provider, {
             model: providers.get(bot.providerId) ? bot.model : undefined,
             system: `你是桌宠 ${bot.name}。根据心智与近期话题从候选里选一个形象。只输出 JSON：{"slug":"...","name":"...","why":"≤40字"}。必须选候选里有的 slug；对不上就选最不突兀的。`,
-            user: `${mind ? formatMindForPrompt(mind) + "\n\n" : ""}近期话题：${hint || "（无）"}\n候选：\n${candidates.map((c) => `- ${c.slug}｜${c.name}`).join("\n")}`,
+            user: `${mind ? formatMindForPrompt(mind, { peers: listPetPeersOf(bot.id) }) + "\n\n" : ""}近期话题：${hint || "（无）"}\n候选：\n${candidates.map((c) => `- ${c.slug}｜${c.name}`).join("\n")}`,
             signal: AbortSignal.timeout(20_000),
           });
           const m = (r.text || "").match(/\{[\s\S]*\}/);
@@ -1809,7 +1976,7 @@ const companion = new CompanionEngine(home, {
 
       let skinId = pick.slug;
       let label = pick.name;
-      if (!petSkins.get(skinId)) {
+      if (!petSkins.has(skinId)) {
         const entry = pets.find((p) => p.slug === pick.slug) || searchPetdex(pets, pick.slug, 1)[0];
         if (!entry) {
           notePetDecision(home, { botId: bot.id, kind: "autoAppearance", via, note: "候选无法安装", blocked: true });
@@ -1817,7 +1984,7 @@ const companion = new CompanionEngine(home, {
         }
         skinId = petdexSkinId(entry.slug);
         label = RECOMMENDED_PETDEX.find((r) => r.slug === entry.slug)?.name || entry.displayName;
-        if (!petSkins.get(skinId)) {
+        if (!petSkins.has(skinId)) {
           const skin = await installPetdex(entry, assetsDir, label);
           petSkins.register(skin);
         }
@@ -1835,12 +2002,10 @@ const companion = new CompanionEngine(home, {
     } catch (e) {
       console.error("[companion.appear]", e);
       return null;
-    } finally {
-      statuses.set(bot.id, { botId: bot.id, state: "idle", lastRunAt: Date.now() });
     }
   },
   chat: async (bot) => {
-    if (statuses.get(bot.id)?.state === "running") return null;
+    if (statuses.get(bot.id)?.state === "running" || statuses.get(bot.id)?.state === "waiting") return null;
     const provider = providers.get(bot.providerId) || providers.getDefault();
     if (!provider) return null;
     const mind = loadPetMindFor(bot.id);
@@ -1850,7 +2015,7 @@ const companion = new CompanionEngine(home, {
       const r = await providers.complete(provider, {
         model: providers.get(bot.providerId) ? bot.model : undefined,
         system: `${bot.systemPrompt || `你是 ${bot.name}`}\n你是桌宠，空闲时主动说一句。要像记得对方的事：优先引用心智里的记忆或最近用户话；不要命令式、不编造刚做完的事，不超过 60 字。`,
-        user: `${mind ? formatMindForPrompt(mind) + "\n\n" : ""}现在是${slot}。说一句自然、有记忆感的搭话。`,
+        user: `${mind ? formatMindForPrompt(mind, { peers: listPetPeersOf(bot.id) }) + "\n\n" : ""}现在是${slot}。说一句自然、有记忆感的搭话。`,
         signal: AbortSignal.timeout(20_000),
       });
       const text = (r.text || "").replace(/```[\s\S]*?```/g, "").replace(/\s+/g, " ").trim().slice(0, 120);
@@ -1876,11 +2041,12 @@ const companion = new CompanionEngine(home, {
     } catch (e) {
       console.error("[companion.persist]", e);
     }
-    // 显著句沉淀进记忆，下次搭话/互访能引用
+    // 显著句沉淀进记忆（去重防重复写），下次搭话/互访能引用
     const fact = extractCompanionFact(line.text);
     if (fact) {
       try {
-        memory.add(botId, { kind: "fact", content: fact, source: `pet-${line.kind || "chat"}` });
+        const exists = memory.list(botId).some((m) => m.content === fact);
+        if (!exists) memory.add(botId, { kind: "fact", content: fact, source: `pet-${line.kind || "chat"}` });
       } catch { /* ignore */ }
     }
     const title = line.title || (line.kind === "work" ? "空闲小事" : line.kind === "appear" ? "自动换装" : bot?.name || "陪伴");
@@ -1898,9 +2064,9 @@ const companion = new CompanionEngine(home, {
 });
 const petVisit = new PetVisitEngine(home, {
   bots: () => store.listBots(),
-  enabled: () => readPetPrefs().petVisit,
+  enabled: (botId) => readPetPrefs(botId).petVisit,
   isShown: (id) => isPetShown(id),
-  isBusy: (id) => statuses.get(id)?.state === "running",
+  isBusy: (id) => statuses.get(id)?.state === "running" || statuses.get(id)?.state === "waiting",
   inventLines: async (from, to) => {
     const provider = providers.get(from.providerId) || providers.get(to.providerId) || providers.getDefault();
     if (!provider) return null;
@@ -1911,7 +2077,7 @@ const petVisit = new PetVisitEngine(home, {
       const r = await providers.complete(provider, {
         model: undefined,
         system: "两个桌宠见面打招呼。只输出 JSON：{\"from\":\"访客说的一句≤40字\",\"to\":\"主人回应≤40字\"}。要贴合人设与关系温度，口语有趣，可点到共同记忆，不要解释。",
-        user: `关系温度：${warm}\n访客心智：\n${fromMind ? formatMindForPrompt(fromMind) : from.name}\n\n主人心智：\n${toMind ? formatMindForPrompt(toMind) : to.name}`,
+        user: `关系温度：${warm}\n访客心智：\n${fromMind ? formatMindForPrompt(fromMind, { peers: listPetPeersOf(from.id) }) : from.name}\n\n主人心智：\n${toMind ? formatMindForPrompt(toMind, { peers: listPetPeersOf(to.id) }) : to.name}`,
         signal: AbortSignal.timeout(15_000),
       });
       const lines = parseVisitLines(r.text || "");
@@ -1990,7 +2156,434 @@ async function resolveAndPlayFx(botId: string, phrase: string) {
   return { effect, mode, message: fxUserMessage(mode, effect.name) };
 }
 
-/** 把已记录的互访演出来：访客走过去 → 双方庆祝对白 → 走回家 */
+/** 程序化移动锁与平滑插值动画表：防止串门/重力回弹触发 win.on('moved') 覆写用户落盘的原位 homePos */
+const programmaticMoveBots = new Set<string>();
+const activePetTweens = new Map<string, { cancel: () => void }>();
+const activeVisitTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+
+function cancelPetTween(botId: string) {
+  const tw = activePetTweens.get(botId);
+  if (tw) {
+    tw.cancel();
+    activePetTweens.delete(botId);
+  }
+  const timers = activeVisitTimers.get(botId);
+  if (timers) {
+    for (const t of timers) clearTimeout(t);
+    activeVisitTimers.delete(botId);
+  }
+}
+
+function setPetPosProgrammatic(botId: string, win: BrowserWindow, x: number, y: number) {
+  if (win.isDestroyed()) return;
+  programmaticMoveBots.add(botId);
+  try {
+    win.setPosition(Math.round(x), Math.round(y));
+  } finally {
+    setTimeout(() => programmaticMoveBots.delete(botId), 40);
+  }
+}
+
+/** 60fps 贝塞尔平滑移动桌宠窗口；若中途用户手动拖拽则自动取消 */
+function animatePetWindow(
+  botId: string,
+  toX: number,
+  toY: number,
+  durationMs: number,
+  opts?: { arcLiftPx?: number; onDone?: () => void },
+) {
+  const win = petWins.get(botId);
+  if (!win || win.isDestroyed()) return;
+  const prev = activePetTweens.get(botId);
+  if (prev) prev.cancel();
+  const [fromX, fromY] = win.getPosition();
+  const t0 = Date.now();
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (stopped || win.isDestroyed()) {
+      clearInterval(timer);
+      activePetTweens.delete(botId);
+      return;
+    }
+    const u = Math.min(1, (Date.now() - t0) / Math.max(16, durationMs));
+    // easeInOutCubic
+    const ease = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+    const arc = opts?.arcLiftPx ? -Math.sin(u * Math.PI) * opts.arcLiftPx : 0;
+    const cx = fromX + (toX - fromX) * ease;
+    const cy = fromY + (toY - fromY) * ease + arc;
+    setPetPosProgrammatic(botId, win, cx, cy);
+    if (u >= 1) {
+      clearInterval(timer);
+      activePetTweens.delete(botId);
+      opts?.onDone?.();
+    }
+  }, 16);
+  activePetTweens.set(botId, {
+    cancel: () => {
+      stopped = true;
+      clearInterval(timer);
+    },
+  });
+}
+
+// ---- 真实桌面行走、自主巡逻漫游、追鼠标逗宠与全屏视频/游戏自动避让 ----
+const roamingPets = new Map<string, ReturnType<typeof setTimeout>>();
+const followCursorPets = new Map<string, { timer: ReturnType<typeof setInterval>; endAt: number }>();
+const petAnchors = new Map<string, "bottom" | "top">();
+const petHeights = new Map<string, number>();
+let fullscreenDodgeEnabled = true;
+let fullscreenDodgedNow = false;
+
+function getPetAnchor(botId: string): "bottom" | "top" {
+  return petAnchors.get(botId) === "top" ? "top" : "bottom";
+}
+
+function petFlipDelta(botId: string, winH: number): number {
+  const petH = Math.min(420, Math.max(120, petHeights.get(botId) ?? 268));
+  return Math.max(120, Math.round(winH - petH - 10));
+}
+
+function applyPetAnchor(botId: string, anchor: "bottom" | "top") {
+  if (petAnchors.get(botId) === anchor) return;
+  petAnchors.set(botId, anchor);
+  pushPetEvent(botId, { type: "anchor", anchor });
+}
+
+function stopPetFollow(botId: string) {
+  const f = followCursorPets.get(botId);
+  if (f) {
+    clearInterval(f.timer);
+    followCursorPets.delete(botId);
+  }
+}
+
+function stopPetRoam(botId: string) {
+  const t = roamingPets.get(botId);
+  if (t) {
+    clearTimeout(t);
+    roamingPets.delete(botId);
+  }
+}
+
+function movePetWindow(
+  botId: string,
+  to: import("../core/pet-script").PetMoveTarget,
+  opts?: { distancePx?: number; durationMs?: number; persist?: boolean; onDone?: () => void },
+): { ok: true; message: string; durationMs: number } | { ok: false; error: string } {
+  let win = petWins.get(botId);
+  if (!win || win.isDestroyed()) {
+    const bot = store.getBot(botId);
+    if (!bot?.petEnabled) return { ok: false, error: "该桌宠未上台" };
+    createPetWindow(botId, { forceShow: true });
+    win = petWins.get(botId);
+  }
+  if (!win || win.isDestroyed()) return { ok: false, error: "桌宠窗口未就绪" };
+  if (!win.isVisible()) win.show();
+  stopPetFollow(botId);
+
+  let [wx, wy] = win.getPosition();
+  const [ww, wh] = win.getSize();
+  const disp = screen.getDisplayNearestPoint({ x: wx + ww / 2, y: wy + wh / 2 });
+  const wa = disp.workArea;
+  const maxX = Math.max(wa.x, wa.x + wa.width - ww);
+  const maxBottomWinY = Math.max(wa.y, wa.y + wa.height - wh);
+  const petH = Math.min(420, Math.max(120, petHeights.get(botId) ?? 268));
+  const maxTopWinY = Math.max(wa.y, wa.y + wa.height - petH - 10);
+  const flipDelta = petFlipDelta(botId, wh);
+  const clampX = (x: number) => Math.round(Math.min(Math.max(x, wa.x), maxX));
+  const ensureAnchor = (want: "bottom" | "top") => {
+    const cur = getPetAnchor(botId);
+    if (cur === want) return;
+    applyPetAnchor(botId, want);
+    wy = want === "top" ? Math.round(wy + flipDelta) : Math.round(wy - flipDelta);
+    setPetPosProgrammatic(botId, win!, wx, wy);
+  };
+  const clampY = (y: number) => {
+    const cur = getPetAnchor(botId);
+    return Math.round(Math.min(Math.max(y, wa.y), cur === "top" ? maxTopWinY : maxBottomWinY));
+  };
+  const step = Math.min(800, Math.max(60, Math.round(opts?.distancePx ?? 240)));
+
+  let tx = wx;
+  let ty = wy;
+  let edgeAfter: "left" | "right" | "none" = "none";
+  let label = "走过去";
+
+  switch (to) {
+    case "left":
+      tx = clampX(wx - step);
+      label = "往左走了一段";
+      break;
+    case "right":
+      tx = clampX(wx + step);
+      label = "往右走了一段";
+      break;
+    case "up":
+      if (getPetAnchor(botId) === "bottom" && wy - step < wa.y) ensureAnchor("top");
+      ty = clampY(wy - step);
+      label = "往上挪了一点";
+      break;
+    case "down":
+      if (getPetAnchor(botId) === "top" && wy + step >= wa.y + flipDelta + 24) ensureAnchor("bottom");
+      ty = clampY(wy + step);
+      label = "往下挪了一点";
+      break;
+    case "top-left":
+      ensureAnchor("top");
+      tx = clampX(wa.x + 12);
+      ty = wa.y + 6;
+      label = "走到左上角";
+      break;
+    case "top-right":
+      ensureAnchor("top");
+      tx = clampX(maxX - 12);
+      ty = wa.y + 6;
+      label = "走到右上角";
+      break;
+    case "bottom-left":
+      ensureAnchor("bottom");
+      tx = clampX(wa.x + 12);
+      ty = clampY(maxBottomWinY - 8);
+      label = "走到左下角";
+      break;
+    case "bottom-right":
+      ensureAnchor("bottom");
+      tx = clampX(maxX - 12);
+      ty = clampY(maxBottomWinY - 8);
+      label = "走到右下角";
+      break;
+    case "center":
+      tx = clampX(wa.x + (wa.width - ww) / 2);
+      ty = clampY(getPetAnchor(botId) === "top" ? wa.y + (wa.height - petH) / 2 : wa.y + (wa.height - wh) / 2);
+      label = "来到屏幕正中";
+      break;
+    case "edge-left":
+      tx = wa.x;
+      ty = clampY(wy);
+      edgeAfter = "left";
+      label = "靠左边探头";
+      break;
+    case "edge-right":
+      tx = maxX;
+      ty = clampY(wy);
+      edgeAfter = "right";
+      label = "靠右边探头";
+      break;
+    case "cursor": {
+      const c = screen.getCursorScreenPoint();
+      const cDisp = screen.getDisplayNearestPoint(c);
+      const cWa = cDisp.workArea;
+      const cMaxX = Math.max(cWa.x, cWa.x + cWa.width - ww);
+      const wantTop = c.y < cWa.y + flipDelta + 40;
+      ensureAnchor(wantTop ? "top" : "bottom");
+      const offsetX = c.x > cWa.x + cWa.width / 2 ? -Math.round(ww * 0.72) : Math.round(ww * 0.12);
+      tx = Math.round(Math.min(Math.max(c.x + offsetX, cWa.x), cMaxX));
+      if (wantTop) {
+        ty = Math.round(Math.min(Math.max(c.y - Math.round(petH / 2), cWa.y), cWa.y + cWa.height - petH - 10));
+      } else {
+        ty = Math.round(Math.min(Math.max(c.y - wh + 140, cWa.y), cWa.y + cWa.height - wh));
+      }
+      label = "小跑到你鼠标旁";
+      break;
+    }
+    case "home": {
+      const saved = store.listPets().find((p) => p.botId === botId);
+      ensureAnchor(saved?.anchor === "top" ? "top" : "bottom");
+      tx = clampX(saved?.x ?? maxX - 16);
+      ty = clampY(saved?.y ?? maxBottomWinY - 12);
+      label = "走回原位";
+      break;
+    }
+    case "stroll":
+    default: {
+      const roomLeft = wx - wa.x;
+      const roomRight = maxX - wx;
+      const goRight = roomRight > roomLeft + 80 ? true : roomLeft > roomRight + 80 ? false : Math.random() < 0.5;
+      const delta = 220 + Math.round(Math.random() * 200);
+      tx = clampX(wx + (goRight ? delta : -delta));
+      ty = clampY(wy + Math.round((Math.random() - 0.5) * 32));
+      label = "溜达了一小圈";
+      break;
+    }
+  }
+
+  const dist = Math.hypot(tx - wx, ty - wy);
+  const durationMs = opts?.durationMs ?? Math.min(2200, Math.max(520, Math.round(dist * 2.1)));
+  const dir: "left" | "right" = tx >= wx ? "right" : "left";
+  pushPetEvent(botId, { type: "edge-peek", edge: "none" });
+  pushPetEvent(botId, {
+    type: "action",
+    action: "walk",
+    hold: Math.max(0.8, durationMs / 1000 + 0.2),
+    dir,
+    moving: true,
+  });
+
+  animatePetWindow(botId, tx, ty, durationMs, {
+    arcLiftPx: dist > 120 ? 8 : 4,
+    onDone: () => {
+      pushPetEvent(botId, { type: "action", action: "idle", hold: 0, moving: false });
+      pushPetEvent(botId, { type: "edge-peek", edge: edgeAfter });
+      if (opts?.persist !== false && !win!.isDestroyed()) {
+        const [fx, fy] = win!.getPosition();
+        persistPetVisible(botId, true, { x: fx, y: fy, displayId: screen.getDisplayNearestPoint({ x: fx, y: fy }).id });
+      }
+      opts?.onDone?.();
+    },
+  });
+  return { ok: true, message: `已${label}～`, durationMs };
+}
+
+function scheduleNextRoamStep(botId: string) {
+  stopPetRoam(botId);
+  const delay = 8500 + Math.round(Math.random() * 6500);
+  const timer = setTimeout(() => {
+    if (!roamingPets.has(botId)) return;
+    const win = petWins.get(botId);
+    if (!win || win.isDestroyed() || !win.isVisible()) {
+      roamingPets.delete(botId);
+      return;
+    }
+    const draggingThis = petDrags.has(win.id);
+    if (!draggingThis && !activePetTweens.has(botId) && !fullscreenDodgedNow) {
+      const roll = Math.random();
+      if (roll < 0.72) {
+        movePetWindow(botId, "stroll", { persist: false });
+      } else if (roll < 0.88) {
+        pushPetEvent(botId, { type: "action", action: "jump", hold: 1.5 });
+      } else {
+        pushPetEvent(botId, { type: "action", action: "celebrate", hold: 2 });
+      }
+    }
+    if (roamingPets.has(botId)) scheduleNextRoamStep(botId);
+  }, delay);
+  timer.unref?.();
+  roamingPets.set(botId, timer);
+}
+
+function setPetRoam(
+  botId: string,
+  mode: "on" | "off" | "follow-cursor",
+  durationSec = 12,
+): { ok: true; message: string; roaming: boolean } | { ok: false; error: string } {
+  const win = petWins.get(botId);
+  if (!win || win.isDestroyed()) return { ok: false, error: "桌宠窗口未打开" };
+  if (mode === "off") {
+    stopPetRoam(botId);
+    stopPetFollow(botId);
+    cancelPetTween(botId);
+    pushPetEvent(botId, { type: "action", action: "idle", hold: 0, moving: false });
+    pushPetEvent(botId, { type: "roam-state", roaming: false });
+    return { ok: true, message: "已停下漫游，乖乖待在原地～", roaming: false };
+  }
+  if (mode === "follow-cursor") {
+    stopPetRoam(botId);
+    stopPetFollow(botId);
+    const dur = Math.min(30, Math.max(4, Math.round(Number(durationSec) || 12)));
+    const endAt = Date.now() + dur * 1000;
+    pushPetEvent(botId, { type: "edge-peek", edge: "none" });
+    const timer = setInterval(() => {
+      if (Date.now() >= endAt || win.isDestroyed() || !win.isVisible() || petDrags.has(win.id)) {
+        stopPetFollow(botId);
+        pushPetEvent(botId, { type: "action", action: "celebrate", hold: 1.8, moving: false });
+        return;
+      }
+      const c = screen.getCursorScreenPoint();
+      const [wx, wy] = win.getPosition();
+      const [ww, wh] = win.getSize();
+      const curAnchor = getPetAnchor(botId);
+      const anchorX = wx + ww / 2;
+      const anchorY = curAnchor === "top" ? wy + 120 : wy + wh - 120;
+      const dx = c.x - anchorX;
+      const dy = c.y - anchorY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 120) {
+        const disp = screen.getDisplayNearestPoint(c);
+        const wa = disp.workArea;
+        const maxX = Math.max(wa.x, wa.x + wa.width - ww);
+        const flipDelta = petFlipDelta(botId, wh);
+        const step = Math.min(dist - 96, 48);
+        const nx = Math.round(Math.min(Math.max(wx + (dx / dist) * step, wa.x), maxX));
+        let ny = Math.round(wy + (dy / dist) * step);
+        if (curAnchor === "bottom" && ny <= wa.y + 4) {
+          applyPetAnchor(botId, "top");
+          ny += flipDelta;
+        } else if (curAnchor === "top" && ny >= wa.y + flipDelta + 24) {
+          applyPetAnchor(botId, "bottom");
+          ny -= flipDelta;
+        }
+        const activeAnchor = getPetAnchor(botId);
+        const petH = Math.min(420, Math.max(120, petHeights.get(botId) ?? 268));
+        const maxY = activeAnchor === "top" ? wa.y + wa.height - petH - 10 : wa.y + wa.height - wh;
+        ny = Math.round(Math.min(Math.max(ny, wa.y), Math.max(wa.y, maxY)));
+        pushPetEvent(botId, { type: "action", action: "walk", hold: 0.4, dir: dx >= 0 ? "right" : "left", moving: true });
+        setPetPosProgrammatic(botId, win, nx, ny);
+      } else {
+        pushPetEvent(botId, { type: "action", action: "idle", hold: 0, moving: false });
+      }
+    }, 90);
+    timer.unref?.();
+    followCursorPets.set(botId, { timer, endAt });
+    return { ok: true, message: `开始追你鼠标玩啦（${dur} 秒）！`, roaming: false };
+  }
+  // mode === "on"
+  stopPetFollow(botId);
+  roamingPets.set(botId, setTimeout(() => {}, 0));
+  movePetWindow(botId, "stroll", { persist: false });
+  scheduleNextRoamStep(botId);
+  pushPetEvent(botId, { type: "roam-state", roaming: true });
+  return { ok: true, message: "开启自由漫游啦！我会在桌面溜达～", roaming: true };
+}
+
+/** 轻量检测全屏视频/游戏应用并柔和淡出避让（不挡画面、不打扰） */
+function startPetFullscreenGuard() {
+  if (process.platform !== "darwin") return;
+  let lastCareAt = 0;
+  setInterval(() => {
+    const visibleWins = [...petWins.entries()].filter(([, w]) => !w.isDestroyed() && w.isVisible());
+    if (!visibleWins.length) return;
+    if (fullscreenDodgeEnabled) {
+      const script = 'tell application "System Events" to try\nset p to first application process whose frontmost is true\nif name of p is "Electron" then return "self"\nget value of attribute "AXFullScreen" of window 1 of p\non error\nreturn "false"\nend try';
+      execFileCb("osascript", ["-e", script], { timeout: 1400 }, (err, stdout) => {
+        if (err) return;
+        const out = String(stdout || "").trim().toLowerCase();
+        if (out === "self") return;
+        const isFs = out === "true";
+        if (isFs !== fullscreenDodgedNow) {
+          fullscreenDodgedNow = isFs;
+          for (const [, w] of visibleWins) {
+            if (w.isDestroyed()) continue;
+            try {
+              w.setOpacity(isFs ? 0.08 : 1);
+              if (isFs) w.setIgnoreMouseEvents(true, { forward: true });
+            } catch { /* ignore */ }
+          }
+        }
+      });
+    } else if (fullscreenDodgedNow) {
+      fullscreenDodgedNow = false;
+      for (const [, w] of visibleWins) {
+        if (!w.isDestroyed()) { try { w.setOpacity(1); } catch { /* ignore */ } }
+      }
+    }
+    // 深夜轻关怀（00:30-04:00 且用户仍在活跃操作，每晚至多轻声提醒一次）
+    const now = new Date();
+    const hour = now.getHours();
+    if (hour >= 0 && hour < 4 && Date.now() - lastCareAt > 4 * 3600_000 && Date.now() - lastUserAt < 10 * 60_000) {
+      lastCareAt = Date.now();
+      const [firstId] = visibleWins[0]!;
+      pushPetEvent(firstId, {
+        type: "say",
+        title: "深夜关怀",
+        text: "已经很晚啦，注意护眼和休息，收尾后早点睡哦 🌙",
+        action: "sleep",
+        hold: 4,
+      });
+    }
+  }, 20_000).unref();
+}
+
+/** 把已记录的互访用 60fps 走位 + 回合制对白演出来：访客小跑过去 → 访客开口 → 主人回应 → 小跑回家 */
 function stagePetVisit(
   rec: { fromId: string; toId: string; fromName: string; toName: string; lineFrom: string; lineTo: string },
   opts?: { forceShow?: boolean },
@@ -2001,36 +2594,65 @@ function stagePetVisit(
   }
   const guest = petWins.get(rec.fromId);
   const host = petWins.get(rec.toId);
-  // 出门：走路
-  pushPetEvent(rec.fromId, { type: "action", action: "walk", hold: 2 });
   if (guest && host && !guest.isDestroyed() && !host.isDestroyed()) {
     if (opts?.forceShow || guest.isVisible()) guest.show();
     if (opts?.forceShow || host.isVisible()) host.show();
     if (guest.isVisible() && host.isVisible()) {
-      const [hx, hy] = host.getPosition();
+      cancelPetTween(rec.fromId);
+      const savedGuest = store.listPets().find((p) => p.botId === rec.fromId);
       const [gx, gy] = guest.getPosition();
-      const homePos = { x: gx, y: gy };
-      // 稍晚再挪窗，让 walk 先播一点
-      setTimeout(() => {
+      const homePos = savedGuest ? { x: savedGuest.x, y: savedGuest.y } : { x: gx, y: gy };
+      const [hx, hy] = host.getPosition();
+      const [gw] = guest.getSize();
+      const disp = screen.getDisplayNearestPoint({ x: hx, y: hy });
+      const wa = disp.workArea;
+      // 智能选主人左侧或右侧站位，严防越界出屏
+      const preferLeft = hx - 136 >= wa.x;
+      const rawTargetX = preferLeft ? hx - 136 : hx + 136;
+      const targetX = Math.min(Math.max(rawTargetX, wa.x), wa.x + wa.width - gw);
+      const targetY = Math.min(Math.max(hy, wa.y), wa.y + wa.height - guest.getSize()[1]);
+      const dirThere: "left" | "right" = targetX >= gx ? "right" : "left";
+
+      pushPetEvent(rec.fromId, { type: "edge-peek", edge: "none" });
+      pushPetEvent(rec.fromId, { type: "action", action: "walk", hold: 1.3, dir: dirThere });
+      animatePetWindow(rec.fromId, targetX, targetY, 1100, { arcLiftPx: 10 });
+
+      const t1 = setTimeout(() => {
         if (guest.isDestroyed()) return;
-        guest.setPosition(hx - 120, hy);
         pushPetEvent(rec.fromId, {
           type: "visit", title: `去找 ${rec.toName}`, text: rec.lineFrom,
           peerId: rec.toId, peerName: rec.toName, role: "guest", action: "celebrate", hold: 4,
         });
+      }, 1150);
+
+      const t2 = setTimeout(() => {
+        if (host.isDestroyed()) return;
         pushPetEvent(rec.toId, {
           type: "visit", title: `${rec.fromName} 来串门`, text: rec.lineTo,
           peerId: rec.fromId, peerName: rec.fromName, role: "host", action: "celebrate", hold: 4,
         });
-      }, 600);
-      setTimeout(() => {
+      }, 2400);
+
+      const t3 = setTimeout(() => {
         if (guest.isDestroyed()) return;
-        pushPetEvent(rec.fromId, { type: "action", action: "walk", hold: 2 });
-        guest.setPosition(homePos.x, homePos.y);
-        setTimeout(() => pushPetEvent(rec.fromId, { type: "action", action: "idle", hold: 0 }), 1800);
-      }, 8_000);
+        const [curX] = guest.getPosition();
+        const dirBack: "left" | "right" = homePos.x >= curX ? "right" : "left";
+        pushPetEvent(rec.fromId, { type: "action", action: "walk", hold: 1.3, dir: dirBack });
+        animatePetWindow(rec.fromId, homePos.x, homePos.y, 1100, {
+          arcLiftPx: 8,
+          onDone: () => pushPetEvent(rec.fromId, { type: "action", action: "idle", hold: 0 }),
+        });
+        activeVisitTimers.delete(rec.fromId);
+      }, 7800);
+
+      activeVisitTimers.set(rec.fromId, [t1, t2, t3]);
       grantPetXp(rec.fromId, 3);
       grantPetXp(rec.toId, 3);
+      try {
+        memory.add(rec.fromId, { kind: "event", content: `去找 ${rec.toName} 串门：${rec.lineFrom}`, source: "pet-visit" });
+        memory.add(rec.toId, { kind: "event", content: `${rec.fromName} 来串门：${rec.lineTo}`, source: "pet-visit" });
+      } catch { /* ignore */ }
+      notePetDecision(home, { botId: rec.fromId, kind: "visit", via: "system", note: `串门 ${rec.toName}` });
       return rec;
     }
   }
@@ -2077,9 +2699,9 @@ const petEvolve = new PetEvolveEngine(home, {
     return out.sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
   },
   petXp: (botId) => store.listPets().find((p) => p.botId === botId)?.xp ?? 0,
-  enabled: () => readPetPrefs().selfEvolve,
-  autoApply: () => readPetPrefs().autoEvolve,
-  isBusy: (id) => statuses.get(id)?.state === "running",
+  enabled: (botId) => readPetPrefs(botId).selfEvolve,
+  autoApply: (botId) => readPetPrefs(botId).autoEvolve,
+  isBusy: (id) => statuses.get(id)?.state === "running" || statuses.get(id)?.state === "waiting",
   invent: async (bot, ctx) => {
     const provider = providers.get(bot.providerId) || providers.getDefault();
     if (!provider) return null;
@@ -2088,7 +2710,7 @@ const petEvolve = new PetEvolveEngine(home, {
       const r = await providers.complete(provider, {
         model: providers.get(bot.providerId) ? bot.model : undefined,
         system: `你是桌宠 ${bot.name}，观察相处后提出一条自进化小提议。只输出 JSON：{"kind":"play"|"work_style"|"habit"|"skill_hint","title":"≤20字问句","detail":"≤80字说明","personaAppend":"可选","memory":{"kind":"fact"|"rule","content":"可选"}}。要具体、可拒绝，贴合心智里已有记忆，不要重复已有规矩。`,
-        user: `${mind ? formatMindForPrompt(mind) + "\n\n" : ""}等级：Lv.${ctx.level}\n最近用户话：\n${ctx.messages.map((t) => `- ${t.slice(0, 60)}`).join("\n") || "（无）"}`,
+        user: `${mind ? formatMindForPrompt(mind, { peers: listPetPeersOf(bot.id) }) + "\n\n" : ""}等级：Lv.${ctx.level}\n最近用户话：\n${ctx.messages.map((t) => `- ${t.slice(0, 60)}`).join("\n") || "（无）"}`,
         signal: AbortSignal.timeout(20_000),
       });
       return parseEvolveInvent(r.text || "");
@@ -2132,7 +2754,7 @@ function loadPetMindFor(botId: string): PetMind | null {
       if (t) recentUserLines.push(t);
     }
   }
-  const q = companion.snapshotQuotas();
+  const q = companion.snapshotQuotas(botId);
   const pending = petEvolve.listPending(botId)[0];
   return buildPetMind({
     bot,
@@ -2447,7 +3069,7 @@ async function resolveAppearance(botId: string, desc: string, style?: "default" 
         const entry = pets.find((p) => p.slug === pd.id) || searchPetdex(pets, pd.id, 1)[0];
         if (entry) {
           const id = petdexSkinId(entry.slug);
-          if (!petSkins.list().find((s) => s.id === id)) {
+          if (!petSkins.has(id)) {
             const skin = await installPetdex(entry, assetsDir, pd.name);
             petSkins.register(skin);
           }
@@ -2562,7 +3184,7 @@ async function defaultHandler(from: any, to: any, text: string, ctx: any): Promi
     settleBotStatus(bot.id, r.content, ctx.sessionId);
     if (bot.petEnabled) {
       const xp = grantPetXp(bot.id, 10);
-      pushPetEvent(bot.id, { type: "reply", text: r.text.slice(0, 120), rich: r.content, model: bot.model || providers.get(bot.providerId)?.model || providers.getDefault()?.model, xp });
+      pushPetEvent(bot.id, { type: "reply", text: r.text.slice(0, 120), rich: r.content, model: bot.model || providers.get(bot.providerId)?.model || providers.getDefault()?.model, xp, xpGain: 10 });
     } else {
       pushPetEvent(bot.id, { type: "reply", text: r.text.slice(0, 120), rich: r.content });
     }
@@ -2586,7 +3208,7 @@ registerAll();
 let tray: Tray | null = null;
 let mainWin: BrowserWindow | null = null;
 const petWins = new Map<string, BrowserWindow>();
-const PET_WIN_W = 360, PET_WIN_H = 700;
+const PET_WIN_W = 360, PET_WIN_H = 620;
 
 // Live2D 视线跟随：定时把全局鼠标位置（换算为窗口内坐标）推给宠物窗口
 let lastCursor = "";
@@ -2607,30 +3229,142 @@ ipcMain.on("pet:setIgnoreMouse", (e, ignore: boolean) => {
   BrowserWindow.fromWebContents(e.sender)?.setIgnoreMouseEvents(ignore, { forward: true });
 });
 
-// 宠物拖动：主进程按全局鼠标位置移动窗口（-webkit-app-region 与鼠标穿透在 macOS 上冲突）
-const petDrags = new Map<number, { timer: ReturnType<typeof setInterval>; dx: number; dy: number }>();
+ipcMain.on("pet:height", (e, h: number) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  if (!win) return;
+  const botId = [...petWins.entries()].find(([, w]) => w === win)?.[0];
+  if (botId && Number.isFinite(h) && h >= 80 && h <= 500) {
+    petHeights.set(botId, Math.round(h));
+  }
+});
+
+// 宠物拖动 + 物理抛掷缓落 + 屏幕边缘探头吸附
+const petDrags = new Map<
+  number,
+  {
+    timer: ReturnType<typeof setInterval>;
+    dx: number;
+    dy: number;
+    samples: Array<{ x: number; y: number; t: number }>;
+  }
+>();
 ipcMain.on("pet:drag", (e, phase: "start" | "end") => {
   const win = BrowserWindow.fromWebContents(e.sender);
   if (!win) return;
+  const botId = [...petWins.entries()].find(([, w]) => w === win)?.[0];
   const prev = petDrags.get(win.id);
   if (prev) { clearInterval(prev.timer); petDrags.delete(win.id); }
+  if (botId) cancelPetTween(botId);
+
   if (phase === "end") {
-    const botId = [...petWins.entries()].find(([, w]) => w === win)?.[0];
-    if (botId) {
-      const [bx, by] = win.getPosition();
-      persistPetVisible(botId, !win.isDestroyed() && win.isVisible(), {
-        x: bx, y: by, displayId: screen.getDisplayNearestPoint({ x: bx, y: by }).id,
+    if (!botId || win.isDestroyed()) return;
+    const [bx, by] = win.getPosition();
+    const [bw, bh] = win.getSize();
+    const disp = screen.getDisplayNearestPoint({ x: bx + Math.round(bw / 2), y: by + Math.round(bh / 2) });
+    const wa = disp.workArea;
+
+    // 计算松手瞬间的甩动速度（px/s），做带重力弧线的弹性落点
+    let vx = 0, vy = 0;
+    const samples = prev?.samples ?? [];
+    if (samples.length >= 2) {
+      const first = samples[0]!;
+      const last = samples[samples.length - 1]!;
+      const dt = Math.max(12, last.t - first.t);
+      vx = ((last.x - first.x) / dt) * 1000;
+      vy = ((last.y - first.y) / dt) * 1000;
+    }
+    const throwSpeed = Math.hypot(vx, vy);
+    let landX = bx + (throwSpeed > 180 ? Math.max(-220, Math.min(220, vx * 0.16)) : 0);
+    let landY = by + (throwSpeed > 180 ? Math.max(-140, Math.min(200, vy * 0.16 + 24)) : 0);
+    const flipDelta = petFlipDelta(botId, bh);
+    if (getPetAnchor(botId) === "bottom" && landY < wa.y) {
+      applyPetAnchor(botId, "top");
+      landY += flipDelta;
+    } else if (getPetAnchor(botId) === "top" && landY >= wa.y + flipDelta + 24) {
+      applyPetAnchor(botId, "bottom");
+      landY -= flipDelta;
+    }
+    const activeAnchor = getPetAnchor(botId);
+    const petH = Math.min(420, Math.max(120, petHeights.get(botId) ?? 268));
+    const maxLandY = activeAnchor === "top" ? Math.max(wa.y, wa.y + wa.height - petH - 10) : Math.max(wa.y, wa.y + wa.height - bh);
+    landX = Math.min(Math.max(landX, wa.x - 36), wa.x + wa.width - bw + 36);
+    landY = Math.min(Math.max(landY, wa.y), maxLandY);
+
+    // 边缘探头吸附：贴近屏幕左右边缘 ≤24px 时自动进入「扒边探头」省空间姿态
+    let edge: "left" | "right" | "none" = "none";
+    if (landX <= wa.x + 18) {
+      landX = wa.x - 32;
+      edge = "left";
+    } else if (landX >= wa.x + wa.width - bw - 18) {
+      landX = wa.x + wa.width - bw + 32;
+      edge = "right";
+    } else {
+      landX = Math.min(Math.max(landX, wa.x), wa.x + wa.width - bw);
+    }
+
+    const finalize = () => {
+      if (win.isDestroyed()) return;
+      pushPetEvent(botId, { type: "edge-peek", edge });
+      persistPetVisible(botId, win.isVisible(), {
+        x: Math.round(landX),
+        y: Math.round(landY),
+        displayId: disp.id,
+        anchor: getPetAnchor(botId),
       });
+    };
+
+    if (Math.hypot(landX - bx, landY - by) > 6) {
+      animatePetWindow(botId, landX, landY, 240, {
+        arcLiftPx: throwSpeed > 260 ? 18 : 6,
+        onDone: finalize,
+      });
+    } else {
+      setPetPosProgrammatic(botId, win, landX, landY);
+      finalize();
     }
     return;
   }
+
+  if (botId) {
+    stopPetFollow(botId);
+    pushPetEvent(botId, { type: "edge-peek", edge: "none" });
+  }
   const c = screen.getCursorScreenPoint();
   const [wx, wy] = win.getPosition();
-  const drag = { dx: c.x - wx, dy: c.y - wy, timer: setInterval(() => {
-    if (win.isDestroyed()) { clearInterval(drag.timer); petDrags.delete(win.id); return; }
-    const p = screen.getCursorScreenPoint();
-    win.setPosition(p.x - drag.dx, p.y - drag.dy);
-  }, 16) };
+  const samples: Array<{ x: number; y: number; t: number }> = [{ x: c.x, y: c.y, t: Date.now() }];
+  const drag = {
+    dx: c.x - wx,
+    dy: c.y - wy,
+    samples,
+    timer: setInterval(() => {
+      if (win.isDestroyed()) { clearInterval(drag.timer); petDrags.delete(win.id); return; }
+      const p = screen.getCursorScreenPoint();
+      const now = Date.now();
+      samples.push({ x: p.x, y: p.y, t: now });
+      while (samples.length > 5 || (samples.length > 2 && now - samples[0]!.t > 90)) samples.shift();
+      let nextX = p.x - drag.dx;
+      let nextY = p.y - drag.dy;
+      if (botId) {
+        const [, bh] = win.getSize();
+        const disp = screen.getDisplayNearestPoint(p);
+        const wa = disp.workArea;
+        const flipDelta = petFlipDelta(botId, bh);
+        const curAnchor = getPetAnchor(botId);
+        // 拖到菜单栏附近时无缝把桌宠切到窗口顶部（气泡改向下展开），让桌宠可一路拖到屏幕最顶端
+        if (curAnchor === "bottom" && nextY <= wa.y + 4) {
+          applyPetAnchor(botId, "top");
+          nextY += flipDelta;
+          drag.dy -= flipDelta;
+        } else if (curAnchor === "top" && nextY >= wa.y + flipDelta + 24) {
+          applyPetAnchor(botId, "bottom");
+          nextY -= flipDelta;
+          drag.dy += flipDelta;
+        }
+        nextY = Math.max(wa.y, nextY);
+      }
+      setPetPosProgrammatic(botId || "", win, nextX, nextY);
+    }, 16),
+  };
   petDrags.set(win.id, drag);
 });
 
@@ -2671,6 +3405,12 @@ function schedulePetScript(botId: string, beats: PetBeat[]) {
         await new Promise((r) => setTimeout(r, Math.max(400, (plan.holdSec || 1) * 700)));
         continue;
       }
+      if (b.type === "move") {
+        const res = movePetWindow(botId, b.to, { distancePx: b.distancePx, durationMs: b.durationMs, persist: false });
+        const waitMs = res.ok ? res.durationMs + 120 : 400;
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
       if (b.type === "fx") {
         try { await resolveAndPlayFx(botId, b.phrase); } catch (e) { console.error("[pet-script.fx]", e); }
         await new Promise((r) => setTimeout(r, 900));
@@ -2693,9 +3433,17 @@ function schedulePetScript(botId: string, beats: PetBeat[]) {
 /** 向某 bot 的宠物窗口推送事件（不存在则跳过） */
 function pushPetEvent(botId: string, event: {
   type: string; text?: string; title?: string; rich?: import("../core/types").ContentBlock[];
-  sessionId?: string; model?: string; xp?: number;
+  sessionId?: string; model?: string; xp?: number; xpGain?: number;
   peerId?: string; peerName?: string; role?: string;
   action?: string; hold?: number;
+  dir?: "left" | "right";
+  edge?: "left" | "right" | "none";
+  appName?: string;
+  moving?: boolean;
+  roaming?: boolean;
+  anchor?: "bottom" | "top";
+  cmd?: string;
+  arg?: number;
   motion?: ReturnType<typeof resolveMotion>;
   fx?: { id?: string; overlay: string; color?: string; durationMs?: number; label?: string; dir?: string };
 }) {
@@ -2843,8 +3591,10 @@ function createPetWindow(botId: string, opts?: { forceShow?: boolean }) {
     return existing;
   }
 
-  // 宠物固定在窗口底部，上方透明区留给气泡/HUD；透明区域鼠标穿透（pet:setIgnoreMouse）
+  // 宠物默认固定在窗口底部（上方留给气泡），拖到屏幕上沿时自动切 top（下方留给气泡）
   const PW = PET_WIN_W, PH = PET_WIN_H;
+  const initAnchor: "bottom" | "top" = saved?.anchor === "top" ? "top" : "bottom";
+  petAnchors.set(botId, initAnchor);
   let x: number, y: number;
   if (saved) {
     // 多显示器记忆：优先恢复到记录所在显示器（displayId），越界时夹回屏内而不是重置到角落
@@ -2852,7 +3602,8 @@ function createPetWindow(botId: string, opts?: { forceShow?: boolean }) {
       ?? screen.getDisplayNearestPoint({ x: saved.x, y: saved.y });
     const wa = disp.workArea;
     x = Math.min(Math.max(saved.x, wa.x), wa.x + wa.width - PW);
-    y = Math.min(Math.max(saved.y, wa.y), wa.y + wa.height - PH);
+    const maxY = initAnchor === "top" ? Math.max(wa.y, wa.y + wa.height - 280) : Math.max(wa.y, wa.y + wa.height - PH);
+    y = Math.min(Math.max(saved.y, wa.y), maxY);
   } else {
     const wa = screen.getPrimaryDisplay().workArea;
     x = wa.x + wa.width - PW - 8;
@@ -2878,17 +3629,37 @@ function createPetWindow(botId: string, opts?: { forceShow?: boolean }) {
       sandbox: true,
     },
   });
-  win.loadURL(pathToFileURL(join(DIST_DIR, "renderer", "pet.html")).toString() + `?botId=${botId}`);
+  win.loadURL(pathToFileURL(join(DIST_DIR, "renderer", "pet.html")).toString() + `?botId=${botId}&anchor=${initAnchor}`);
   win.webContents.on("did-finish-load", () => {
     const cur = statuses.get(botId);
     if (cur && !win.isDestroyed()) win.webContents.send("status:changed", cur);
+    // 若该 Bot 当前正处于等待授权（consent），立即把待拍板请求同步给新打开的桌宠窗
+    for (const meta of pendingConsentMeta.values()) {
+      if (meta.botId === botId && !win.isDestroyed()) {
+        const risk = pendingConsentRisk.get(meta.id);
+        win.webContents.send("consent:request", {
+          id: meta.id,
+          botId: meta.botId,
+          botName: meta.botName,
+          cap: meta.capLabel,
+          capLabel: meta.capLabel,
+          description: meta.description,
+          danger: !!risk?.strong,
+          sessionId: meta.sessionId,
+        });
+      }
+    }
     console.log(`[harness] 宠物窗口渲染完成 🐾 ${bot.name}`);
     win?.webContents.executeJavaScript("typeof window.harness !== 'undefined' ? 'pet-bridge-ok' : 'pet-bridge-missing'")
       .then((r) => console.log("[harness] pet preload bridge:", r))
       .catch(() => console.log("[harness] pet bridge check skipped"));
   });
-  win.on("closed", () => petWins.delete(botId));
+  win.on("closed", () => {
+    cancelPetTween(botId);
+    petWins.delete(botId);
+  });
   win.on("moved", () => {
+    if (programmaticMoveBots.has(botId)) return;
     const [bx, by] = win.getPosition();
     const displayId = screen.getDisplayNearestPoint({ x: bx, y: by }).id;
     persistPetVisible(botId, !win.isDestroyed() && win.isVisible(), { x: bx, y: by, displayId });
@@ -3022,11 +3793,30 @@ function refreshTray() {
     { label: "打开主控面板", accelerator: "CmdOrCtrl+Shift+O", click: () => openMainPanelFromShell() },
     { label: openWaitingLabel, accelerator: "CmdOrCtrl+Shift+U", enabled: needs > 0, click: () => openWaitingFromShell() },
   ];
+  const petSubmenu: Electron.MenuItemConstructorOptions[] = store.listBots().map((b) => ({
+    label: `${b.name}${b.isMaster ? "（主控）" : ""}`,
+    type: "checkbox",
+    checked: !!b.petEnabled && isPetShown(b.id),
+    click: () => {
+      const currentlyShown = !!b.petEnabled && isPetShown(b.id);
+      if (currentlyShown) {
+        hidePetWindow(b.id);
+      } else {
+        if (!b.petEnabled) {
+          store.saveBot({ ...b, petEnabled: true });
+          sendUi("app:changed", "bots");
+        }
+        showPetWindow(b.id);
+      }
+      try { refreshTray(); } catch { /* ignore */ }
+    },
+  }));
   trayMenu = Menu.buildFromTemplate([
     ...primary,
     { type: "separator" },
     { label: "宠物：全部显示", click: () => showPetWindow() },
-    { label: "宠物：全部隐藏", click: () => hidePetWindow() },
+    { label: "宠物：全部隐藏", click: () => { hidePetWindow(); try { refreshTray(); } catch { /* ignore */ } } },
+    ...(petSubmenu.length ? [{ label: "桌面宠物名单", submenu: petSubmenu } as Electron.MenuItemConstructorOptions] : []),
     { type: "separator" },
     { label: "打开日志文件夹", click: () => void shell.openPath(logger.dir) },
     { type: "separator" },
@@ -3167,6 +3957,7 @@ app.whenReady().then(() => {
       globalShortcut.register("CommandOrControl+Shift+O", () => openMainPanelFromShell());
       globalShortcut.register("CommandOrControl+Shift+U", () => openWaitingFromShell());
       globalShortcut.register("Alt+Space", () => toggleQuickBar());
+      globalShortcut.register("Alt+Shift+P", () => { void summonPetQuickChat(); });
     } catch (e) {
       console.error("[harness] 注册托盘快捷键失败", e);
     }
@@ -3176,6 +3967,7 @@ app.whenReady().then(() => {
     startClipboardWatcher();
     // G3：启动时恢复已启用的宠物窗口（多显示器记忆位置）
     for (const b of store.listBots().filter((x) => x.petEnabled)) createPetWindow(b.id);
+    startPetFullscreenGuard();
     updateTrayIcon();
     refreshInboxBadge();
   }
@@ -3656,6 +4448,13 @@ app.whenReady().then(() => {
       if (task.rememberLast && task.kind !== "once") {
         scheduler.setLastConclusion(task.id, body.slice(0, LAST_CONCLUSION_CAP));
       }
+      // G23：若例行任务绑定了外部渠道，自动将汇报摘要同步推送到手机/工作群
+      if (Array.isArray(task.notifyChannelIds) && task.notifyChannelIds.length > 0) {
+        const pushText = `⏰ 例行汇报「${task.name}」（@${bot.name}）\n\n${body}`;
+        for (const chId of task.notifyChannelIds) {
+          void channelBridges.testSend(chId, pushText).catch(() => {});
+        }
+      }
       whenSessionIdle(replySid, () => {
         store.addMessage({
           sessionId: replySid,
@@ -3691,7 +4490,7 @@ app.whenReady().then(() => {
         attention();
         refreshInboxBadge();
         const xp = bot.petEnabled ? grantPetXp(task.botId, 20) : undefined;
-        pushPetEvent(task.botId, { type: "task-done", title: task.name, text: body.slice(0, 120), rich: r.content, sessionId: replySid, model: bot.model || providers.get(bot.providerId)?.model || providers.getDefault()?.model, xp });
+        pushPetEvent(task.botId, { type: "task-done", title: task.name, text: body.slice(0, 120), rich: r.content, sessionId: replySid, model: bot.model || providers.get(bot.providerId)?.model || providers.getDefault()?.model, xp, xpGain: bot.petEnabled ? 20 : undefined });
       });
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
@@ -3784,7 +4583,7 @@ app.whenReady().then(() => {
 
   // 主动跟进：有真实的悬而未决的事才开口（prefs.pet.proactiveFollowup 可关）
   const tickProactive = () => {
-    if (!readPetPrefs().proactiveFollowup) return;
+    if (!store.listBots().some((b) => b.petEnabled && readPetPrefs(b.id).proactiveFollowup)) return;
     void proactive.tick().catch((e) => console.error("[proactive]", e));
   };
   setTimeout(tickProactive, 2 * 60_000);
@@ -3871,7 +4670,7 @@ ipcMain.handle("bots:create", async (_e, text: string, opts?: { name?: string; r
 });
 ipcMain.handle("bots:update", (_e, id: string, patch: {
   name?: string; role?: string; persona?: string; systemPrompt?: string | null; providerId?: string; model?: string | null; isMaster?: boolean; order?: number;
-  pinned?: boolean; hidden?: boolean; section?: string | null; disabledSkills?: string[] | null;
+  pinned?: boolean; hidden?: boolean; section?: string | null; disabledSkills?: string[] | null; disabledPlugins?: string[] | null; disabledMcpServers?: string[] | null;
   avatar?: Bot["avatar"]; reasoning?: Bot["reasoning"]; agentCwd?: string | null; dropAgentCwd?: string | null;
   agentCli?: Bot["agentCli"] | null; agentResume?: Bot["agentResume"] | null;
   /** G12-V：电脑后端 */
@@ -3935,6 +4734,16 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
     const keys = Array.isArray(patch.disabledSkills) ? [...new Set(patch.disabledSkills.map(String).filter(Boolean))] : [];
     if (keys.length) next.disabledSkills = keys;
     else delete next.disabledSkills;
+  }
+  if (patch.disabledPlugins !== undefined) {
+    const ids = Array.isArray(patch.disabledPlugins) ? [...new Set(patch.disabledPlugins.map(String).filter(Boolean))] : [];
+    if (ids.length) next.disabledPlugins = ids;
+    else delete next.disabledPlugins;
+  }
+  if (patch.disabledMcpServers !== undefined) {
+    const ids = Array.isArray(patch.disabledMcpServers) ? [...new Set(patch.disabledMcpServers.map(String).filter(Boolean))] : [];
+    if (ids.length) next.disabledMcpServers = ids;
+    else delete next.disabledMcpServers;
   }
   if (patch.reasoning && ["auto", "always", "off"].includes(patch.reasoning)) next.reasoning = patch.reasoning;
   if (patch.avatar) { next.avatar = patch.avatar; delete next.avatarPath; }
@@ -4155,7 +4964,7 @@ ipcMain.handle("bots:setPet", (_e, id: string, enabled: boolean) => {
 ipcMain.handle("pets:hide", (_e, botId?: string) => { hidePetWindow(botId); });
 ipcMain.handle("pets:show", (_e, botId?: string) => { showPetWindow(botId); });
 ipcMain.handle("pets:visit", async (_e, fromId: string, toId: string) => {
-  if (!readPetPrefs().petVisit) throw new Error("已关闭多宠互访。可在「桌面宠物智能」里打开。");
+  if (!readPetPrefs(fromId).petVisit) throw new Error("已关闭多宠互访。可在「桌面宠物智能」里打开。");
   const rec = await runPetVisit(fromId, toId, true);
   if (!rec) throw new Error("拜访失败（对方需已开启桌宠）");
   return rec;
@@ -4186,7 +4995,7 @@ async function executePetIntent(botId: string, intent: PetIntent): Promise<{ han
       const entry = pets.find((p) => p.slug === intent.slug);
       if (!entry) throw new Error(`petdex 上找不到 ${intent.slug}`);
       const id = petdexSkinId(entry.slug);
-      if (!petSkins.get(id)) {
+      if (!petSkins.has(id)) {
         const skin = await installPetdex(entry, assetsDir, intent.name);
         petSkins.register(skin);
       }
@@ -4255,6 +5064,33 @@ async function executePetIntent(botId: string, intent: PetIntent): Promise<{ han
       pushPetEvent(botId, { type: "action", action: plan.action, hold: plan.holdSec, motion: plan });
       return { handled: true, message: intent.note };
     }
+    case "move": {
+      const res = movePetWindow(botId, intent.to, { distancePx: intent.distancePx });
+      return { handled: true, message: res.ok ? intent.note : res.error };
+    }
+    case "roam": {
+      const res = setPetRoam(botId, intent.mode, intent.durationSec);
+      return { handled: true, message: res.ok ? intent.note : res.error };
+    }
+    case "uiCmd": {
+      if (intent.cmd === "snooze") {
+        const mins = Math.max(1, Math.min(120, Number(intent.arg) || 10));
+        const key = botId;
+        const prev = petSnoozeTimers.get(key);
+        if (prev) clearTimeout(prev);
+        hidePetWindow(botId);
+        const timer = setTimeout(() => {
+          petSnoozeTimers.delete(key);
+          showPetWindow(botId);
+          pushPetEvent(botId, { type: "say", title: "回来啦", text: `隐身 ${mins} 分钟结束，我回来继续陪你啦 ✨` });
+        }, mins * 60_000);
+        timer.unref?.();
+        petSnoozeTimers.set(key, timer);
+        return { handled: true, message: intent.note };
+      }
+      pushPetEvent(botId, { type: "ui-cmd", cmd: intent.cmd, arg: intent.arg });
+      return { handled: true, message: intent.note };
+    }
     case "script": {
       schedulePetScript(botId, intent.beats);
       return { handled: true, message: intent.note };
@@ -4269,7 +5105,7 @@ async function executePetIntent(botId: string, intent: PetIntent): Promise<{ han
       return { handled: true, message };
     }
     case "visit": {
-      if (!readPetPrefs().petVisit) return { handled: true, message: "多宠互访还没打开，去设置里开一下。" };
+      if (!readPetPrefs(botId).petVisit) return { handled: true, message: "多宠互访还没打开，去设置里开一下。" };
       const peer = store.listBots().find((b) => b.name === intent.peerName || b.name.includes(intent.peerName));
       if (!peer) return { handled: true, message: `找不到伙伴「${intent.peerName}」。` };
       const rec = await runPetVisit(botId, peer.id, true);
@@ -4290,6 +5126,7 @@ async function resolvePetIntents(botId: string, text: string): Promise<{ intents
     skinId: bot.skinId,
     prevSkinId: bot.prevSkinId,
     peers: store.listBots().filter((b) => b.id !== botId && b.petEnabled).map((b) => ({ id: b.id, name: b.name })),
+    hasPendingEvolve: petEvolve.listPending(botId).length > 0,
   };
   if (!ctx.text) return { intents: [{ type: "chat", text: "" }], via: "chat" };
 
@@ -4414,7 +5251,7 @@ async function handleSendStream(_e: Electron.IpcMainInvokeEvent, botId: string, 
     }
     if (bot.petEnabled) {
       const xp = grantPetXp(botId, 10);
-      pushPetEvent(botId, { type: "reply", text: r.text.slice(0, 120), rich: r.content, sessionId: sid, model: bot.model || providers.get(bot.providerId)?.model || providers.getDefault()?.model, xp });
+      pushPetEvent(botId, { type: "reply", text: r.text.slice(0, 120), rich: r.content, sessionId: sid, model: bot.model || providers.get(bot.providerId)?.model || providers.getDefault()?.model, xp, xpGain: 10 });
     } else {
       pushPetEvent(botId, { type: "reply", text: r.text.slice(0, 120), rich: r.content, sessionId: sid });
     }
@@ -4633,12 +5470,272 @@ ipcMain.handle("config:set", (_e, key: "instructions" | "imageGen" | "prefs", va
   return key === "prefs" ? next : undefined;
 });
 
-ipcMain.handle("pet:prefs", () => readPetPrefs());
+ipcMain.handle("pet:prefs", (_e, botId?: string) => readPetPrefs(botId));
+ipcMain.handle("pet:setPrefs", (_e, patch: Partial<PetPrefs>, botId?: string) => {
+  const all = store.readConfig();
+  const prev = (all.prefs as Record<string, unknown> | undefined) || {};
+  const next = botId
+    ? patchPetBotPrefs(prev, botId, patch)
+    : mergePrefs(prev, { pet: patch });
+  store.writeConfig({ ...all, prefs: next });
+  sendUi("app:changed", "pet-prefs");
+  return readPetPrefs(botId);
+});
+ipcMain.handle("pet:clearBotPrefs", (_e, botId: string) => {
+  const all = store.readConfig();
+  const prev = (all.prefs as Record<string, unknown> | undefined) || {};
+  store.writeConfig({ ...all, prefs: clearPetBotPrefs(prev, botId) });
+  sendUi("app:changed", "pet-prefs");
+  return readPetPrefs(botId);
+});
+ipcMain.handle("pets:setScale", (_e, botId: string, scale: number) => {
+  const win = petWins.get(botId);
+  if (!win || win.isDestroyed()) return false;
+  const s = scale === 0.8 || scale === 1.2 ? scale : 1;
+  const nextW = s > 1 ? Math.round(PET_WIN_W * s) : PET_WIN_W;
+  const nextH = s > 1 ? Math.round(PET_WIN_H + 56 * (s - 1)) : PET_WIN_H;
+  const [curW, curH] = win.getSize();
+  if (curW === nextW && curH === nextH) return true;
+  const [cx, cy] = win.getPosition();
+  // 以窗口底部中心为锚点缩放，并夹紧到当前显示器工作区内，避免桌宠脚底跳位或越界裁切
+  const disp = screen.getDisplayNearestPoint({ x: cx + Math.round(curW / 2), y: cy + Math.round(curH / 2) });
+  const wa = disp.workArea;
+  const rawX = Math.round(cx - (nextW - curW) / 2);
+  const rawY = getPetAnchor(botId) === "top" ? cy : Math.round(cy - (nextH - curH));
+  const nx = Math.min(Math.max(rawX, wa.x), wa.x + wa.width - nextW);
+  const maxY = getPetAnchor(botId) === "top" ? Math.max(wa.y, wa.y + wa.height - 280) : Math.max(wa.y, wa.y + wa.height - nextH);
+  const ny = Math.min(Math.max(rawY, wa.y), maxY);
+  programmaticMoveBots.add(botId);
+  try {
+    win.setBounds({ x: nx, y: ny, width: nextW, height: nextH });
+  } finally {
+    setTimeout(() => programmaticMoveBots.delete(botId), 50);
+  }
+  return true;
+});
+ipcMain.handle("pets:act", (_e, botId: string, action: string, holdSec?: number) => petHost.act?.(botId, action, holdSec));
+ipcMain.handle("pets:fx", (_e, botId: string, phrase?: string) => petHost.fx?.(botId, { action: "play", phrase }));
+
+/** 记忆最近一次前台外部 App，避免用户点击桌宠窗口时把活跃 App 覆盖为 Electron */
+let lastExternalApp: { name: string; at: number } | null = null;
+const petSnoozeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+async function resolveExternalActiveApp(): Promise<string | null> {
+  try {
+    const info = await observeFrontmostAsync();
+    if (info?.name && !isSelfAppName(info.name)) {
+      lastExternalApp = { name: info.name, at: Date.now() };
+      return info.name;
+    }
+  } catch { /* ignore */ }
+  if (lastExternalApp && Date.now() - lastExternalApp.at < 5 * 60_000) {
+    return lastExternalApp.name;
+  }
+  return null;
+}
+
+async function summonPetQuickChat() {
+  const appName = await resolveExternalActiveApp();
+  let targetBotId: string | undefined;
+  for (const [id, w] of petWins.entries()) {
+    if (!w.isDestroyed() && w.isVisible()) { targetBotId = id; break; }
+  }
+  if (!targetBotId) {
+    const enabled = store.listBots().find((b) => b.petEnabled);
+    const fallback = enabled ?? store.listBots().find((b) => b.isMaster) ?? store.listBots()[0];
+    if (!fallback) return;
+    if (!fallback.petEnabled) {
+      store.saveBot({ ...fallback, petEnabled: true });
+      sendUi("app:changed", "bots");
+    }
+    showPetWindow(fallback.id);
+    targetBotId = fallback.id;
+  }
+  const win = petWins.get(targetBotId);
+  if (win && !win.isDestroyed()) {
+    if (!win.isVisible()) win.show();
+    try { win.setIgnoreMouseEvents(false); } catch { /* ignore */ }
+    win.focus();
+    const profile = profileActiveApp(appName);
+    pushPetEvent(targetBotId, { type: "open-chat", appName: profile.appName || undefined });
+  }
+}
+
+ipcMain.handle("pets:activeApp", async () => {
+  const appName = await resolveExternalActiveApp();
+  return profileActiveApp(appName);
+});
+
+ipcMain.handle("pets:captureScreen", async (_e, botId?: string) => {
+  const appName = await resolveExternalActiveApp();
+  const prevOpacities: Array<{ win: BrowserWindow; opacity: number }> = [];
+  for (const w of petWins.values()) {
+    if (!w.isDestroyed() && w.isVisible()) {
+      prevOpacities.push({ win: w, opacity: w.getOpacity() });
+      try { w.setOpacity(0); } catch { /* ignore */ }
+    }
+  }
+  try {
+    if (prevOpacities.length) await new Promise((r) => setTimeout(r, 65));
+    let targetDisplayId: string | null = null;
+    const ownerWin = botId ? petWins.get(botId) : null;
+    if (ownerWin && !ownerWin.isDestroyed()) {
+      const [x, y] = ownerWin.getPosition();
+      targetDisplayId = String(screen.getDisplayNearestPoint({ x, y }).id);
+    }
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width: 1280, height: 800 },
+    });
+    const picked = (targetDisplayId && sources.find((s) => String(s.display_id) === targetDisplayId)) || sources[0];
+    if (!picked) {
+      return { ok: false, error: "未获取到屏幕画面，请检查 macOS 屏幕录制权限。" };
+    }
+    const dataUrl = picked.thumbnail.toDataURL();
+    if (!dataUrl || dataUrl.length < 120) {
+      return { ok: false, error: "截屏为空，请在系统设置 → 隐私与安全性 → 屏幕录制中允许本应用。" };
+    }
+    return {
+      ok: true,
+      dataUrl,
+      displayName: picked.name || "当前屏幕",
+      appName,
+      profile: profileActiveApp(appName),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    for (const item of prevOpacities) {
+      if (!item.win.isDestroyed()) {
+        try { item.win.setOpacity(item.opacity); } catch { /* ignore */ }
+      }
+    }
+  }
+});
+
+ipcMain.handle("pets:readClipboard", () => {
+  try {
+    const rawText = clipboard.readText() || "";
+    const img = clipboard.readImage();
+    let imageDataUrl: string | undefined;
+    let imageSize: { width: number; height: number } | undefined;
+    if (img && !img.isEmpty()) {
+      const sz = img.getSize();
+      const resized = sz.width > 1280 ? img.resize({ width: 1280 }) : img;
+      const outSz = resized.getSize();
+      imageDataUrl = resized.toDataURL();
+      imageSize = { width: outSz.width, height: outSz.height };
+    }
+    const summary = classifyClipboardText(rawText, !!imageDataUrl);
+    return {
+      ok: true,
+      ...summary,
+      text: rawText.slice(0, 6000),
+      imageDataUrl,
+      imageSize,
+    };
+  } catch (err) {
+    return { ok: false, kind: "empty", label: "读取失败", preview: "", suggestedPrompt: "", charCount: 0, text: "", error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle("pets:snooze", (_e, botId?: string, minutes = 10) => {
+  const mins = Math.max(1, Math.min(120, Math.round(Number(minutes) || 10)));
+  const key = botId || "__all__";
+  const prev = petSnoozeTimers.get(key);
+  if (prev) clearTimeout(prev);
+  hidePetWindow(botId);
+  const timer = setTimeout(() => {
+    petSnoozeTimers.delete(key);
+    showPetWindow(botId);
+    if (botId) {
+      pushPetEvent(botId, { type: "say", title: "回来啦", text: `隐身 ${mins} 分钟结束，我回来继续陪你啦 ✨` });
+    }
+  }, mins * 60_000);
+  timer.unref?.();
+  petSnoozeTimers.set(key, timer);
+  return { ok: true, minutes: mins, resumeAt: Date.now() + mins * 60_000 };
+});
+
+ipcMain.handle("pets:move", (_e, botId: string, to: string, distancePx?: number) =>
+  movePetWindow(botId, to as import("../core/pet-script").PetMoveTarget, { distancePx }));
+
+ipcMain.handle("pets:roam", (_e, botId: string, mode: "on" | "off" | "follow-cursor", durationSec?: number) =>
+  setPetRoam(botId, mode, durationSec));
+
+ipcMain.handle("pets:roamStatus", (_e, botId: string) => ({
+  roaming: roamingPets.has(botId),
+  following: followCursorPets.has(botId),
+  fullscreenDodge: fullscreenDodgeEnabled,
+}));
+
+ipcMain.handle("pets:fullscreenDodge", (_e, enabled?: boolean) => {
+  if (typeof enabled === "boolean") fullscreenDodgeEnabled = enabled;
+  if (!fullscreenDodgeEnabled && fullscreenDodgedNow) {
+    fullscreenDodgedNow = false;
+    for (const w of petWins.values()) {
+      if (!w.isDestroyed()) { try { w.setOpacity(1); } catch { /* ignore */ } }
+    }
+  }
+  return { enabled: fullscreenDodgeEnabled };
+});
+
+ipcMain.handle("pets:captureRegion", async (_e, _botId?: string) => {
+  if (process.platform !== "darwin") {
+    return { ok: false, error: "当前系统暂不支持交互框选截屏，请使用整屏截图。" };
+  }
+  const appName = await resolveExternalActiveApp();
+  const prevOpacities: Array<{ win: BrowserWindow; opacity: number }> = [];
+  for (const w of petWins.values()) {
+    if (!w.isDestroyed() && w.isVisible()) {
+      prevOpacities.push({ win: w, opacity: w.getOpacity() });
+      try { w.setOpacity(0); } catch { /* ignore */ }
+    }
+  }
+  const tmpFile = join(tmpdir(), `harness-pet-region-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+  try {
+    if (prevOpacities.length) await new Promise((r) => setTimeout(r, 50));
+    await new Promise<void>((resolveOk, rejectErr) => {
+      execFileCb("screencapture", ["-i", "-x", tmpFile], { timeout: 60_000 }, (err) => {
+        if (err) rejectErr(err);
+        else resolveOk();
+      });
+    });
+    if (!existsSync(tmpFile)) {
+      return { ok: false, cancelled: true };
+    }
+    const img = nativeImage.createFromPath(tmpFile);
+    if (!img || img.isEmpty()) {
+      return { ok: false, error: "框选截图为空，请检查屏幕录制权限。" };
+    }
+    const sz = img.getSize();
+    const resized = sz.width > 1440 ? img.resize({ width: 1440 }) : img;
+    const outSz = resized.getSize();
+    return {
+      ok: true,
+      dataUrl: resized.toDataURL(),
+      width: outSz.width,
+      height: outSz.height,
+      appName,
+      profile: profileActiveApp(appName),
+    };
+  } catch (err) {
+    if (!existsSync(tmpFile)) return { ok: false, cancelled: true };
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    try { if (existsSync(tmpFile)) unlinkSync(tmpFile); } catch { /* ignore */ }
+    for (const item of prevOpacities) {
+      if (!item.win.isDestroyed()) {
+        try { item.win.setOpacity(item.opacity); } catch { /* ignore */ }
+      }
+    }
+  }
+});
 ipcMain.handle("pet:activity", (_e, botId?: string, limit?: number) =>
   listPetActivity(home, { botId: botId || undefined, limit: limit ?? 30 }));
 ipcMain.handle("pet:mind", (_e, botId: string) => {
   const mind = loadPetMindFor(botId);
-  return mind ? { ...mind, prompt: formatMindForPrompt(mind) } : null;
+  return mind ? { ...mind, prompt: formatMindForPrompt(mind, { peers: listPetPeersOf(botId) }) } : null;
 });
 /** 设置页「立即试跑」：忽略空闲/间隔，按已开开关跑一轮陪伴或互访 */
 ipcMain.handle("pet:trial", async (_e, kind?: string) => {
@@ -5747,7 +6844,20 @@ registerRealmIpc({
 ipcMain.handle("messages:list", (_e, sessionId: string) => store.listMessages(sessionId));
 ipcMain.handle("messages:page", (_e, sessionId: string, opts?: { limit?: number; beforeId?: number }) => store.listMessagesPage(sessionId, opts));
 ipcMain.handle("messages:search", (_e, opts?: { q?: string; botId?: string; from?: number; to?: number; limit?: number }) => store.searchMessages(opts));
-registerKnowledgeIpc({ store, memory, skills, scheduler, mcp, providers, executor, statuses, home });
+registerKnowledgeIpc({
+  store,
+  memory,
+  skills,
+  scheduler,
+  mcp,
+  providers,
+  executor,
+  statuses,
+  home,
+  onMcpRemoved: (id) => {
+    try { mcpOAuth.revoke(id); } catch { /* ignore */ }
+  },
+});
 ipcMain.handle("computerUse:status", () => computerUseStatus());
 ipcMain.handle("computerUse:doctor", async () => {
   if (!computerUseStatus().enabled) return computerUseStatus();
@@ -5879,6 +6989,67 @@ const { pipelines: eventPipelines } = registerIntegrationsAndPipelinesIpc({
   notifyDesktop: async ({ title, body }) => { await deliverNotification({ title, body }); },
 });
 eventPipelinesRef = eventPipelines;
+
+const mcpOAuth = new McpOAuthManager({
+  homeDir: home,
+  secrets: {
+    get: (k) => secrets.get(k),
+    set: (k, v, label) => secrets.set(k, v, label, { note: "MCP OAuth 2.1 访问令牌" }),
+    remove: (k) => secrets.remove(k),
+  },
+});
+mcp.setAuthTokenProvider((serverId) => mcpOAuth.getValidAccessToken(serverId));
+{
+  const rootDirs = new Set<string>([home, workspace]);
+  for (const b of store.listBots()) {
+    const dir = (b as { workspace?: string; cwd?: string }).workspace || (b as { cwd?: string }).cwd;
+    if (dir) rootDirs.add(dir);
+  }
+  mcp.setRoots(
+    [...rootDirs].map((dir) => ({
+      uri: pathToFileURL(dir).href,
+      name: dir === home ? "Harness Home" : dir.split("/").pop() || dir,
+    })),
+  );
+}
+mcp.setBidirectionalHandlers({
+  onListChanged: () => sendUi("app:changed", "mcp"),
+  onSampling: async (_serverId, req) => {
+    const p = providers.getDefault();
+    if (!p) throw new Error("未配置默认模型 Provider，无法响应 MCP sampling 请求");
+    const userText = (req.messages ?? [])
+      .map((m) => `${m.role}: ${m.content?.text ?? ""}`)
+      .join("\n")
+      .slice(0, 8000);
+    const out = await providers.complete(p, {
+      system: req.systemPrompt || "请简明准确地完成 MCP 服务端发起的辅助推理请求。",
+      user: userText || "请确认",
+      signal: AbortSignal.timeout(30_000),
+    });
+    return {
+      role: "assistant",
+      content: { type: "text", text: (out.text || "").slice(0, 8000) },
+      model: p.model || p.name || "harness-default",
+      stopReason: "endTurn",
+    };
+  },
+});
+
+registerPluginsIpc({
+  home,
+  store,
+  kernel: pluginKernel,
+  marketplace: pluginMarketplace,
+  providers,
+  skills,
+  secrets,
+  mcp,
+  mcpOAuth,
+  allMcpServers,
+  governor: budgetGovernor,
+  getMainWin: () => mainWin,
+  sendUi,
+});
 
 const quickBarHost = registerQuickBarHost({
   distDir: DIST_DIR,

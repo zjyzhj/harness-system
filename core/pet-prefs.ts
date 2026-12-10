@@ -67,8 +67,9 @@ type BoolKey = (typeof BOOL_KEYS)[number];
 
 /** 从 prefs 原始对象抽出 pet，缺省补齐；非法数字夹回合理范围。进阶开关一律显式 true 才开。 */
 export function normalizePetPrefs(raw: unknown): PetPrefs {
-  const r = (raw && typeof raw === "object" ? raw : {}) as Partial<PetPrefs>;
+  const r = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Partial<PetPrefs>;
   const num = (v: unknown, fallback: number, min: number, max: number) => {
+    if (v === undefined || v === null || v === "" || typeof v === "boolean" || Array.isArray(v)) return fallback;
     const n = Number(v);
     if (!Number.isFinite(n)) return fallback;
     return Math.min(max, Math.max(min, Math.round(n)));
@@ -94,14 +95,26 @@ export function mergePrefs(prev: Record<string, unknown> | undefined, patch: Rec
   const base = { ...(prev || {}) };
   const next = { ...base, ...patch };
   if (patch.pet !== undefined || base.pet !== undefined) {
-    const prevPet = (base.pet && typeof base.pet === "object" ? base.pet : {}) as Record<string, unknown>;
-    const patchPet = (patch.pet && typeof patch.pet === "object" ? patch.pet : patch.pet === undefined ? undefined : {}) as Record<string, unknown> | undefined;
-    next.pet = normalizePetPrefs(patchPet ? { ...prevPet, ...patchPet } : prevPet);
+    const prevPet = (base.pet && typeof base.pet === "object" && !Array.isArray(base.pet) ? base.pet : {}) as Record<string, unknown>;
+    const patchPet =
+      patch.pet === null
+        ? {}
+        : (patch.pet && typeof patch.pet === "object" && !Array.isArray(patch.pet) ? patch.pet : undefined) as Record<string, unknown> | undefined;
+    next.pet = normalizePetPrefs(patch.pet === null ? {} : patchPet ? { ...prevPet, ...patchPet } : prevPet);
   }
   if (patch.petBots !== undefined) {
-    const prevBots = (base.petBots && typeof base.petBots === "object" ? base.petBots : {}) as Record<string, unknown>;
-    const patchBots = (patch.petBots && typeof patch.petBots === "object" ? patch.petBots : {}) as Record<string, unknown>;
-    next.petBots = { ...prevBots, ...patchBots };
+    const prevBots = (base.petBots && typeof base.petBots === "object" && !Array.isArray(base.petBots) ? base.petBots : {}) as Record<string, unknown>;
+    const patchBots = (patch.petBots && typeof patch.petBots === "object" && !Array.isArray(patch.petBots) ? patch.petBots : {}) as Record<string, unknown>;
+    const mergedBots: Record<string, unknown> = { ...prevBots };
+    for (const [bid, val] of Object.entries(patchBots)) {
+      if (val === null || val === undefined) {
+        delete mergedBots[bid];
+      } else if (typeof val === "object" && !Array.isArray(val)) {
+        const cur = prevBots[bid];
+        mergedBots[bid] = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...(cur as Record<string, unknown>), ...(val as Record<string, unknown>) } : { ...(val as Record<string, unknown>) };
+      }
+    }
+    next.petBots = mergedBots;
   }
   return next;
 }

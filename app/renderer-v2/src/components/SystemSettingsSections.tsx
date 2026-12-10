@@ -23,6 +23,9 @@ import {
   Lock,
   Terminal,
   FileJson,
+  Copy,
+  Check,
+  Info,
 } from "lucide-react";
 import { useAppStore, type DensityMode, type PaletteId, type ThemeMode } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
@@ -326,6 +329,12 @@ export function SectionSecurity() {
   const [secLabel, setSecLabel] = useState("");
   const [savingSecret, setSavingSecret] = useState(false);
   const [confirmDelSecret, setConfirmDelSecret] = useState<string | null>(null);
+  const [copiedSecret, setCopiedSecret] = useState<string | null>(null);
+
+  const scrollToSection = (anchorId: string) => {
+    const el = document.getElementById(anchorId);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   const botNameOf = useMemo(() => {
     const map = new Map(bots.map((b) => [b.id, b.name]));
@@ -409,100 +418,139 @@ export function SectionSecurity() {
 
   return (
     <div className="space-y-5 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-base font-semibold">系统权限、密钥库与安全治理</h2>
-          <p className="mt-0.5 text-[var(--fg-muted)]">管理 macOS 系统授权、智能体永久权限撤销、加密密钥、实时预算/安全熔断与审计日志。</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-semibold text-[var(--fg-primary)]">安全中心与系统权限</h2>
+          <p className="mt-1 text-[var(--fg-secondary)] leading-relaxed">
+            这里决定 AI 能在你的 Mac 上做什么、不能碰什么：管理屏幕与键鼠授权、加密保管 Token 和网站密码、开启防误删与防超支保护，以及随时回溯操作记录。
+          </p>
         </div>
         <button
           type="button"
           onClick={() => void load()}
-          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 hover:bg-[var(--bg-elevated)]"
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 hover:bg-[var(--bg-elevated)]"
         >
-          <RefreshCw className="h-3.5 w-3.5" /> 刷新
+          <RefreshCw className="h-3.5 w-3.5" /> 刷新状态
         </button>
       </div>
 
-      {/* 0. 航空驾驶舱级六维安全护盾雷达 */}
-      <SecurityRadarCockpit />
+      {/* 本页功能速览导航：一眼看懂本页管哪 4 件事，点击直达 */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {[
+          { id: "sec-tcc", title: "1. 屏幕与键鼠权限", sub: "要让 AI 操作电脑才需开" },
+          { id: "sec-secrets", title: "2. 密钥与网站账号", sub: "加密保管，对话不露明文" },
+          { id: "sec-governance", title: "3. 防误删与防超支", sub: "沙箱隔离、自动备份、设上限" },
+          { id: "sec-audit", title: "4. 已授权限与审计", sub: "撤销记住的授权、查记录" },
+        ].map((nav) => (
+          <button
+            key={nav.id}
+            type="button"
+            onClick={() => scrollToSection(nav.id)}
+            className="cursor-pointer rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-2 text-left transition-colors hover:border-[var(--accent)]/50 hover:bg-[var(--bg-elevated)]"
+          >
+            <div className="font-semibold text-[var(--fg-primary)]">{nav.title}</div>
+            <div className="mt-0.5 text-[10.5px] text-[var(--fg-muted)]">{nav.sub}</div>
+          </button>
+        ))}
+      </div>
+
+      {/* 0. 六维安全防护总览与一键情景模式 */}
+      <SecurityRadarCockpit onJumpTo={scrollToSection} />
 
       {/* 1. macOS TCC 系统权限体检 */}
-      <div className="craft-card space-y-3 rounded-2xl p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-semibold text-[var(--fg-primary)]">
-            {tcc?.accessibility && tcc?.screen ? (
-              <ShieldCheck className="h-4 w-4 text-emerald-500" />
-            ) : (
-              <ShieldAlert className="h-4 w-4 text-amber-500" />
-            )}
-            <span>macOS 系统权限体检（电脑操控与视觉截屏）</span>
+      <div id="sec-tcc" className="craft-card scroll-mt-4 space-y-3 rounded-2xl p-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 font-semibold text-[var(--fg-primary)]">
+              {tcc?.accessibility && tcc?.screen ? (
+                <ShieldCheck className="h-4 w-4 text-emerald-500" />
+              ) : (
+                <ShieldAlert className="h-4 w-4 text-amber-500" />
+              )}
+              <span>macOS 系统权限体检（仅需 AI 操作电脑或看屏幕时开启）</span>
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+              如果你平时只用来聊天、写代码、跑终端，以下权限<strong>全部保持关闭</strong>也不影响使用；只有当你想让 AI 替你「看屏幕、点按钮、控制其他 App」时才需要按需授权。
+            </p>
           </div>
           {tcc?.electronAppPath && (
             <button
               type="button"
               onClick={() => void getBridge()?.system.revealElectronApp()}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] hover:border-[var(--accent)]"
+              title="在访达中定位本软件安装包，方便拖进 macOS 系统设置权限列表"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] hover:border-[var(--accent)]"
             >
-              <FolderOpen className="h-3 w-3" /> 定位当前 App
+              <FolderOpen className="h-3 w-3" /> 在访达定位本软件
             </button>
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           {[
             {
               key: "accessibility",
               title: "辅助功能",
-              desc: "操控窗口、键鼠输入",
+              desc: "允许 AI 替你移动鼠标、点击按钮、输入文字和切换应用窗口。",
               ok: tcc?.accessibility,
               pane: "accessibility",
             },
             {
               key: "screen",
               title: "屏幕录制",
-              desc: "截屏理解当前界面",
+              desc: "允许 AI 截取当前屏幕画面，用来看懂界面或报错弹窗（仅本机分析，不会后台录像）。",
               ok: tcc?.screen,
               pane: "screen",
             },
             {
               key: "automation",
               title: "自动化 (AppleEvents)",
-              desc: "联动系统应用脚本",
+              desc: "允许 AI 联动访达、日历、提醒事项、备忘录等 macOS 自带应用（首次调用时系统会自动弹窗询问）。",
               ok: undefined,
               pane: "automation",
             },
           ].map((item) => (
             <div
               key={item.key}
-              className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3"
+              className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3"
             >
-              <div className="flex items-center justify-between gap-1">
-                <span className="font-semibold text-[var(--fg-primary)]">{item.title}</span>
-                {item.ok === true ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
-                    <CheckCircle2 className="h-3 w-3" /> 已授权
-                  </span>
-                ) : item.ok === false ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">
-                    <AlertCircle className="h-3 w-3" /> 未授权
-                  </span>
-                ) : (
-                  <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] text-[var(--fg-muted)]">
-                    按需授权
-                  </span>
-                )}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-semibold text-[var(--fg-primary)]">{item.title}</span>
+                  {item.ok === true ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                      <CheckCircle2 className="h-3 w-3" /> 已授权
+                    </span>
+                  ) : item.ok === false ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+                      <AlertCircle className="h-3 w-3" /> 未授权
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] text-[var(--fg-muted)]">
+                      按需弹窗
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] leading-relaxed text-[var(--fg-muted)]">{item.desc}</div>
               </div>
-              <div className="text-[11px] text-[var(--fg-muted)]">{item.desc}</div>
               <button
                 type="button"
                 onClick={() => void getBridge()?.system.openPrefs(item.pane)}
                 className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium hover:border-[var(--accent)] hover:text-[var(--accent)]"
               >
-                <ExternalLink className="h-3 w-3" /> 前往系统设置
+                <ExternalLink className="h-3 w-3" /> 前往系统设置开启
               </button>
             </div>
           ))}
         </div>
+
+        {(!tcc?.accessibility || !tcc?.screen) && (
+          <div className="flex items-start gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2 text-[11px] leading-relaxed text-[var(--fg-secondary)]">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+            <div>
+              <strong>如何授权：</strong>① 点击上方「前往系统设置开启」打开 macOS 隐私面板；② 若列表里找不到本软件，可点右上角「在访达定位本软件」并直接把应用图标拖进系统设置列表；③ 勾选开关后，回到这里点「刷新状态」即可生效。
+            </div>
+          </div>
+        )}
 
         {tcc?.hint && (
           <div className="rounded-xl border border-amber-500/30 bg-[var(--amber-soft)]/50 px-3 py-2 text-[11px] leading-relaxed text-[var(--fg-primary)]">
@@ -511,23 +559,26 @@ export function SectionSecurity() {
         )}
       </div>
 
-      {/* 2. 加密密钥库（支持手动直接新增 + 二次确认删除） */}
-      <div className="craft-card space-y-3 rounded-2xl p-4">
+      {/* 2. 加密密钥库（支持手动直接新增 + 一键复制引用 + 二次确认删除） */}
+      <div id="sec-secrets" className="craft-card scroll-mt-4 space-y-3 rounded-2xl p-4">
         <div>
           <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
             <Lock className="h-4 w-4 text-[var(--accent)]" />
-            <span>加密密钥库（macOS 钥匙串 · 账号级共享）</span>
+            <span>加密密钥库（macOS 系统钥匙串）</span>
           </div>
-          <p className="mt-0.5 text-[11px] text-[var(--fg-muted)]">
-            用于存放 API Token、密码与私有凭证（如 <code className="font-mono">GITHUB_TOKEN</code>）；明文绝不落盘，智能体仅通过 <code className="font-mono">{"{{secret:名称}}"}</code> 引用。
+          <p className="mt-1 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+            用来安全存放你的 <strong>GitHub Token、第三方接口密钥、私有凭证</strong>。密码由 macOS 系统钥匙串硬件级加密保管，绝不写进普通文件，也不会泄露在聊天记录或发送给云端大模型。
           </p>
+          <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-[var(--fg-secondary)]">
+            💡 <strong>怎么用：</strong>存入后，在对话或定时任务里写占位符 <code className="rounded bg-[var(--bg-elevated)] px-1 py-0.5 font-mono text-[var(--accent)]">{"{{secret:GITHUB_TOKEN}}"}</code>（例如「用它查今天的 PR」），执行时系统会在本机自动替换成真实密钥。
+          </div>
         </div>
 
         <form onSubmit={handleAddSecret} className="grid grid-cols-1 gap-2 sm:grid-cols-12">
           <input
             value={secName}
             onChange={(e) => setSecName(e.target.value)}
-            placeholder="密钥名（如 GITHUB_TOKEN）"
+            placeholder="密钥名（英文大写，如 GITHUB_TOKEN）"
             required
             className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono outline-none focus:border-[var(--accent)] sm:col-span-4"
           />
@@ -535,14 +586,14 @@ export function SectionSecurity() {
             type="password"
             value={secVal}
             onChange={(e) => setSecVal(e.target.value)}
-            placeholder="密钥值（加密写入钥匙串）"
+            placeholder="密钥值（加密写入 macOS 钥匙串）"
             required
             className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)] sm:col-span-4"
           />
           <input
             value={secLabel}
             onChange={(e) => setSecLabel(e.target.value)}
-            placeholder="备注名（可选）"
+            placeholder="备注（如：公司 GitHub）"
             className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 outline-none focus:border-[var(--accent)] sm:col-span-2"
           />
           <button
@@ -557,12 +608,14 @@ export function SectionSecurity() {
 
         {secrets.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-4 text-center text-[11px] text-[var(--fg-muted)]">
-            尚未存入任何密钥，可在上方手动添加，或在对话中通过智能体密钥卡片加密录入。
+            还没有存入任何密钥。需要给 AI 提供 API Token 时在上方添加，或在对话中由 AI 弹出加密卡片录入。
           </div>
         ) : (
           <div className="space-y-1.5">
             {secrets.map((s) => {
               const confirming = confirmDelSecret === s.name;
+              const refToken = `{{secret:${s.name}}}`;
+              const copied = copiedSecret === s.name;
               return (
                 <div
                   key={s.name}
@@ -581,27 +634,43 @@ export function SectionSecurity() {
                       </div>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!confirming) {
-                        setConfirmDelSecret(s.name);
-                        return;
-                      }
-                      setConfirmDelSecret(null);
-                      await getBridge()?.secrets.remove(s.name);
-                      await load();
-                      pushToast({ tone: "info", title: `已从钥匙串删除密钥 ${s.name}` });
-                    }}
-                    title={confirming ? "再次点击确认永久删除密钥" : "删除密钥"}
-                    className={`shrink-0 cursor-pointer rounded-lg px-2 py-1 text-[11px] transition-colors ${
-                      confirming
-                        ? "bg-rose-600 font-medium text-white"
-                        : "text-rose-500 hover:bg-rose-500/10"
-                    }`}
-                  >
-                    {confirming ? "确认删除?" : <Trash2 className="h-3.5 w-3.5" />}
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await getBridge()?.system.copy(refToken);
+                        setCopiedSecret(s.name);
+                        pushToast({ tone: "success", title: `已复制引用占位符 ${refToken}` });
+                        setTimeout(() => setCopiedSecret((cur) => (cur === s.name ? null : cur)), 1500);
+                      }}
+                      title={`复制 ${refToken} 粘贴到对话中使用`}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    >
+                      {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      {copied ? "已复制" : "复制引用"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!confirming) {
+                          setConfirmDelSecret(s.name);
+                          return;
+                        }
+                        setConfirmDelSecret(null);
+                        await getBridge()?.secrets.remove(s.name);
+                        await load();
+                        pushToast({ tone: "info", title: `已从钥匙串删除密钥 ${s.name}` });
+                      }}
+                      title={confirming ? "再次点击确认永久删除密钥" : "删除密钥"}
+                      className={`shrink-0 cursor-pointer rounded-lg px-2 py-1 text-[11px] transition-colors ${
+                        confirming
+                          ? "bg-rose-600 font-medium text-white"
+                          : "text-rose-500 hover:bg-rose-500/10"
+                      }`}
+                    >
+                      {confirming ? "确认删除?" : <Trash2 className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
                 </div>
               );
             })}
@@ -610,12 +679,22 @@ export function SectionSecurity() {
       </div>
 
       {/* 3. 已授予智能体权限与命令白名单（支持随时撤销） */}
-      {(grants.length > 0 || cmdRules.length > 0) && (
-        <div className="craft-card space-y-3 rounded-2xl p-4">
+      <div id="sec-grants" className="craft-card scroll-mt-4 space-y-3 rounded-2xl p-4">
+        <div>
           <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
             <Terminal className="h-4 w-4 text-[var(--accent)]" />
-            <span>已授予的永久权限与命令规则（{grants.length + cmdRules.length}）</span>
+            <span>已记住的智能体授权与命令规则（{grants.length + cmdRules.length}）</span>
           </div>
+          <p className="mt-1 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+            你在对话审批弹窗里点过<strong>「总是允许」</strong>或<strong>「总是拒绝」</strong>的能力和终端命令会记录在这里。撤销后，AI 下次再执行同类操作时会重新弹窗请你确认。
+          </p>
+        </div>
+
+        {grants.length === 0 && cmdRules.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-4 text-center text-[11px] text-[var(--fg-muted)]">
+            当前没有永久免审批规则，AI 每次请求敏感权限都会先弹窗征求你的同意。
+          </div>
+        ) : (
           <div className="space-y-1.5">
             {grants.map((g, i) => (
               <div
@@ -667,21 +746,26 @@ export function SectionSecurity() {
               </div>
             ))}
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* 3.5 网站登录保险库（供智能体浏览器自动免密填表） */}
       <WebsiteLoginVaultCard />
 
-      {/* 4. 实时生效的极限治理面板 */}
+      {/* 4. 防误操作保护、指纹审批、预算熔断与时光机快照 */}
       <ExtremeGovernancePanel />
 
       {/* 5. 可筛选、带时间与可导出的审计日志 */}
-      <div className="craft-card space-y-2.5 rounded-2xl p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <FileJson className="h-4 w-4 text-[var(--accent)]" />
-            <span className="font-semibold text-[var(--fg-primary)]">安全审计日志（{filteredAudits.length}）</span>
+      <div id="sec-audit" className="craft-card scroll-mt-4 space-y-2.5 rounded-2xl p-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <FileJson className="h-4 w-4 text-[var(--accent)]" />
+              <span className="font-semibold text-[var(--fg-primary)]">操作审计日志（{filteredAudits.length}）</span>
+            </div>
+            <p className="mt-1 text-[11px] text-[var(--fg-muted)]">
+              完整记录 AI 每一次敏感操作（执行终端命令、读写外部目录、联网请求等）以及当时是放行还是被拦截，方便随时排查或导出留档。
+            </p>
           </div>
           <div className="flex items-center gap-1.5">
             {(["all", "allow", "deny"] as const).map((f) => (
@@ -695,7 +779,7 @@ export function SectionSecurity() {
                     : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
                 }`}
               >
-                {f === "all" ? "全部" : f === "allow" ? "允许" : "拒绝"}
+                {f === "all" ? "全部" : f === "allow" ? "已放行" : "已拦截"}
               </button>
             ))}
             <button
@@ -710,7 +794,7 @@ export function SectionSecurity() {
 
         {filteredAudits.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-5 text-center text-[11px] text-[var(--fg-muted)]">
-            暂无符合条件的审计记录
+            暂无符合条件的操作记录；当你让 AI 执行需要权限的操作后，这里会自动留痕。
           </div>
         ) : (
           <div className="max-h-64 space-y-1 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-[11px]">
@@ -732,7 +816,7 @@ export function SectionSecurity() {
                   </span>
                 </div>
                 <span className={`shrink-0 font-sans text-[10.5px] font-medium ${a.granted ? "text-emerald-600 dark:text-emerald-400" : "text-rose-500"}`}>
-                  {a.granted ? "允许" : "拒绝"}
+                  {a.granted ? "已放行" : "已拦截"}
                 </span>
               </div>
             ))}

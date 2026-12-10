@@ -10,6 +10,10 @@ export interface CoreToolMeta {
   readOnly?: boolean;
   /** 标准 JSON Schema（OpenAI function.parameters） */
   schema?: Record<string, unknown>;
+  /** G21：若由插件动态注册，标记所属插件 ID（用于按 Bot 隔离与卸载清理） */
+  pluginId?: string;
+  /** G21：工具副作用级别（自动联动 Air-Gap 断网拦截与 Dry-Run 影子演练暂存） */
+  sideEffect?: "none" | "write" | "network" | "exec";
 }
 
 const obj = (
@@ -511,6 +515,70 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
       },
     }, ["steps"]),
   },
+
+  // ---- G21 AI Creator Mode 插件内省与自编程工具 ----
+  "plugin.list": {
+    native: true,
+    readOnly: true,
+    schema: obj({}),
+  },
+  "plugin.search_market": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      query: { type: "string", description: "搜索关键词（功能、场景或插件名）" },
+    }),
+  },
+  "plugin.scaffold": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      id: { type: "string", description: "插件英文短横线 ID（如 docker-monitor）" },
+      name: { type: "string", description: "插件中文显示名称" },
+      description: { type: "string", description: "插件用途说明" },
+      permissions: {
+        type: "array",
+        items: { type: "string" },
+        description: "所需权限数组，如 [\"tools\", \"ui\", \"storage\", \"net\"]",
+      },
+      code: { type: "string", description: "index.ts 完整源码（export default function apply(ctx) {...}）" },
+      panelHtml: { type: "string", description: "可选：右侧 LiveStage 交互面板 ui/index.html 完整 HTML 源码" },
+      panelTitle: { type: "string", description: "可选：面板标题" },
+    }, ["id", "name", "description", "code"]),
+  },
+  "plugin.reload": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      id: { type: "string", description: "要热重载并自检的插件 ID" },
+    }, ["id"]),
+  },
+  "plugin.test_tool": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      pluginId: { type: "string", description: "插件 ID" },
+      tool: { type: "string", description: "插件注册的工具名" },
+      args: { type: "object", description: "测试入参对象" },
+    }, ["pluginId", "tool"]),
+  },
+  "mcp.read_resource": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      serverId: { type: "string", description: "MCP Server ID（省略则列出全部可用资源）" },
+      uri: { type: "string", description: "资源 URI（如 schema://users）" },
+    }),
+  },
+  "mcp.get_prompt": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      serverId: { type: "string", description: "MCP Server ID（省略则列出全部可用模板）" },
+      name: { type: "string", description: "Prompt 模板名" },
+      arguments: { type: "object", description: "模板参数对象（可选）" },
+    }),
+  },
 };
 
 /** 内部工具名 ↔ OpenAI 原生函数名（仅允许 [a-zA-Z0-9_-]） */
@@ -588,6 +656,13 @@ export function summarizeToolCall(tool: string, args?: Record<string, unknown>):
     case "memory.add": return `记住：${clip(a.content, 30)}`;
     case "memory.search": return `检索记忆「${clip(a.query, 28)}」`;
     case "file.send": return `交付文件 ${base(a.path ?? (Array.isArray(a.paths) ? a.paths[0] : ""))}`;
+    case "plugin.list": return "查看已装插件与运行态";
+    case "plugin.search_market": return `检索插件市场「${clip(a.query, 24) || "精选"}」`;
+    case "plugin.scaffold": return `创建并热挂载插件「${clip(a.name ?? a.id, 24)}」`;
+    case "plugin.reload": return `热重载插件 ${clip(a.id, 24)}`;
+    case "plugin.test_tool": return `试跑插件工具 ${clip(a.tool, 24)}`;
+    case "mcp.read_resource": return a.uri ? `读取 MCP 资源 ${clip(a.uri, 32)}` : "查看可用 MCP 资源列表";
+    case "mcp.get_prompt": return a.name ? `加载 MCP 模板 ${clip(a.name, 28)}` : "查看可用 MCP 模板列表";
     default:
       if (tool.startsWith("mcp:")) return `调用 MCP ${tool.slice(4)}`;
       if (tool.startsWith("skill:")) return `运行技能「${tool.slice(6)}」`;

@@ -3,7 +3,7 @@
  * - 自动适配 Bun（bun:sqlite）与 Electron/Node 22+（node:sqlite DatabaseSync）
  * - 支持 WAL 并发读、Unicode61 全文倒排索引与升级前自动热备
  */
-import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 interface SqliteAdapter {
@@ -277,6 +277,8 @@ export function createDataSafetyBackup(homeDir: string, tag = "auto"): { ok: boo
     "governor.json",
     "usage.json",
     "channel-bridges.json",
+    "plugins-registry.json",
+    "plugin-registries.json",
   ];
   const copied: string[] = [];
   for (const name of candidates) {
@@ -286,6 +288,15 @@ export function createDataSafetyBackup(homeDir: string, tag = "auto"): { ok: boo
         copyFileSync(src, join(backupDir, name));
         copied.push(name);
       } catch { /* ignore individual error */ }
+    }
+  }
+  for (const dirName of ["plugins", "plugin-data"]) {
+    const srcDir = join(homeDir, dirName);
+    if (existsSync(srcDir)) {
+      try {
+        cpSync(srcDir, join(backupDir, dirName), { recursive: true });
+        copied.push(`${dirName}/`);
+      } catch { /* ignore individual dir error */ }
     }
   }
   return { ok: true, backupDir, files: copied };

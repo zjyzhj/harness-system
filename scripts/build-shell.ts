@@ -12,7 +12,8 @@ const dist = join(root, "dist");
 const rendererSrc = join(root, "app", "renderer");
 const rendererDist = join(dist, "renderer");
 const includeLegacyUi = process.env.HARNESS_INCLUDE_LEGACY_UI === "1";
-const includeLive2d = process.env.HARNESS_INCLUDE_LIVE2D === "1" || includeLegacyUi;
+// Live2D 运行时与内置模型是桌宠核心依赖，默认打进 dist/renderer（仅显式 HARNESS_INCLUDE_LIVE2D=0 时裁剪）
+const includeLive2d = process.env.HARNESS_INCLUDE_LIVE2D !== "0";
 
 mkdirSync(dist, { recursive: true });
 rmSync(rendererDist, { recursive: true, force: true });
@@ -22,6 +23,8 @@ mkdirSync(rendererDist, { recursive: true });
 await $`bun build ${join(root, "app/main.ts")} --outfile ${join(dist, "main.cjs")} --format cjs --target node --external electron --external @huggingface/transformers`.quiet();
 // preload（CJS）
 await $`bun build ${join(root, "app/preload.ts")} --outfile ${join(dist, "preload.cjs")} --format cjs --target node --external electron`.quiet();
+// G21 插件隔离沙箱 Worker 入口（ESM，兼容打包态 Electron Node 24）
+await $`bun build ${join(root, "core/plugin-worker-entry.ts")} --outfile ${join(dist, "plugin-worker.mjs")} --format esm --target node`.quiet();
 
 if (includeLegacyUi) {
   cpSync(rendererSrc, rendererDist, { recursive: true });

@@ -24,13 +24,14 @@ import {
   Shield,
   Brain,
   Terminal,
+  Sparkles,
 } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { getBridge } from "../lib/bridge";
 
 interface CmdItem {
   id: string;
-  group: "recent" | "action" | "bot" | "issue" | "thread" | "fts";
+  group: "recent" | "action" | "plugin" | "bot" | "issue" | "thread" | "fts";
   label: string;
   sub?: string;
   shortcut?: string;
@@ -41,6 +42,7 @@ interface CmdItem {
 const GROUP_LABEL: Record<CmdItem["group"], string> = {
   recent: "最近使用",
   action: "快捷操作与导航",
+  plugin: "已启用插件指令 (Plugins)",
   bot: "智能体团队",
   issue: "任务看板单 (Issues)",
   thread: "当前会话线程",
@@ -79,12 +81,39 @@ export function CommandPalette() {
   const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
   const newThread = useAppStore((s) => s.newThread);
   const openStage = useAppStore((s) => s.openStage);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const [q, setQ] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [recentIds, setRecentIds] = useState<string[]>(() => loadRecentIds());
   const [ftsHits, setFtsHits] = useState<Array<{ sessionId: string; botId: string; msgId: number; role: string; createdAt: number; snippet: string }>>([]);
+  const [pluginCmds, setPluginCmds] = useState<Array<{ pluginId: string; pluginName: string; id: string; title: string; slash?: string }>>([]);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    void getBridge()?.plugins?.snapshot?.()
+      .then((snap) => {
+        const list: Array<{ pluginId: string; pluginName: string; id: string; title: string; slash?: string }> = [];
+        for (const p of snap?.installed ?? []) {
+          if (!p.enabled) continue;
+          const cmds = Array.isArray(p.registeredCommands) && p.registeredCommands.length
+            ? p.registeredCommands
+            : p.manifest?.contributes?.commands ?? [];
+          for (const c of cmds) {
+            list.push({
+              pluginId: p.id,
+              pluginName: p.manifest?.name || p.id,
+              id: c.id,
+              title: c.title,
+              slash: c.slash,
+            });
+          }
+        }
+        setPluginCmds(list);
+      })
+      .catch(() => setPluginCmds([]));
+  }, [open]);
 
   useEffect(() => {
     const kw = q.trim();
@@ -114,6 +143,11 @@ export function CommandPalette() {
       { id: "stage-diff", group: "action", label: "打开右侧舞台：Diff 审阅与行内批注", shortcut: "⌘\\", icon: FileDiff, run: () => { setSpace("chat"); openStage("diffs"); } },
       { id: "stage-browser", group: "action", label: "打开右侧舞台：活体浏览器与人工接管", icon: Globe, run: () => { setSpace("chat"); openStage("browser"); } },
       { id: "stage-timeline", group: "action", label: "打开右侧舞台：时间旅行回放与检查点分叉", icon: Radar, run: () => { setSpace("chat"); openStage("timeline"); } },
+      { id: "pet-studio", group: "action", label: "桌宠舞台与 5000+ 动态形象衣橱：Live2D、精灵表、多宠串门与心智控制", icon: Sparkles, run: () => setSpace("capabilities", "pets") },
+      { id: "pet-show-all", group: "action", label: "桌面宠物：一键全部唤出上台", icon: Sparkles, run: () => { void getBridge()?.pets.show(); } },
+      { id: "pet-hide-all", group: "action", label: "桌面宠物：暂时隐藏全部桌宠窗口", icon: Sparkles, run: () => { void getBridge()?.pets.hide(); } },
+      { id: "plugins-hub", group: "action", label: "插件市场与创作者工坊：Cordis 可逆插件、零代码拼装与 AI 造插件", icon: Blocks, run: () => setSpace("capabilities", "plugins") },
+      { id: "stage-plugins", group: "action", label: "打开右侧舞台：自定义插件交互面板", icon: Blocks, run: () => { setSpace("chat"); openStage("plugins"); } },
       { id: "integrations-hub", group: "action", label: "全域应用集成中心：macOS 原生套件、24+ 热门 MCP、电脑操控与入站网关", icon: Blocks, run: () => setSpace("capabilities", "integrations") },
       { id: "cli-hub", group: "action", label: "Coding CLI 引擎中心：15 大主流 CLI 探测、一键安装与自定义接入", icon: Terminal, run: () => setSpace("capabilities", "cli") },
       { id: "event-pipelines", group: "action", label: "事件驱动多智能体流水线：目录/Git/Webhook 自动触发接力", icon: Zap, run: () => setSpace("automation", "pipelines") },
@@ -167,8 +201,23 @@ export function CommandPalette() {
       },
     }));
 
-    return [...actions, ...botItems, ...issueItems, ...threadItems];
-  }, [bots, issues, threads, newThread, openStage, selectBot, selectSession, setHoloViewMode, setShortcutsOpen, setSpace, setWarRoomMode]);
+    const pluginItems: CmdItem[] = pluginCmds.map((c) => ({
+      id: `plgcmd-${c.pluginId}-${c.id}`,
+      group: "plugin",
+      label: c.title,
+      sub: `${c.pluginName}${c.slash ? ` · ${c.slash}` : ""}`,
+      shortcut: c.slash,
+      icon: Blocks,
+      run: () => {
+        void getBridge()
+          ?.plugins?.executeCommand(c.pluginId, c.id)
+          .then((r) => pushToast({ tone: "success", title: r?.output || `已执行 ${c.title}` }))
+          .catch((e) => pushToast({ tone: "error", title: `插件命令执行失败: ${String(e)}` }));
+      },
+    }));
+
+    return [...actions, ...pluginItems, ...botItems, ...issueItems, ...threadItems];
+  }, [bots, issues, pluginCmds, pushToast, threads, newThread, openStage, selectBot, selectSession, setHoloViewMode, setShortcutsOpen, setSpace, setWarRoomMode]);
 
   const flatItems = useMemo<CmdItem[]>(() => {
     const kw = q.trim().toLowerCase();

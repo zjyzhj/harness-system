@@ -6,8 +6,9 @@
  * - G5.5：社区 spritesheet 皮肤可持久化（assets/skins/index.json），重启后恢复
  * 对齐 Grok Bot 宠物形态：状态 → 帧轮播。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { readJsonSafe, writeJsonAtomic } from "./atomic-fs";
 
 export type PetAction = "idle" | "walk" | "jump" | "sleep" | "celebrate" | "work" | "think";
 
@@ -76,18 +77,25 @@ export class PetSkinRegistry {
   constructor(assetsDir?: string) {
     for (const l of LIVE2D_SKINS) this.skins.set(l.id, l);
     this.skins.set(SHAPE_SKIN.id, SHAPE_SKIN);
-    // 恢复持久化的社区皮肤（下载后立即落盘，重启不丢失）
+    // 恢复持久化的社区皮肤（下载后立即原子落盘，重启不丢失）
     if (assetsDir) {
       this.indexFile = join(assetsDir, "skins", "index.json");
-      try {
-        if (existsSync(this.indexFile)) {
-          const saved = JSON.parse(readFileSync(this.indexFile, "utf8")) as PetSkin[];
+      if (existsSync(this.indexFile)) {
+        const saved = readJsonSafe<PetSkin[]>(this.indexFile, []);
+        if (Array.isArray(saved)) {
           for (const sk of saved) {
-            if (sk.sprite?.path) this.skins.set(sk.id, sk);
+            if (sk && typeof sk.id === "string" && (sk.sprite?.path || sk.live2d?.model)) {
+              this.skins.set(sk.id, sk);
+            }
           }
         }
-      } catch { /* 索引损坏时忽略，仅保留内置皮肤 */ }
+      }
     }
+  }
+
+  /** 判断某个皮肤 id 是否已在本地注册（不会回退到默认皮肤） */
+  has(id?: string): boolean {
+    return !!id && this.skins.has(id);
   }
 
   list(): PetSkin[] {
@@ -103,13 +111,13 @@ export class PetSkinRegistry {
     this.skins.set(skin.id, skin);
     if (this.indexFile) this.persist();
   }
-  /** G5.5：社区皮肤索引落盘（仅 sprite 皮肤需要重启后恢复） */
+  /** G5.5：社区皮肤索引原子落盘 */
   persist() {
     if (!this.indexFile) return;
-    const community = [...this.skins.values()].filter((x) => x.sprite?.path);
+    const builtinIds = new Set([...LIVE2D_SKINS.map((s) => s.id), SHAPE_SKIN.id, DEFAULT_SKIN.id]);
+    const community = [...this.skins.values()].filter((x) => !builtinIds.has(x.id) && (x.sprite?.path || x.live2d?.model));
     try {
-      mkdirSync(dirname(this.indexFile), { recursive: true });
-      writeFileSync(this.indexFile, JSON.stringify(community, null, 2), "utf8");
+      writeJsonAtomic(this.indexFile, community);
     } catch { /* 落盘失败不影响内存注册 */ }
   }
   /** 取某动作当前帧（frameIndex 轮播） */
@@ -117,7 +125,8 @@ export class PetSkinRegistry {
     const skin = this.get(skinId);
     const frames = skin.frames[action] ?? skin.frames.idle;
     if (!frames.length) return "🙂";
-    return frames[frameIndex % frames.length];
+    const idx = Number.isFinite(frameIndex) ? Math.abs(Math.trunc(frameIndex)) : 0;
+    return frames[idx % frames.length] ?? "🙂";
   }
   /** 动作帧数（循环周期） */
   frameCount(skinId: string | undefined, action: PetAction): number {
@@ -145,5 +154,7 @@ export interface SpriteSheetMeta {
 
 /** 估算 spritesheet 每格尺寸：默认 128px 网格（1536x1872/12 列？实际按检测） */
 export function estimateSpriteGrid(w: number, h: number, rows = 9, cols = 8): { cellW: number; cellH: number } {
-  return { cellW: Math.floor(w / cols), cellH: Math.floor(h / rows) };
+  const safeRows = Math.max(1, Math.trunc(Number(rows) || 9));
+  const safeCols = Math.max(1, Math.trunc(Number(cols) || 8));
+  return { cellW: Math.floor(Math.max(0, w) / safeCols), cellH: Math.floor(Math.max(0, h) / safeRows) };
 }

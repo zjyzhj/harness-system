@@ -55,11 +55,33 @@ export class ToolRegistry {
     return this;
   }
 
+  /** 反注册精确名称工具（Cordis 式插件卸载 / 热重载可逆回收） */
+  unregister(name: string): boolean {
+    const existed = this.exact.delete(name);
+    const fnName = toNativeFnName(name);
+    if (this.nativeToTool.get(fnName) === name) {
+      this.nativeToTool.delete(fnName);
+    }
+    return existed;
+  }
+
   /** 前缀匹配，如 skill: / mcp: / ui. / app.；长前缀优先 */
   registerPrefix(prefix: string, description: ToolDescription, handle: ToolHandler): this {
     this.prefixes.push({ prefix, entry: { description, handle } });
     this.prefixes.sort((a, b) => b.prefix.length - a.prefix.length);
     return this;
+  }
+
+  /** 反注册前缀工具 */
+  unregisterPrefix(prefix: string): boolean {
+    const before = this.prefixes.length;
+    this.prefixes = this.prefixes.filter((p) => p.prefix !== prefix);
+    return this.prefixes.length < before;
+  }
+
+  /** 读取工具元信息（供安全护栏与 Bot 级插件过滤查询 pluginId / sideEffect） */
+  metaOf(name: string): CoreToolMeta | undefined {
+    return this.exact.get(name)?.meta ?? CORE_TOOL_META[name];
   }
 
   has(name: string): boolean {

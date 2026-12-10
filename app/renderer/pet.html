@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file: blob:; connect-src 'self' file: data: blob:;" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file: blob: https:; media-src 'self' data: file: blob:; connect-src 'self' file: data: blob:;" />
 <title>Pet</title>
 <link rel="stylesheet" href="./tokens.css" />
 <link rel="stylesheet" href="./pet.css" />
@@ -10,65 +10,98 @@
 <script src="./studio-theme.js"></script>
 </head>
 <body>
-<div id="pet">
-  <div id="pet-dock" class="pet-dock" role="toolbar" aria-label="桌宠快捷操作">
-    <button type="button" class="dock-btn" data-dock="chat" title="快聊一句" aria-label="快聊一句">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-    </button>
-    <button type="button" class="dock-btn" data-dock="pat" title="摸摸头" aria-label="摸摸头">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
-    </button>
-    <button type="button" class="dock-btn" data-dock="focus" title="番茄专注 25 分钟" aria-label="番茄专注 25 分钟">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
-    </button>
-    <button type="button" class="dock-btn" data-dock="stats" title="成长与外观设置" aria-label="成长与外观设置">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
-    </button>
-    <button type="button" class="dock-btn" data-dock="open" title="打开主窗会话" aria-label="打开主窗会话">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-    </button>
-  </div>
+<div id="pet" data-framing="full">
+  <div id="pet-dock" class="pet-dock hidden" role="toolbar" aria-hidden="true"></div>
   <div id="pet-avatar">
+    <canvas id="pet-fx-back" class="pet-fx-canvas" width="320" height="320" aria-hidden="true"></canvas>
+    <span id="pet-accessory" class="pet-accessory hidden" aria-hidden="true"></span>
     <canvas id="pet-live2d" class="hidden"></canvas>
     <span id="pet-sprite"></span>
+    <canvas id="pet-fx-front" class="pet-fx-canvas" width="320" height="320" aria-hidden="true"></canvas>
     <div id="pet-fx" aria-hidden="true"></div>
-    <div id="pet-drop-ring" aria-hidden="true"><span>松手交给桌宠处理</span></div>
+    <div id="pet-drop-ring" aria-hidden="true">
+      <div class="drop-wheel">
+        <button type="button" class="drop-slot" data-drop-act="summary">📝 智能总结</button>
+        <button type="button" class="drop-slot" data-drop-act="analyze">🔍 深度查错</button>
+        <button type="button" class="drop-slot" data-drop-act="memory">🧠 提炼要点</button>
+        <button type="button" class="drop-slot" data-drop-act="ask">💬 自由提问</button>
+      </div>
+      <span class="drop-hint">松手直接交给桌宠，或拖到上方快捷动作</span>
+    </div>
   </div>
   <div id="pet-shadow" aria-hidden="true"></div>
-  <div id="pet-plate" class="pet-plate">
+  <div id="pet-plate" class="pet-plate" title="双击快聊 · 单击互动 · 右键设置">
     <span id="pet-status" class="status-idle"></span>
-    <span id="pet-name"></span>
-    <span id="pet-lv" class="pet-lv hidden"></span>
+    <span id="pet-live-label" class="pet-live-label"></span>
+    <span id="pet-name" class="pet-name-hidden"></span>
+    <span id="pet-lv" class="pet-lv pet-name-hidden">Lv.1</span>
     <span id="pet-focus-badge" class="pet-focus-badge hidden" title="点击结束专注"></span>
+    <span class="pet-xp-rail pet-name-hidden" aria-hidden="true"><i id="pet-xp-fill"></i></span>
   </div>
 </div>
 
 <div id="bubble" class="bubble hidden">
   <div class="bubble-top">
-    <span id="bubble-bot-tag" class="bubble-bot-tag">桌宠快聊</span>
-    <div id="bubble-actions" class="bubble-actions hidden">
-      <button id="bubble-open" class="bubble-btn" title="在主窗口查看完整对话">主窗查看</button>
-      <button id="bubble-close" class="bubble-btn bubble-icon-btn" title="关闭" aria-label="关闭">
+    <div class="bubble-head-left">
+      <span id="bubble-status-dot" class="bubble-status-dot status-idle"></span>
+      <span id="bubble-bot-tag" class="bubble-bot-tag">桌宠快聊</span>
+      <span id="bubble-ctx-pill" class="bubble-ctx-pill hidden"></span>
+    </div>
+    <div class="bubble-head-right">
+      <div id="bubble-actions" class="bubble-actions hidden">
+        <button id="bubble-open" type="button" class="bubble-btn" title="在主窗口查看完整对话">主窗 ↗</button>
+        <button id="bubble-close" type="button" class="bubble-btn bubble-icon-btn hidden" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <button id="bubble-pin" type="button" class="bubble-icon-btn" title="钉住气泡（不自动收起）" aria-label="钉住气泡">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>
+      </button>
+      <button id="bubble-clear" type="button" class="bubble-icon-btn hidden" title="清空当前气泡对话" aria-label="清空对话">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+      </button>
+      <button id="bubble-x" type="button" class="bubble-x" title="收起（Esc）" aria-label="收起">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
     </div>
-    <button id="bubble-x" type="button" class="bubble-x" title="收起（Esc）" aria-label="收起">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-    </button>
   </div>
   <div id="bubble-text"></div>
-  <div id="bubble-chips" class="bubble-chips hidden">
-    <button type="button" class="b-chip" data-prompt="帮我总结一下今天的重点事项">总结今天</button>
-    <button type="button" class="b-chip" data-prompt="跳一下庆祝">跳个舞</button>
-    <button type="button" class="b-chip" data-action="gallery">换个形象</button>
-    <button type="button" class="b-chip" data-action="focus">专注 25m</button>
-  </div>
-  <div class="bubble-composer">
-    <textarea id="bubble-input" rows="1" placeholder="说点什么，或拖文件给桌宠…"></textarea>
-    <button id="bubble-send" title="发送（Enter）" aria-label="发送">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+  <div id="bubble-consent" class="pet-consent-card hidden" role="region" aria-label="工具授权审批"></div>
+  <div id="bubble-tools-pop" class="bubble-tools-pop hidden" role="toolbar" aria-label="快捷附带工具">
+    <button id="bubble-region" type="button" class="b-tool-pill" title="框选局部截屏（/region）">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+      <span>框选截屏</span>
+    </button>
+    <button id="bubble-shot" type="button" class="b-tool-pill" title="截取全屏给桌宠看（/screen）">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+      <span>看屏幕</span>
+    </button>
+    <button id="bubble-clip" type="button" class="b-tool-pill" title="读取剪贴板内容或图片（/clip）">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="4" rx="1"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2"/></svg>
+      <span>剪贴板</span>
     </button>
   </div>
+  <div id="bubble-chips" class="bubble-chips hidden">
+    <button type="button" class="b-chip" data-action="region"><span class="chip-ico">✂️</span><span>框选截屏</span></button>
+    <button type="button" class="b-chip" data-action="clip"><span class="chip-ico">📋</span><span>读剪贴板</span></button>
+    <button type="button" class="b-chip" data-slot="context" data-prompt="帮我总结一下今天的重点事项"><span class="chip-ico">✨</span><span>总结今日重点</span></button>
+    <button type="button" class="b-chip" data-action="focus"><span class="chip-ico">🍅</span><span>专注 25m</span></button>
+  </div>
+  <div id="bubble-slash" class="bubble-slash hidden" role="listbox" aria-label="快捷指令与技能"></div>
+  <div id="bubble-attach-bar" class="bubble-attach-bar hidden"></div>
+  <div class="bubble-composer">
+    <button id="bubble-tools-toggle" type="button" class="composer-tool" title="截屏 / 剪贴板 / 快捷建议" aria-label="更多工具">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
+    <textarea id="bubble-input" rows="1" placeholder="说点什么，输入 / 用技能…"></textarea>
+    <button id="bubble-mic" type="button" class="bubble-mic" title="语音输入" aria-label="语音输入">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+    </button>
+    <button id="bubble-send" type="button" title="发送（Enter）" aria-label="发送">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+    </button>
+  </div>
+  <span class="bubble-tail" aria-hidden="true"><i class="tail-lg"></i><i class="tail-sm"></i></span>
 </div>
 
 <script src="./vendor/live2dcubismcore.min.js"></script>

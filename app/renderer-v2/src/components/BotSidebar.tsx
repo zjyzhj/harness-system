@@ -259,7 +259,12 @@ export function BotSidebar() {
                   <Settings2 className="h-3.5 w-3.5" />
                 </button>
               </div>
-              <div className="mt-2 text-xs font-semibold text-[var(--fg-primary)]">{masterBot.name}</div>
+              <div className="mt-2 flex items-center gap-1 text-xs font-semibold text-[var(--fg-primary)]">
+                <span>{masterBot.name}</span>
+                {masterBot.petEnabled && (
+                  <span title="桌面宠物在线" className="text-[11px]">🐾</span>
+                )}
+              </div>
               <div className="mt-0.5 line-clamp-1 text-[10.5px] text-[var(--fg-muted)]">
                 {botStatuses[masterBot.id]?.currentTask || masterBot.role || "全局统筹主控"}
               </div>
@@ -455,6 +460,9 @@ export function BotSidebar() {
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1">
                                   <span className="truncate text-xs font-semibold text-[var(--fg-primary)]">{b.name}</span>
+                                  {b.petEnabled && (
+                                    <span title="已开启桌面宠物" className="shrink-0 text-[10.5px]">🐾</span>
+                                  )}
                                   {b.computer && b.computer !== "off" && (
                                     <span title={`已挂载环境：${b.computer}`} className="shrink-0 text-[var(--fg-muted)]">
                                       <Monitor className="h-3 w-3" />

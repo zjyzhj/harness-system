@@ -14,6 +14,7 @@ import {
   Monitor,
   Keyboard,
   Focus,
+  Cat,
 } from "lucide-react";
 import { useAppStore, type SpaceId, type ThemeMode } from "../store/appStore";
 import { playSound } from "../lib/soundscape";
@@ -44,6 +45,8 @@ export function ActivityRail() {
     (s) => s.consents.length + s.inbox.needs.filter((n: any) => n?.kind !== "consent").length,
   );
   const reviewIssuesCount = useAppStore((s) => s.issues.filter((i) => i.status === "in_review").length);
+  const hubSection = useAppStore((s) => s.hubSection);
+  const activePetsCount = useAppStore((s) => s.bots.filter((b) => b.petEnabled).length);
 
   const nextTheme = () => {
     const idx = THEME_CYCLE.indexOf(theme);
@@ -92,6 +95,26 @@ export function ActivityRail() {
       </div>
 
       <div className="flex flex-col items-center gap-1.5 titlebar-no-drag">
+        <button
+          type="button"
+          onClick={() => {
+            playSound("tick", soundEnabled);
+            setSpace("capabilities", "pets");
+          }}
+          title={`桌面宠物舞台与 5000+ 动态衣橱（当前上台：${activePetsCount}）`}
+          aria-label="桌面宠物舞台"
+          aria-pressed={(space === "capabilities" || space === "settings") && hubSection === "pets"}
+          className={`relative flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl transition-colors ${
+            (space === "capabilities" || space === "settings") && hubSection === "pets"
+              ? "bg-emerald-500/15 text-emerald-500 ring-1 ring-emerald-500/40"
+              : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+          }`}
+        >
+          <Cat className="h-[17px] w-[17px]" />
+          {activePetsCount > 0 && (
+            <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
+          )}
+        </button>
         <button
           type="button"
           onClick={() => {

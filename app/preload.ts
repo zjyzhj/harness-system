@@ -4,7 +4,7 @@ const api = {
   skins: {
     list: () => ipcRenderer.invoke("skins:list"),
     download: (input: { id: string; name: string; url: string; rows?: number; cols?: number }) => ipcRenderer.invoke("skins:download", input),
-    setMeta: (id: string, meta: { cellW: number; cellH: number }) => ipcRenderer.invoke("skins:setMeta", id, meta),
+    setMeta: (id: string, meta: { cellW: number; cellH: number; rows?: number }) => ipcRenderer.invoke("skins:setMeta", id, meta),
     recommended: () => ipcRenderer.invoke("skins:recommended"),
     catalog: (query: string) => ipcRenderer.invoke("skins:catalog", query),
     installPetdex: (slug: string, name?: string) => ipcRenderer.invoke("skins:installPetdex", slug, name),
@@ -17,7 +17,7 @@ const api = {
     remove: (id: string) => ipcRenderer.invoke("bots:delete", id),
     update: (id: string, patch: {
       name?: string; role?: string; persona?: string; systemPrompt?: string | null; providerId?: string; model?: string | null; isMaster?: boolean; order?: number;
-      pinned?: boolean; hidden?: boolean; section?: string | null; disabledSkills?: string[] | null;
+      pinned?: boolean; hidden?: boolean; section?: string | null; disabledSkills?: string[] | null; disabledPlugins?: string[] | null; disabledMcpServers?: string[] | null;
       avatar?: { shape: string; color: string }; reasoning?: string; agentCwd?: string | null; dropAgentCwd?: string | null;
       agentCli?: string | null; agentResume?: "auto" | "always" | "once" | null;
       computer?: "off" | "host" | "desktop-local" | "desktop-cloud" | null;
@@ -36,12 +36,18 @@ const api = {
     generate: (id: string, desc: string, style?: string) => ipcRenderer.invoke("persona:generate", id, desc, style),
   },
   pet: {
-    direct: (botId: string, text: string) => ipcRenderer.invoke("pet:direct", botId, text) as Promise<{ handled: boolean; message?: string; chat?: boolean; intent?: string }>,
-    prefs: () => ipcRenderer.invoke("pet:prefs") as Promise<{
+    direct: (botId: string, text: string) => ipcRenderer.invoke("pet:direct", botId, text) as Promise<{ handled: boolean; message?: string; chat?: boolean; intent?: string; via?: string }>,
+    prefs: (botId?: string) => ipcRenderer.invoke("pet:prefs", botId) as Promise<{
       companionChat: boolean; proactiveFollowup: boolean; idleWork: boolean; autoAppearance: boolean;
       agentMaySpawn: boolean; selfEvolve: boolean; autoEvolve: boolean; petVisit: boolean;
       idleMinutes: number; maxChatPerDay: number; maxWorkPerDay: number; maxAppearPerWeek: number;
     }>,
+    setPrefs: (patch: Record<string, unknown>, botId?: string) => ipcRenderer.invoke("pet:setPrefs", patch, botId) as Promise<{
+      companionChat: boolean; proactiveFollowup: boolean; idleWork: boolean; autoAppearance: boolean;
+      agentMaySpawn: boolean; selfEvolve: boolean; autoEvolve: boolean; petVisit: boolean;
+      idleMinutes: number; maxChatPerDay: number; maxWorkPerDay: number; maxAppearPerWeek: number;
+    }>,
+    clearBotPrefs: (botId: string) => ipcRenderer.invoke("pet:clearBotPrefs", botId),
     activity: (botId?: string, limit?: number) => ipcRenderer.invoke("pet:activity", botId, limit) as Promise<Array<{
       at: number; botId: string; kind: string; via: string; note: string; blocked?: boolean;
     }>>,
@@ -275,7 +281,57 @@ const api = {
     visit: (fromId: string, toId: string) => ipcRenderer.invoke("pets:visit", fromId, toId),
     visitHistory: (botId?: string) => ipcRenderer.invoke("pets:visitHistory", botId),
     peers: (botId: string) => ipcRenderer.invoke("pets:peers", botId) as Promise<Array<{ id: string; name: string }>>,
+    setScale: (botId: string, scale: number) => ipcRenderer.invoke("pets:setScale", botId, scale),
+    act: (botId: string, action: string, holdSec?: number) => ipcRenderer.invoke("pets:act", botId, action, holdSec),
+    fx: (botId: string, phrase?: string) => ipcRenderer.invoke("pets:fx", botId, phrase),
+    activeApp: () => ipcRenderer.invoke("pets:activeApp") as Promise<{
+      appName: string | null;
+      category: string;
+      badge: string;
+      greeting: string;
+      contextChip: { id: string; label: string; icon: string; action?: string; prompt?: string };
+    }>,
+    captureScreen: (botId?: string) => ipcRenderer.invoke("pets:captureScreen", botId) as Promise<{
+      ok: boolean;
+      dataUrl?: string;
+      displayName?: string;
+      appName?: string | null;
+      profile?: { appName: string | null; category: string; badge: string; greeting: string };
+      error?: string;
+    }>,
+    readClipboard: () => ipcRenderer.invoke("pets:readClipboard") as Promise<{
+      ok: boolean;
+      kind: string;
+      label: string;
+      text: string;
+      preview: string;
+      suggestedPrompt: string;
+      charCount: number;
+      imageDataUrl?: string;
+      imageSize?: { width: number; height: number };
+      error?: string;
+    }>,
+    snooze: (botId?: string, minutes?: number) => ipcRenderer.invoke("pets:snooze", botId, minutes) as Promise<{ ok: boolean; minutes: number; resumeAt: number }>,
+    move: (botId: string, to: string, distancePx?: number) =>
+      ipcRenderer.invoke("pets:move", botId, to, distancePx) as Promise<{ ok: boolean; message?: string; durationMs?: number; error?: string }>,
+    roam: (botId: string, mode: "on" | "off" | "follow-cursor", durationSec?: number) =>
+      ipcRenderer.invoke("pets:roam", botId, mode, durationSec) as Promise<{ ok: boolean; message?: string; roaming?: boolean; error?: string }>,
+    roamStatus: (botId: string) =>
+      ipcRenderer.invoke("pets:roamStatus", botId) as Promise<{ roaming: boolean; following: boolean; fullscreenDodge: boolean }>,
+    fullscreenDodge: (enabled?: boolean) =>
+      ipcRenderer.invoke("pets:fullscreenDodge", enabled) as Promise<{ enabled: boolean }>,
+    captureRegion: (botId?: string) => ipcRenderer.invoke("pets:captureRegion", botId) as Promise<{
+      ok: boolean;
+      cancelled?: boolean;
+      dataUrl?: string;
+      width?: number;
+      height?: number;
+      appName?: string | null;
+      profile?: { appName: string | null; category: string; badge: string; greeting: string };
+      error?: string;
+    }>,
     setIgnoreMouse: (ignore: boolean) => ipcRenderer.send("pet:setIgnoreMouse", ignore),
+    reportHeight: (height: number) => ipcRenderer.send("pet:height", height),
     drag: (phase: "start" | "end") => ipcRenderer.send("pet:drag", phase),
   },
   sessions: {
@@ -516,6 +572,27 @@ const api = {
     servers: () => ipcRenderer.invoke("mcp:servers"),
     serversAll: () => ipcRenderer.invoke("mcp:serversAll"),
     saveServers: (servers: unknown[]) => ipcRenderer.invoke("mcp:saveServers", servers),
+    reloadServer: (server: unknown) => ipcRenderer.invoke("mcp:reloadServer", server),
+    ping: (serverId: string) =>
+      ipcRenderer.invoke("mcp:ping", serverId) as Promise<{
+        ok: boolean;
+        latencyMs: number;
+        tools: number;
+        resources: number;
+        prompts: number;
+        stderrTail?: string;
+        error?: string;
+      }>,
+    resources: (serverId?: string) => ipcRenderer.invoke("mcp:resources", serverId) as Promise<any[]>,
+    readResource: (serverId: string, uri: string) => ipcRenderer.invoke("mcp:readResource", serverId, uri) as Promise<string>,
+    prompts: (serverId?: string) => ipcRenderer.invoke("mcp:prompts", serverId) as Promise<any[]>,
+    getPrompt: (serverId: string, name: string, args?: Record<string, string>) =>
+      ipcRenderer.invoke("mcp:getPrompt", serverId, name, args) as Promise<string>,
+    diagnostics: (serverId?: string) =>
+      ipcRenderer.invoke("mcp:diagnostics", serverId) as Promise<{
+        stderrByServer: Record<string, string>;
+        recentCalls: Array<{ id: string; serverId: string; tool: string; ok: boolean; durationMs: number; at: number; error?: string }>;
+      }>,
   },
   systemObserve: {
     status: () => ipcRenderer.invoke("systemObserve:status"),
@@ -685,7 +762,13 @@ const api = {
       signSecret?: string;
       targetEmail?: string;
       remoteApproval?: boolean;
+      requireMention?: boolean;
     }) => ipcRenderer.invoke("channels:upsert", input),
+    verify: (input: Record<string, unknown>) =>
+      ipcRenderer.invoke("channels:verify", input) as Promise<{ ok: boolean; botLabel?: string; detail: string }>,
+    reconnect: (id: string) => ipcRenderer.invoke("channels:reconnect", id),
+    events: (channelId?: string, limit?: number) =>
+      ipcRenderer.invoke("channels:events", channelId, limit) as Promise<Array<{ id: string; channelId: string; channelName: string; kind: string; summary: string; at: number }>>,
     setEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke("channels:setEnabled", id, enabled),
     remove: (id: string) => ipcRenderer.invoke("channels:remove", id),
     test: (id: string, text?: string) => ipcRenderer.invoke("channels:test", id, text) as Promise<{ ok: boolean; error?: string }>,
@@ -863,7 +946,7 @@ const api = {
     dlpScrub: (text: string) => ipcRenderer.invoke("extreme:dlpScrub", text) as Promise<{ text: string; redactedCount: number; findings: string[] }>,
     touchIdStatus: () => ipcRenderer.invoke("extreme:touchIdStatus") as Promise<{ available: boolean }>,
     touchIdAuth: (reason?: string) => ipcRenderer.invoke("extreme:touchIdAuth", reason) as Promise<{ ok: boolean; unavailable?: boolean; error?: string }>,
-    tearOffStage: (mode: "diffs" | "timeline" | "artifact" | "board", ctx?: { botId?: string; sessionId?: string }) => ipcRenderer.invoke("extreme:tearOffStage", mode, ctx),
+    tearOffStage: (mode: "diffs" | "timeline" | "artifact" | "plugins" | "board", ctx?: { botId?: string; sessionId?: string }) => ipcRenderer.invoke("extreme:tearOffStage", mode, ctx),
     evolveRecord: (input: { botId: string; kind: "diff_rework" | "undo" | "steer"; note: string; path?: string }) => ipcRenderer.invoke("extreme:evolveRecord", input),
     evolvePending: (botId?: string) => ipcRenderer.invoke("extreme:evolvePending", botId) as Promise<Array<{ id: string; botId: string; rule: string; sourceKind: string; createdAt: number }>>,
     evolvePromote: (id: string) => ipcRenderer.invoke("extreme:evolvePromote", id),
@@ -882,6 +965,102 @@ const api = {
     }>,
     localMcpSetEnabled: (enabled: boolean, port?: number) => ipcRenderer.invoke("extreme:localMcpSetEnabled", enabled, port),
     localMcpRotateToken: () => ipcRenderer.invoke("extreme:localMcpRotateToken"),
+    localMcpWriteClient: (target: "cursor" | "claude_code" | "claude_desktop" | "windsurf" | "antigravity" | "vscode") =>
+      ipcRenderer.invoke("extreme:localMcpWriteClient", target) as Promise<{ ok: boolean; path: string; backupPath?: string; message: string }>,
+  },
+  plugins: {
+    snapshot: () => ipcRenderer.invoke("plugins:snapshot") as Promise<any>,
+    install: (specifier: string, opts?: { approvePermissions?: boolean; secrets?: Record<string, string> }) =>
+      ipcRenderer.invoke("plugins:install", specifier, opts) as Promise<any>,
+    uninstall: (pluginId: string, opts?: { purgeData?: boolean }) =>
+      ipcRenderer.invoke("plugins:uninstall", pluginId, opts) as Promise<{ ok: boolean }>,
+    setEnabled: (pluginId: string, enabled: boolean) =>
+      ipcRenderer.invoke("plugins:setEnabled", pluginId, enabled) as Promise<any>,
+    setExecutionMode: (pluginId: string, mode: "worker" | "in-process") =>
+      ipcRenderer.invoke("plugins:setExecutionMode", pluginId, mode) as Promise<any>,
+    setDevWatch: (pluginId: string, devWatch: boolean) =>
+      ipcRenderer.invoke("plugins:setDevWatch", pluginId, devWatch) as Promise<any>,
+    trustWorkspace: (pluginId: string) =>
+      ipcRenderer.invoke("plugins:trustWorkspace", pluginId) as Promise<any>,
+    reload: (pluginId: string) => ipcRenderer.invoke("plugins:reload", pluginId) as Promise<any>,
+    grantPermission: (pluginId: string, permission: string) =>
+      ipcRenderer.invoke("plugins:grantPermission", pluginId, permission) as Promise<any>,
+    updateConfig: (pluginId: string, configPatch: Record<string, unknown>, secretPatch?: Record<string, string>) =>
+      ipcRenderer.invoke("plugins:updateConfig", pluginId, configPatch, secretPatch) as Promise<any>,
+    healthcheck: (pluginId: string) =>
+      ipcRenderer.invoke("plugins:healthcheck", pluginId) as Promise<{ ok: boolean; message: string; checkedAt: number; latencyMs: number }>,
+    fork: (sourceId: string, opts?: { newId?: string; newName?: string }) =>
+      ipcRenderer.invoke("plugins:fork", sourceId, opts) as Promise<any>,
+    createNoCode: (spec: Record<string, unknown>, secrets?: Record<string, string>) =>
+      ipcRenderer.invoke("plugins:createNoCode", spec, secrets) as Promise<any>,
+    aiGenerate: (prompt: string, opts?: { existingPluginId?: string; fixErrorOnly?: boolean }) =>
+      ipcRenderer.invoke("plugins:aiGenerate", prompt, opts) as Promise<any>,
+    readFiles: (pluginId: string) =>
+      ipcRenderer.invoke("plugins:readFiles", pluginId) as Promise<{ files: Record<string, string> }>,
+    writeFile: (pluginId: string, relPath: string, content: string, autoReload?: boolean) =>
+      ipcRenderer.invoke("plugins:writeFile", pluginId, relPath, content, autoReload) as Promise<any>,
+    testTool: (pluginId: string, toolName: string, args?: Record<string, unknown>) =>
+      ipcRenderer.invoke("plugins:testTool", pluginId, toolName, args) as Promise<{ ok: boolean; output: string; durationMs: number }>,
+    executeCommand: (pluginId: string, commandId: string, args?: Record<string, unknown>) =>
+      ipcRenderer.invoke("plugins:executeCommand", pluginId, commandId, args) as Promise<{ ok: boolean; output: string }>,
+    renderPanel: (pluginId: string, panelId: string, themeMode?: "light" | "dark") =>
+      ipcRenderer.invoke("plugins:renderPanel", pluginId, panelId, themeMode) as Promise<{ title: string; html: string }>,
+    panelRpc: (pluginId: string, method: string, params?: Record<string, unknown>) =>
+      ipcRenderer.invoke("plugins:panelRpc", pluginId, method, params) as Promise<{ ok: boolean; result: unknown }>,
+    addRegistry: (input: { name: string; indexUrl: string; trusted?: boolean }) =>
+      ipcRenderer.invoke("plugins:addRegistry", input) as Promise<any>,
+    removeRegistry: (id: string) =>
+      ipcRenderer.invoke("plugins:removeRegistry", id) as Promise<{ ok: boolean; removed: boolean }>,
+    syncRegistries: () =>
+      ipcRenderer.invoke("plugins:syncRegistries") as Promise<{ synced: number; errors: Record<string, string> }>,
+    pickLocalDir: () =>
+      ipcRenderer.invoke("plugins:pickLocalDir") as Promise<{ canceled: boolean; path?: string }>,
+    pickBundleFile: () =>
+      ipcRenderer.invoke("plugins:pickBundleFile") as Promise<{ canceled: boolean; path?: string }>,
+    exportBundle: (pluginId: string, revealInFinder?: boolean) =>
+      ipcRenderer.invoke("plugins:exportBundle", pluginId, revealInFinder) as Promise<{ ok: boolean; path: string; sha256: string; sizeBytes: number }>,
+    ecosystemSearch: (query: string, opts?: { source?: "all" | "mcp_registry" | "clawhub" | "dsh_catalog" | "github" | "npm"; limit?: number }) =>
+      ipcRenderer.invoke("ecosystem:search", query, opts) as Promise<any>,
+    installOpenMcp: (plan: Record<string, unknown>, envValues?: Record<string, string>, opts?: { jobId?: string }) =>
+      ipcRenderer.invoke("ecosystem:installMcp", plan, envValues, opts) as Promise<any>,
+    installClawHub: (slug: string) =>
+      ipcRenderer.invoke("ecosystem:installClawHub", slug) as Promise<any>,
+    installDsh: (item: Record<string, unknown>, opts?: { forceTranspile?: boolean; mode?: "instant" | "ai" | "auto"; jobId?: string }) =>
+      ipcRenderer.invoke("ecosystem:installDsh", item, opts) as Promise<any>,
+    cancelInstall: (jobId: string, opts?: { fallbackInstant?: boolean }) =>
+      ipcRenderer.invoke("ecosystem:cancelInstall", jobId, opts) as Promise<{ ok: boolean }>,
+    discoverLocalEcosystem: () =>
+      ipcRenderer.invoke("ecosystem:discoverLocal") as Promise<any>,
+    importLocalEcosystem: (payload: { mcpUids?: string[]; skillUids?: string[] }) =>
+      ipcRenderer.invoke("ecosystem:importLocal", payload) as Promise<any>,
+    detectRuntimes: () =>
+      ipcRenderer.invoke("ecosystem:runtimes") as Promise<any[]>,
+    preflightMcp: (cfg: { command?: string; args?: string[]; url?: string }) =>
+      ipcRenderer.invoke("ecosystem:preflightMcp", cfg) as Promise<any>,
+    importExternalPackage: (input: { localDir?: string; githubRepo?: string }) =>
+      ipcRenderer.invoke("ecosystem:importExternalPackage", input) as Promise<any>,
+    listStarterBundles: () =>
+      ipcRenderer.invoke("ecosystem:bundles") as Promise<any[]>,
+    installStarterBundle: (bundleId: string) =>
+      ipcRenderer.invoke("ecosystem:installBundle", bundleId) as Promise<any>,
+    checkEcosystemUpdates: () =>
+      ipcRenderer.invoke("ecosystem:checkUpdates") as Promise<any>,
+    wrapMcpAsPlugin: (serverId: string) =>
+      ipcRenderer.invoke("ecosystem:wrapMcpAsPlugin", serverId) as Promise<any>,
+    mcpOAuthStatuses: () =>
+      ipcRenderer.invoke("mcp:oauthStatuses") as Promise<Record<string, any>>,
+    mcpOAuthStart: (input: { serverId: string; serverUrl: string; clientId?: string; scopes?: string[] }) =>
+      ipcRenderer.invoke("mcp:oauthStart", input) as Promise<any>,
+    mcpOAuthRevoke: (serverId: string) =>
+      ipcRenderer.invoke("mcp:oauthRevoke", serverId) as Promise<{ ok: boolean }>,
+    safeModeToggle: (enable: boolean) =>
+      ipcRenderer.invoke("plugins:safeModeToggle", enable) as Promise<{ ok: boolean; active: boolean; affected: number }>,
+    upgradeEcosystemItem: (item: { kind: "plugin" | "mcp"; id: string; packageName?: string; latestVersion?: string }) =>
+      ipcRenderer.invoke("ecosystem:upgradeItem", item) as Promise<any>,
+    exportEcosystemProfile: (saveDialog = true) =>
+      ipcRenderer.invoke("ecosystem:exportProfile", saveDialog) as Promise<any>,
+    importEcosystemProfile: (rawJson?: string) =>
+      ipcRenderer.invoke("ecosystem:importProfile", rawJson) as Promise<any>,
   },
   quickbar: {
     toggle: () => ipcRenderer.invoke("quickbar:toggle"),
@@ -981,6 +1160,9 @@ const exposedBridge = {
   onIssuesChanged: on("issues:changed"),
   onIssuesLive: on("issues:live"),
   onDryRunChanged: on("dryrun:changed"),
+  onPluginUiEvent: on("plugins:ui-event"),
+  onPluginOpenPanel: on("plugins:open-panel"),
+  onPluginInstallProgress: on("plugins:install-progress"),
   theme: {
     set: (mode: "auto" | "light" | "dark") => ipcRenderer.send("theme:set", mode),
   },

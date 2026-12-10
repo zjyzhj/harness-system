@@ -111,6 +111,10 @@ export interface RuntimeDeps {
   /** 授权中心：MCP 工具、内网地址、工作区外文件、改共享技能都要过它 */
   consent?: ConsentCenter;
   audit?: AuditLog;
+  /** G21：Cordis 式可逆插件微内核（挂载生命周期 Hooks、动态插件工具与 AI Creator 工具链） */
+  plugins?: import("../plugin-kernel").PluginKernel;
+  /** G21：四源联邦插件市场（供智能体检索推荐市场插件） */
+  pluginMarketplace?: import("../plugin-marketplace").PluginMarketplace;
   /**
    * 动作落地判决（可选）。生产默认走模型对照事实；单测可注入，避免假 provider 联网挂死。
    * facts 为 buildActionGroundingFacts 的纯文本。

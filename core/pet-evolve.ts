@@ -52,10 +52,10 @@ export interface EvolveDeps {
   petXp: (botId: string) => number;
   deliver: (botId: string, proposal: EvolveProposal) => void;
   now?: () => number;
-  /** 总闸门：是否允许提出进化（prefs.pet.selfEvolve） */
-  enabled?: () => boolean;
-  /** 是否自动接受（prefs.pet.autoEvolve） */
-  autoApply?: () => boolean;
+  /** 总闸门：是否允许提出进化（支持按 botId 检查单宠覆盖或全局开关） */
+  enabled?: (botId?: string) => boolean;
+  /** 是否自动接受（支持按 botId 检查单宠覆盖或全局开关） */
+  autoApply?: (botId?: string) => boolean;
   /** 工作中则跳过——进化是娱乐提议，不打断干活 */
   isBusy?: (botId: string) => boolean;
   apply: (botId: string, proposal: EvolveProposal) => void;
@@ -75,10 +75,31 @@ const DAY = 24 * HOUR;
 export class PetEvolveEngine {
   private file: string;
   private state: EvolveState;
+  private inflightBots = new Set<string>();
 
   constructor(home: string, private deps: EvolveDeps) {
     this.file = join(home, "pet-evolve.json");
-    this.state = readJsonSafe(this.file, { lastPropose: {}, proposals: [], seen: {} });
+    const loaded = readJsonSafe<EvolveState>(this.file, { lastPropose: {}, proposals: [], seen: {} });
+    this.state = {
+      lastPropose: loaded?.lastPropose && typeof loaded.lastPropose === "object" ? loaded.lastPropose : {},
+      proposals: Array.isArray(loaded?.proposals) ? loaded.proposals : [],
+      seen: loaded?.seen && typeof loaded.seen === "object" ? loaded.seen : {},
+    };
+  }
+
+  private hasSeen(botId: string, key: string): boolean {
+    return !!(this.state.seen[`${botId}:${key}`] || this.state.seen[key]);
+  }
+
+  private markSeen(botId: string, key: string, now: number) {
+    this.state.seen[`${botId}:${key}`] = now;
+  }
+
+  private pruneState(now: number) {
+    this.state.proposals = this.state.proposals.filter((p) => p.status === "pending" || now - p.createdAt < 30 * DAY);
+    for (const [k, ts] of Object.entries(this.state.seen)) {
+      if (typeof ts === "number" && now - ts > 90 * DAY) delete this.state.seen[k];
+    }
   }
 
   listPending(botId?: string): EvolveProposal[] {
@@ -97,32 +118,44 @@ export class PetEvolveEngine {
     const hadLast = botId in this.state.lastPropose;
     this.state.proposals = this.state.proposals.filter((p) => p.botId !== botId);
     delete this.state.lastPropose[botId];
-    if (this.state.proposals.length === before && !hadLast) return;
+    let seenChanged = false;
+    const prefix = `${botId}:`;
+    for (const k of Object.keys(this.state.seen)) {
+      if (k.startsWith(prefix)) {
+        delete this.state.seen[k];
+        seenChanged = true;
+      }
+    }
+    if (this.state.proposals.length === before && !hadLast && !seenChanged) return;
     writeJsonAtomic(this.file, this.state);
   }
 
   /** 定期观察：每 bot 最多每天一条提议；优先模型发明，规则兜底 */
   async tick(): Promise<EvolveProposal | null> {
-    if (this.deps.enabled && !this.deps.enabled()) return null;
     const now = this.deps.now?.() ?? Date.now();
     for (const bot of this.deps.bots().filter((b) => b.petEnabled)) {
+      if (this.deps.enabled && !this.deps.enabled(bot.id)) continue;
       if (this.deps.isBusy?.(bot.id)) continue;
+      if (this.inflightBots.has(bot.id)) continue;
       if (now - (this.state.lastPropose[bot.id] ?? 0) < DAY) continue;
-      const proposal = (await this.observeSmart(bot, now)) || this.observe(bot, now);
-      if (!proposal) continue;
-      this.state.lastPropose[bot.id] = now;
-      this.state.seen[proposal.id] = now;
-      // 同 title 指纹，避免模型反复提同一句
-      this.state.seen[`t:${hash(proposal.title)}`] = now;
-      this.state.proposals.push(proposal);
-      this.state.proposals = this.state.proposals.filter((p) => p.status === "pending" || now - p.createdAt < 30 * DAY);
-      writeJsonAtomic(this.file, this.state);
-      if (this.deps.autoApply?.()) {
-        this.accept(proposal.id);
-      } else {
-        this.deps.deliver(bot.id, proposal);
+      this.inflightBots.add(bot.id);
+      try {
+        const proposal = (await this.observeSmart(bot, now)) || this.observe(bot, now);
+        if (!proposal) continue;
+        this.state.lastPropose[bot.id] = now;
+        this.markSeen(bot.id, `t:${hash(proposal.title)}`, now);
+        this.state.proposals.push(proposal);
+        this.pruneState(now);
+        writeJsonAtomic(this.file, this.state);
+        if (this.deps.autoApply?.(bot.id)) {
+          this.accept(proposal.id);
+        } else {
+          this.deps.deliver(bot.id, proposal);
+        }
+        return proposal;
+      } finally {
+        this.inflightBots.delete(bot.id);
       }
-      return proposal;
     }
     return null;
   }
@@ -132,7 +165,7 @@ export class PetEvolveEngine {
     const msgs = this.deps.recentUserMessages(bot.id, 12);
     const texts = msgs.map((m) => contentText(m.content)).filter(Boolean);
     if (!texts.length) return null;
-    const xp = this.deps.petXp(bot.id);
+    const xp = Math.max(0, this.deps.petXp(bot.id) || 0);
     const level = Math.floor(Math.sqrt(xp / 100)) + 1;
     try {
       const drafted = await this.deps.invent(bot, {
@@ -145,7 +178,7 @@ export class PetEvolveEngine {
       const kinds: EvolveKind[] = ["play", "work_style", "habit", "skill_hint"];
       const kind = kinds.includes(drafted.kind) ? drafted.kind : "habit";
       const title = drafted.title.trim().slice(0, 40);
-      if (this.state.seen[`t:${hash(title)}`]) return null;
+      if (this.hasSeen(bot.id, `t:${hash(title)}`)) return null;
       return this.make(bot, kind, title, drafted.detail.trim().slice(0, 200), {
         personaAppend: drafted.personaAppend?.trim().slice(0, 120),
         memory: drafted.memory?.content
@@ -157,8 +190,17 @@ export class PetEvolveEngine {
     }
   }
 
+  private findPendingById(id: string): EvolveProposal | undefined {
+    const q = String(id || "").trim();
+    if (!q) return undefined;
+    return (
+      this.state.proposals.find((x) => x.status === "pending" && x.id === q)
+      ?? (q.length >= 6 ? this.state.proposals.find((x) => x.status === "pending" && x.id.startsWith(q)) : undefined)
+    );
+  }
+
   accept(id: string): EvolveProposal | null {
-    const p = this.state.proposals.find((x) => x.id === id && x.status === "pending");
+    const p = this.findPendingById(id);
     if (!p) return null;
     p.status = "accepted";
     this.deps.apply(p.botId, p);
@@ -167,7 +209,7 @@ export class PetEvolveEngine {
   }
 
   reject(id: string): EvolveProposal | null {
-    const p = this.state.proposals.find((x) => x.id === id && x.status === "pending");
+    const p = this.findPendingById(id);
     if (!p) return null;
     p.status = "rejected";
     writeJsonAtomic(this.file, this.state);
@@ -175,28 +217,33 @@ export class PetEvolveEngine {
   }
 
   /**
-   * XP 跨级时的娱乐钩子：若今日尚未提议且有聊天素材，顺带观察一条。
+   * XP 跨级时的娱乐钩子：若今日尚未提议，优先模型观察，无模型则走规则兜底。
    * 不阻塞宿主；工作中直接跳过。
    */
   async onLevelUp(botId: string, level: number): Promise<EvolveProposal | null> {
-    if (this.deps.enabled && !this.deps.enabled()) return null;
+    if (this.deps.enabled && !this.deps.enabled(botId)) return null;
     if (this.deps.isBusy?.(botId)) return null;
+    if (this.inflightBots.has(botId)) return null;
     const bot = this.deps.bots().find((b) => b.id === botId);
     if (!bot?.petEnabled) return null;
     const now = this.deps.now?.() ?? Date.now();
     if (now - (this.state.lastPropose[bot.id] ?? 0) < DAY) return null;
-    // 临时把一条「升级」线索塞进 observeSmart 的 messages 语境：通过 invent user 侧已有 level
-    const proposal = (await this.observeSmart(bot, now)) || null;
-    if (!proposal) return null;
-    proposal.detail = `（Lv.${level} 娱乐成长）` + proposal.detail;
-    this.state.lastPropose[bot.id] = now;
-    this.state.seen[proposal.id] = now;
-    this.state.seen[`t:${hash(proposal.title)}`] = now;
-    this.state.proposals.push(proposal);
-    writeJsonAtomic(this.file, this.state);
-    if (this.deps.autoApply?.()) this.accept(proposal.id);
-    else this.deps.deliver(bot.id, proposal);
-    return proposal;
+    this.inflightBots.add(botId);
+    try {
+      const proposal = (await this.observeSmart(bot, now)) || this.observe(bot, now);
+      if (!proposal) return null;
+      proposal.detail = `（Lv.${level} 娱乐成长）` + proposal.detail;
+      this.state.lastPropose[bot.id] = now;
+      this.markSeen(bot.id, `t:${hash(proposal.title)}`, now);
+      this.state.proposals.push(proposal);
+      this.pruneState(now);
+      writeJsonAtomic(this.file, this.state);
+      if (this.deps.autoApply?.(botId)) this.accept(proposal.id);
+      else this.deps.deliver(bot.id, proposal);
+      return proposal;
+    } finally {
+      this.inflightBots.delete(botId);
+    }
   }
 
   /** 用户说「好 / 接受进化」时，取该 bot 最近一条 pending */
@@ -215,15 +262,15 @@ export class PetEvolveEngine {
     const texts = msgs.map((m) => contentText(m.content)).filter(Boolean);
     const joined = texts.join("\n");
     const mem = this.deps.memory(bot.id);
-    const xp = this.deps.petXp(bot.id);
+    const xp = Math.max(0, this.deps.petXp(bot.id) || 0);
     const level = Math.floor(Math.sqrt(xp / 100)) + 1;
 
     // 1) 用户纠正 / 「以后都」→ habit
     const ruleHit = texts.find((t) => /以后(都|要|别)|从现在起|不要再|记住：|规范：/.test(t));
     if (ruleHit) {
       const key = `habit:${hash(ruleHit.slice(0, 40))}`;
-      if (!this.state.seen[key]) {
-        this.state.seen[key] = now;
+      if (!this.hasSeen(bot.id, key)) {
+        this.markSeen(bot.id, key, now);
         return this.make(bot, "habit", "把这句话记成我的规矩？", ruleHit.slice(0, 120), {
           memory: { kind: "rule", content: ruleHit.replace(/^[\s　]+/, "").slice(0, 200) },
         });
@@ -234,8 +281,8 @@ export class PetEvolveEngine {
     const workTheme = detectTheme(joined);
     if (workTheme) {
       const key = `skill:${workTheme}`;
-      if (!this.state.seen[key] && countTheme(texts, workTheme) >= 3) {
-        this.state.seen[key] = now;
+      if (!this.hasSeen(bot.id, key) && countTheme(texts, workTheme) >= 3) {
+        this.markSeen(bot.id, key, now);
         return this.make(bot, "skill_hint", `要不要把「${workTheme}」沉淀成我的技能？`,
           `最近多次聊到${workTheme}。同意的话，下次你说「做${workTheme}」我会按固定流程来（仍要你说一声才真正 skill.save）。`, {
             personaAppend: `擅长协助用户处理「${workTheme}」相关事务。`,
@@ -246,8 +293,8 @@ export class PetEvolveEngine {
     // 3) 升级 → play（娱乐向）
     if (level >= 2) {
       const key = `play:lv${level}`;
-      if (!this.state.seen[key]) {
-        this.state.seen[key] = now;
+      if (!this.hasSeen(bot.id, key)) {
+        this.markSeen(bot.id, key, now);
         return this.make(bot, "play", `我升到 Lv.${level} 了，要更活泼一点吗？`,
           "同意的话，我会偶尔用更俏皮的口气跟你打招呼；随时说「安静一点」就能收回。", {
             personaAppend: "互动时语气可以更活泼一点，带一点玩笑，但仍以帮用户把事办成优先。",
@@ -259,8 +306,8 @@ export class PetEvolveEngine {
     // 4) 工作风格：用户常说「简短 / 详细」
     if (/简洁|短一点|少废话/.test(joined) && !mem.some((m) => /简洁|简短/.test(m.content))) {
       const key = "work:brief";
-      if (!this.state.seen[key]) {
-        this.state.seen[key] = now;
+      if (!this.hasSeen(bot.id, key)) {
+        this.markSeen(bot.id, key, now);
         return this.make(bot, "work_style", "以后默认回复短一点？",
           "看你最近常嫌话多。同意的话，我默认先给结论，细节你要再展开。", {
             personaAppend: "默认先给结论，控制篇幅；用户要细节时再展开。",

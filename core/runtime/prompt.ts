@@ -24,10 +24,59 @@ export type PromptExtras = {
 
 export class PromptBuilder {
   private extras: PromptExtras = {};
+  private pluginExtras = new Map<string, PromptExtras>();
   constructor(private deps: RuntimeDeps, private toolsPrompt: (opts?: { compactForNative?: boolean; allowTool?: (name: string) => boolean }) => string) {}
 
   setExtras(extras: PromptExtras): void {
     this.extras = extras;
+  }
+
+  /** G21：可逆挂载多插件 Prompt 扩展（单插件单段 ≤2000 字，总附加 ≤8000 字，保护前缀缓存与上下文预算） */
+  addExtras(id: string, extras: PromptExtras): () => void {
+    this.pluginExtras.set(id, extras);
+    return () => {
+      this.pluginExtras.delete(id);
+    };
+  }
+
+  private collectStableExtras(bot: Bot): string {
+    const chunks: string[] = [];
+    const base = this.extras.stableFact?.(bot)?.trim();
+    if (base) chunks.push(base);
+    let budget = 8_000;
+    for (const [pid, ex] of this.pluginExtras) {
+      if ((bot.disabledPlugins ?? []).includes(pid)) continue;
+      if (budget <= 0) break;
+      try {
+        const s = ex.stableFact?.(bot)?.trim();
+        if (s) {
+          const clipped = s.slice(0, Math.min(2_000, budget));
+          chunks.push(clipped);
+          budget -= clipped.length;
+        }
+      } catch { /* ignore faulty plugin extra */ }
+    }
+    return chunks.join("\n\n");
+  }
+
+  private collectVolatileExtras(bot: Bot, query: string): string {
+    const chunks: string[] = [];
+    const base = this.extras.volatile?.(bot, query)?.trim();
+    if (base) chunks.push(base);
+    let budget = 8_000;
+    for (const [pid, ex] of this.pluginExtras) {
+      if ((bot.disabledPlugins ?? []).includes(pid)) continue;
+      if (budget <= 0) break;
+      try {
+        const s = ex.volatile?.(bot, query)?.trim();
+        if (s) {
+          const clipped = s.slice(0, Math.min(2_000, budget));
+          chunks.push(clipped);
+          budget -= clipped.length;
+        }
+      } catch { /* ignore faulty plugin extra */ }
+    }
+    return chunks.join("\n\n");
   }
 
   /**
@@ -77,8 +126,8 @@ export class PromptBuilder {
     if (demo && (demo.isRecording(bot.id) || isDemoTopic(query))) {
       parts.push(demo.playbook(bot.id));
     }
-    const extra = this.extras.volatile?.(bot, query);
-    if (extra?.trim()) parts.push(extra.trim());
+    const extra = this.collectVolatileExtras(bot, query);
+    if (extra) parts.push(extra);
     parts.push(formatCodingDirLine(bot));
     if (bot.agentCwd && this.deps.codingThreads) {
       const stub = threadStub(this.deps.codingThreads.get(bot.id, bot.agentCwd));
@@ -107,12 +156,24 @@ export class PromptBuilder {
         const req = new Set<string>(schema?.required ?? []);
         return props.length ? ` 参数 {${props.map((k) => (req.has(k) ? `${k}*` : k)).join(", ")}}` : "";
       };
-      const mcpTools = this.deps.mcp?.listTools().map((t) => `- mcp:${t.serverId}/${t.name}: ${(t.description ?? t.name).split("\n")[0].slice(0, 160)}${mcpParams(t.inputSchema)}`).join("\n") ?? "";
+      const blockedMcps = new Set(bot.disabledMcpServers ?? []);
+      const mcpTools = this.deps.mcp
+        ?.listTools()
+        .filter((t) => !blockedMcps.has(t.serverId))
+        .map((t) => `- mcp:${t.serverId}/${t.name}: ${(t.description ?? t.name).split("\n")[0].slice(0, 160)}${mcpParams(t.inputSchema)}`)
+        .join("\n") ?? "";
+      const mcpResources = this.deps.mcp
+        ?.listResources?.()
+        .filter((r) => !blockedMcps.has(r.serverId))
+        .slice(0, 12)
+        .map((r) => `- ${r.serverId} · ${r.uri} (${r.name})`)
+        .join("\n") ?? "";
       const allowTool = buildToolFilter(bot, this.deps);
       const tools = [
         this.toolsPrompt({ compactForNative: !!opts?.nativeTools, allowTool }),
         skills ? `【技能】\n${skills}` : "",
         mcpTools ? `【MCP 工具】\n${mcpTools}` : "",
+        mcpResources ? `【MCP 资源（可用 mcp.read_resource 读取）】\n${mcpResources}` : "",
       ].filter(Boolean).join("\n\n");
       if (tools) {
         parts.push(opts?.nativeTools
@@ -179,7 +240,7 @@ export class PromptBuilder {
 
     const app = `【软件现状】\n${this.appSnapshot(bot).lines.join("\n")}`;
     const demoBrief = this.deps.demo?.brief(bot.id)?.trim();
-    const side = this.extras.stableFact?.(bot)?.trim();
+    const side = this.collectStableExtras(bot);
     const onboard = this.shareOnboardSection(bot);
     const blocks = [team, demoBrief, side, app, config, onboard].filter(Boolean);
     return `${blocks.join("\n\n")}\n\n以上是这个软件当前的真实状态。用户问到软件里的任何东西（bot、群聊、定时任务、项目、技能、配置），以这里为准回答，并附上可点的引用；这里没写全或要细节时调用 app.state 查，不要说「看不到 / 没有这类信息」。如果你之前在对话里说过查不到或说错了，直接按这里纠正。`;

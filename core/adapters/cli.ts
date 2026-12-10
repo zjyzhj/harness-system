@@ -91,7 +91,10 @@ export async function completeCli(
     const env = mergeCliEnv(cli, p);
     const { agentBin } = await import("../coding-agents");
     const cmd = agentBin(cli) ?? resolveCliBin(CLI_BIN[cli] ?? cli);
-    const r = await runQuiet(cmd, args, { timeoutMs: 180_000, env });
+    const r = await runQuiet(cmd, args, { timeoutMs: 180_000, env, signal });
+    if (signal?.aborted) {
+      throw new Error(`${cli} CLI 调用已超时或取消`);
+    }
     if (r.code !== 0) {
       throw new Error(formatCliError(cli, r.code, r.stderr.trim().slice(0, 300) || r.stdout.trim().slice(0, 300)));
     }
@@ -471,8 +474,16 @@ function extractOutput(stdout: string, outFile?: string): string {
   return stdout.trim();
 }
 
-function runQuiet(cmd: string, args: string[], opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }): Promise<{ code: number; stdout: string; stderr: string }> {
+function runQuiet(
+  cmd: string,
+  args: string[],
+  opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal },
+): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
+    if (opts?.signal?.aborted) {
+      resolve({ code: -1, stdout: "", stderr: "aborted" });
+      return;
+    }
     let proc: ReturnType<typeof spawn>;
     try {
       // opts.env 若已是完整 env（mergeCliEnv）直接用；否则在 process.env 上合并并剥掉 Agent 劫持变量
@@ -494,10 +505,32 @@ function runQuiet(cmd: string, args: string[], opts?: { timeoutMs?: number; env?
       return;
     }
     let out = "", err = "";
-    const to = setTimeout(() => { proc.kill(); }, opts?.timeoutMs ?? 60_000);
+    let settled = false;
+    const killHard = () => {
+      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+      setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+      }, 800);
+    };
+    const finish = (res: { code: number; stdout: string; stderr: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(to);
+      opts?.signal?.removeEventListener("abort", onAbort);
+      resolve(res);
+    };
+    const onAbort = () => {
+      killHard();
+      finish({ code: -1, stdout: out, stderr: err || "aborted" });
+    };
+    opts?.signal?.addEventListener("abort", onAbort, { once: true });
+    const to = setTimeout(() => {
+      killHard();
+      finish({ code: -1, stdout: out, stderr: err || "timeout" });
+    }, opts?.timeoutMs ?? 60_000);
     proc.stdout!.on("data", (d) => (out += d.toString()));
     proc.stderr!.on("data", (d) => (err += d.toString()));
-    proc.on("close", (code) => { clearTimeout(to); resolve({ code: code ?? -1, stdout: out, stderr: err }); });
-    proc.on("error", (e) => { clearTimeout(to); resolve({ code: -1, stdout: "", stderr: e.message }); });
+    proc.on("close", (code) => finish({ code: code ?? -1, stdout: out, stderr: err }));
+    proc.on("error", (e) => finish({ code: -1, stdout: "", stderr: e.message }));
   });
 }

@@ -1,6 +1,7 @@
 import React, { Component, Suspense, lazy, useEffect, useRef, useState } from "react";
 import { RotateCw, X } from "lucide-react";
 import { useAppStore, type StageTab } from "./store/appStore";
+import { getBridge, formatError } from "./lib/bridge";
 import { ActivityRail } from "./components/ActivityRail";
 import { BotSidebar } from "./components/BotSidebar";
 import { ChatWorkspace } from "./components/ChatWorkspace";
@@ -121,6 +122,7 @@ export function App() {
   const warRoomMode = useAppStore((s) => s.warRoomMode);
   const setWarRoomMode = useAppStore((s) => s.setWarRoomMode);
   const zenMode = useAppStore((s) => s.zenMode);
+  const pushToast = useAppStore((s) => s.pushToast);
   const [isNarrow, setIsNarrow] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 920 : false));
   const prevNarrowRef = useRef(isNarrow);
 
@@ -136,7 +138,7 @@ export function App() {
       if (detachedSessionId) await selectSession(detachedSessionId);
       if (detachedMode === "board") {
         setSpace("board");
-      } else if (detachedMode === "diffs" || detachedMode === "timeline" || detachedMode === "artifact") {
+      } else if (detachedMode === "diffs" || detachedMode === "timeline" || detachedMode === "artifact" || detachedMode === "plugins") {
         setSpace("chat");
         openStage(detachedMode as StageTab);
       }
@@ -156,6 +158,49 @@ export function App() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, [setSidebarOpen]);
+
+  // G21：支持从 Finder 直接把 .hplugin.tgz / .hplugin 离线插件包拖进窗口任意位置一键安装
+  useEffect(() => {
+    const onDragOver = (e: DragEvent) => {
+      const items = Array.from(e.dataTransfer?.items ?? []);
+      if (items.some((it) => it.kind === "file")) {
+        e.preventDefault();
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      const files = Array.from(e.dataTransfer?.files ?? []) as Array<File & { path?: string }>;
+      const pkg = files.find(
+        (f) => f.name.endsWith(".hplugin.tgz") || f.name.endsWith(".hplugin"),
+      );
+      if (!pkg?.path) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const api = getBridge();
+      if (!api?.plugins) return;
+      void api.plugins
+        .install(pkg.path)
+        .then((res) => {
+          if (res?.ok) {
+            pushToast({
+              tone: "success",
+              title: `已拖拽安装插件「${res.plugin?.manifest?.name || pkg.name}」`,
+            });
+            setSpace("capabilities", "plugins");
+          } else {
+            pushToast({ tone: "error", title: "拖拽安装插件失败", detail: res?.error });
+          }
+        })
+        .catch((err) => {
+          pushToast({ tone: "error", title: "拖拽安装异常", detail: formatError(err) });
+        });
+    };
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [pushToast, setSpace]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -238,7 +283,7 @@ export function App() {
       </div>
     );
   }
-  if (detachedMode === "diffs" || detachedMode === "timeline" || detachedMode === "artifact") {
+  if (detachedMode === "diffs" || detachedMode === "timeline" || detachedMode === "artifact" || detachedMode === "plugins") {
     return (
       <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--fg-primary)]">
         <LiveStage standalone />

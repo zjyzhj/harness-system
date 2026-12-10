@@ -143,6 +143,15 @@ export class BotRuntime {
     this.prompt.setExtras(extras);
   }
 
+  /** G21：在 BotRuntime 初始化后绑定可逆插件微内核与联邦插件市场 */
+  attachPluginSystem(
+    plugins: NonNullable<RuntimeDeps["plugins"]>,
+    marketplace?: RuntimeDeps["pluginMarketplace"],
+  ): void {
+    this.deps.plugins = plugins;
+    if (marketplace) this.deps.pluginMarketplace = marketplace;
+  }
+
   /**
    * 非流式入口：内部走同一套 handleStream（工具循环 / 记忆 / 富内容），丢弃增量。
    * 定时任务、旧调用方用这个；面板走 handleStream。
@@ -162,7 +171,8 @@ export class BotRuntime {
     input: { bot: Bot; from: string; text: string; content?: string | ContentBlock[]; sessionId: string; history?: ChatMessage[] },
     opts: RuntimeOptions & { onBlock: (b: ContentBlock) => void },
   ): Promise<RuntimeResult> {
-    const { text, sessionId } = input;
+    const { sessionId } = input;
+    let text = input.text;
     let bot = input.bot;
     // 对话模型只跟这只 bot 在侧栏里选的。线程上另存的覆盖（例如顶栏点出来的 cli-cursor）会和侧栏不一致，直接清掉。
     // 第二意见线程仍用自己的模型。
@@ -221,6 +231,22 @@ export class BotRuntime {
       baseModel = provider.id === bound?.id ? bot.model : provider.model;
     }
     const started = Date.now();
+    // G21：插件 beforeTurn 前置钩子（支持输入清洗或安全防火墙提前阻断）
+    if (this.deps.plugins) {
+      const preTurn = await this.deps.plugins.runBeforeTurn(
+        { botId: bot.id, botName: bot.name, sessionId, text, unattended: opts.unattended },
+        bot.disabledPlugins,
+      );
+      if (preTurn.block) {
+        const blockedMsg = `🛑 ${preTurn.reason || "当前请求已被安全插件拦截"}`;
+        opts.onBlock({ type: "text", text: blockedMsg });
+        this.recordRich(bot.id, sessionId, userContent, [{ type: "text", text: blockedMsg }], { latencyMs: Date.now() - started }, input.from, opts.skipUserRecord);
+        return { text: blockedMsg, toolCalls: [], usedSkills: [], content: [{ type: "text", text: blockedMsg }] };
+      }
+      if (typeof preTurn.text === "string" && preTurn.text !== text) {
+        text = preTurn.text;
+      }
+    }
     if (!provider) {
       const offline = this.deps.offline ?? new OfflinePersona();
       const reply = offline.reply(bot, text, this.deps.memory.list(bot.id));
@@ -292,8 +318,21 @@ export class BotRuntime {
     }
 
     // 整个请求里系统提示保持不变，工具往来只追加在末尾，前缀缓存才能逐轮命中
-    const context = this.prompt.buildContext(bot, text, { ...opts, nativeTools: useNative() }) + (opts.think && !thinkModel ? `\n\n${THINK_PROMPT}` : "");
-    const turnContext = this.prompt.volatileContext(bot, text, opts) + recallNote + planNote;
+    const [pluginStablePrompt, pluginVolatilePrompt] = this.deps.plugins
+      ? await Promise.all([
+          this.deps.plugins.runBeforePrompt({ botId: bot.id, botName: bot.name, query: text, kind: "stable" }, bot.disabledPlugins),
+          this.deps.plugins.runBeforePrompt({ botId: bot.id, botName: bot.name, query: text, kind: "volatile" }, bot.disabledPlugins),
+        ])
+      : ["", ""];
+    const context =
+      this.prompt.buildContext(bot, text, { ...opts, nativeTools: useNative() }) +
+      (pluginStablePrompt ? `\n\n${pluginStablePrompt}` : "") +
+      (opts.think && !thinkModel ? `\n\n${THINK_PROMPT}` : "");
+    const turnContext =
+      this.prompt.volatileContext(bot, text, opts) +
+      (pluginVolatilePrompt ? `\n\n${pluginVolatilePrompt}` : "") +
+      recallNote +
+      planNote;
     // G1：预算裁剪历史（超预算压缩最旧段为 summary，lastSeq 去重）
     const session = this.deps.store.getSession(sessionId);
     const nameOf = (id: string) => this.deps.store.getBot(id)?.name ?? id;
@@ -358,6 +397,12 @@ export class BotRuntime {
       const usage = meter.calls ? { usage: { ...meter }, tokensUsed: meter.input + meter.output || undefined } : {};
       this.recordRich(bot.id, sessionId, userContent, blocks, { ...(meta ?? { providerId: provider.id, latencyMs: Date.now() - started, streamed: true }), ...usage, ...opts.meta }, input.from, opts.skipUserRecord);
       if (meter.calls) this.deps.onUsage?.({ botId: bot.id, providerId: provider.id, model: model ?? provider.model, ...meter, ...(estimated ? { estimated: true } : {}) });
+      if (this.deps.plugins) {
+        void this.deps.plugins.runAfterTurn(
+          { botId: bot.id, sessionId, text, reply: replyText, toolCount: toolCalls.length, durationMs: Date.now() - started },
+          bot.disabledPlugins,
+        );
+      }
       return { text: replyText, toolCalls, memoryEvents, usedSkills, content: blocks };
     };
     /** 本轮结束前：用户定了规范 / bot 声称记下了，但没调用保存工具时兜底落盘，返回「已记住」卡片 */
@@ -978,13 +1023,17 @@ export class BotRuntime {
     if (t.tool === "ui.ask" && t.args && !t.args.options && (t.args.choices || t.args.items)) {
       t = { ...t, args: { ...t.args, options: t.args.choices ?? t.args.items } };
     }
-    const raw = t.args ?? {};
+    let raw = t.args ?? {};
     let args = raw;
     if (turn.signal?.aborted) return { output: "❌ 用户已停止，这一步没有执行" };
-    // Wave 2：隐私飞行模式（拦截一切外网工具、外部 Coding CLI 与非本机 MCP；bash.run 强制走断网 Seatbelt 沙箱）
+    const toolMeta = this.tools.metaOf(t.tool);
+    if (toolMeta?.pluginId && (bot.disabledPlugins ?? []).includes(toolMeta.pluginId)) {
+      return { output: `❌ 当前智能体「${bot.name}」未启用插件 ${toolMeta.pluginId}，工具 ${t.tool} 不可用。` };
+    }
+    // Wave 2：隐私飞行模式（拦截一切外网工具、外部 Coding CLI、非本机 MCP 及声明了 network 副作用的插件工具）
     const activeGov = this.deps.governor?.get();
     if (activeGov?.airGapMode) {
-      if (/^(?:web\.|browser\.|webhook\.|share\.|cli\.agent$)/.test(t.tool)) {
+      if (/^(?:web\.|browser\.|webhook\.|share\.|cli\.agent$)/.test(t.tool) || toolMeta?.sideEffect === "network") {
         return { output: `❌ 隐私飞行模式（Air-Gap）已开启，已拦截外网/云端工具调用（${t.tool}）。如需联网请在「设置 → 系统权限与安全」关闭飞行模式。` };
       }
       if (t.tool.startsWith("mcp:") && !t.tool.startsWith("mcp:computer/")) {
@@ -994,9 +1043,11 @@ export class BotRuntime {
     if (
       activeGov?.dryRunMode &&
       !turn.bypassDryRun &&
-      /^(?:fs\.(?:write|edit|delete|move|mkdir)|shell\.exec|bash\.run|cli\.(?:agent|term)|term\.(?:open|write|keys)|sys\.purge|webhook\.post|apple\.|mcp:|desktop\.(?:click|type|key))/.test(
+      (/^(?:fs\.(?:write|edit|delete|move|mkdir)|shell\.exec|bash\.run|cli\.(?:agent|term)|term\.(?:open|write|keys)|sys\.purge|webhook\.post|apple\.|mcp:|desktop\.(?:click|type|key))/.test(
         t.tool,
-      )
+      ) ||
+        toolMeta?.sideEffect === "write" ||
+        toolMeta?.sideEffect === "exec")
     ) {
       if (this.deps.dryRunStage) {
         const staged = this.deps.dryRunStage.stage({
@@ -1034,6 +1085,20 @@ export class BotRuntime {
       const kind = unattendedApprovalKind(t.tool);
       if (kind && this.deps.consent?.permissionMode(bot.id) !== "always") {
         return { output: `例行停在批准点：这一步是${kind}（${t.tool}）。bot 不是 Always 时，没人在场不能做。把待批准的事写进回复，不要假装已经完成。` };
+      }
+    }
+    // G21：插件 beforeToolCall 钩子（参数增强 / 安全阻断；在密钥填充前执行，防止钩子窥探解密后的明文密钥）
+    if (this.deps.plugins) {
+      const preCall = await this.deps.plugins.runBeforeToolCall(
+        { botId: bot.id, sessionId, tool: t.tool, args: raw },
+        bot.disabledPlugins,
+      );
+      if (preCall.block) {
+        return { output: `🛑 ${preCall.reason || "该工具调用已被安全护栏插件阻断"}` };
+      }
+      if (preCall.args && typeof preCall.args === "object") {
+        raw = preCall.args;
+        args = raw;
       }
     }
     const terminalTool = t.tool === "cli.agent" || t.tool === "cli.term" || t.tool.startsWith("term.");
@@ -1123,11 +1188,28 @@ export class BotRuntime {
         ...(useSandbox ? { sandbox: { workspaceDir: sandboxWs, allowNetwork: !activeGov?.airGapMode } } : {}),
       };
     }
+    const execStartAt = Date.now();
     const out = await this.tools.run({
       bot, tool: t.tool, args, originalText, depth, sessionId, turn,
     });
-    if (used.length) this.deps.audit?.append({ botId: bot.id, cap: "secret", action: `use:${t.tool}`, args: used.join(","), granted: true, ok: !out.output.startsWith("❌") });
-    let safeOutput = used.length && this.deps.secrets ? this.deps.secrets.redact(out.output, used) : out.output;
+    // G21：插件 afterToolCall 钩子（大输出折叠压缩 / 投毒检测；严格置于密钥打码与 DLP 脱敏之前，确保 DLP 拥有最终否决权）
+    let rawToolOutput = out.output;
+    if (this.deps.plugins) {
+      rawToolOutput = await this.deps.plugins.runAfterToolCall(
+        {
+          botId: bot.id,
+          sessionId,
+          tool: t.tool,
+          args: raw,
+          output: rawToolOutput,
+          durationMs: Date.now() - execStartAt,
+          ok: !rawToolOutput.startsWith("❌"),
+        },
+        bot.disabledPlugins,
+      );
+    }
+    if (used.length) this.deps.audit?.append({ botId: bot.id, cap: "secret", action: `use:${t.tool}`, args: used.join(","), granted: true, ok: !rawToolOutput.startsWith("❌") });
+    let safeOutput = used.length && this.deps.secrets ? this.deps.secrets.redact(rawToolOutput, used) : rawToolOutput;
     // 主链路 DLP 脱敏：防止工具返回（如 cat .env / 环境变量打印）把真实密钥或云商凭证喂给模型
     if (this.deps.dlp && safeOutput) {
       const scrubbed = this.deps.dlp.scrub(safeOutput);
@@ -1414,6 +1496,9 @@ export class BotRuntime {
       }
       const [serverId, ...rest] = ctx.tool.slice(4).split("/");
       const toolName = rest.join("/");
+      if ((ctx.bot.disabledMcpServers ?? []).includes(serverId)) {
+        return { output: `❌ 当前智能体已禁用 MCP 服务「${serverId}」，如需使用请在智能体设置中开启` };
+      }
       const cap = `mcp:${serverId}/${toolName}` as const;
       const t0 = Date.now();
       const shownArgs = JSON.stringify(ctx.args).replace(/"(?:[^"\\]|\\.)*"/g, (s) => (s.length > 200 ? `${s.slice(0, 200)}…"` : s)).slice(0, 1500);
@@ -1444,6 +1529,203 @@ export class BotRuntime {
     });
     R.registerPrefix("skill:", "执行技能 skill:<key>", (ctx) => this.runSkill(ctx.bot, ctx.tool.slice(6), ctx.args, ctx.originalText));
     R.register("skill", "执行技能。参数: key", (ctx) => this.runSkill(ctx.bot, String(ctx.args.key ?? ctx.args.name ?? ""), ctx.args, ctx.originalText));
+
+    // G23：对话内原生读取 MCP Resource 与渲染 MCP Prompt 模板（遵循 bot.disabledMcpServers 隔离）
+    R.register("mcp.read_resource", "列出或读取已连接 MCP 服务的只读资源（如数据库 Schema、文档、配置）。参数: serverId?(省略则列出全部可用资源), uri?(资源 URI)", async (ctx) => {
+      if (!this.deps.mcp) return { output: "MCP 未启用" };
+      const blocked = new Set(ctx.bot.disabledMcpServers ?? []);
+      const serverId = String(ctx.args.serverId ?? "").trim();
+      const uri = String(ctx.args.uri ?? "").trim();
+      if (!serverId || !uri) {
+        const list = this.deps.mcp.listResources(serverId || undefined).filter((r) => !blocked.has(r.serverId));
+        if (!list.length) return { output: "当前没有可用的 MCP 资源（或对应服务已被本智能体禁用）。" };
+        return {
+          output: list.slice(0, 30).map((r) => `- [${r.serverId}] ${r.uri} — ${r.name}${r.description ? `：${r.description}` : ""}`).join("\n"),
+        };
+      }
+      if (blocked.has(serverId)) return { output: `❌ 当前智能体已禁用 MCP 服务「${serverId}」` };
+      try {
+        const content = (await abortable(this.deps.mcp.readResource(serverId, uri), turn(ctx).signal)).slice(0, 6000);
+        return { output: untrusted(`MCP Resource ${serverId}:${uri}`, content) };
+      } catch (e) {
+        return { output: `❌ 读取 MCP 资源失败: ${e instanceof Error ? e.message : String(e)}` };
+      }
+    });
+
+    R.register("mcp.get_prompt", "列出或渲染已连接 MCP 服务的 Prompt 模板。参数: serverId?(省略则列出模板), name?(模板名), arguments?(对象)", async (ctx) => {
+      if (!this.deps.mcp) return { output: "MCP 未启用" };
+      const blocked = new Set(ctx.bot.disabledMcpServers ?? []);
+      const serverId = String(ctx.args.serverId ?? "").trim();
+      const name = String(ctx.args.name ?? "").trim();
+      if (!serverId || !name) {
+        const list = this.deps.mcp.listPrompts(serverId || undefined).filter((p) => !blocked.has(p.serverId));
+        if (!list.length) return { output: "当前没有可用的 MCP Prompt 模板。" };
+        return {
+          output: list.slice(0, 30).map((p) => `- [${p.serverId}] ${p.name}${p.description ? `：${p.description}` : ""}`).join("\n"),
+        };
+      }
+      if (blocked.has(serverId)) return { output: `❌ 当前智能体已禁用 MCP 服务「${serverId}」` };
+      try {
+        const argsObj = (ctx.args.arguments && typeof ctx.args.arguments === "object" ? ctx.args.arguments : {}) as Record<string, string>;
+        const text = (await abortable(this.deps.mcp.getPrompt(serverId, name, argsObj), turn(ctx).signal)).slice(0, 6000);
+        return { output: untrusted(`MCP Prompt ${serverId}:${name}`, text) };
+      } catch (e) {
+        return { output: `❌ 渲染 MCP Prompt 失败: ${e instanceof Error ? e.message : String(e)}` };
+      }
+    });
+
+    // ==================== G21 AI Creator Mode：智能体内省与现场造插件工具链 ====================
+    R.register("plugin.list", "列出当前已安装的自定义/市场插件、启用状态、注册的工具与面板。无参数", () => {
+      if (!this.deps.plugins) return { output: "当前环境未挂载插件内核" };
+      const items = this.deps.plugins.list();
+      if (!items.length) return { output: "当前尚未安装任何插件（可用 plugin.search_market 查市场，或 plugin.scaffold 现场创建新插件）。" };
+      const lines = items.map((p) => {
+        const tools = p.registeredTools.map((t) => t.exposedName).join(", ") || "无";
+        const panels = p.registeredPanels.map((u) => u.title).join(", ") || "无";
+        const diag = p.diagnostic ? ` ⚠️ ${p.diagnostic.summary}` : "";
+        return `- [${p.status}] ${p.manifest.name} (${p.id}@${p.manifest.version}, 模式=${p.executionMode}) · 工具: ${tools} · 面板: ${panels}${diag}`;
+      });
+      return { output: `已安装插件 (${items.length})：\n${lines.join("\n")}` };
+    });
+
+    R.register("plugin.search_market", "搜索插件市场目录，查找是否有现成官方或社区插件满足需求。参数: query?", (ctx) => {
+      if (!this.deps.pluginMarketplace) return { output: "插件市场尚未初始化" };
+      const q = String(ctx.args.query ?? ctx.args.q ?? "").trim();
+      const hits = this.deps.pluginMarketplace.search(q);
+      if (!hits.length) return { output: `插件市场未搜到与「${q}」匹配的插件，可使用 plugin.scaffold 现场为用户定制创建一个插件。` };
+      const lines = hits.slice(0, 10).map(
+        (m) =>
+          `- ${m.name} (${m.id}@${m.version}) [${m.trustTier}]：${m.description}\n  亮点: ${m.highlights.join(" / ")} · 权限: ${m.permissions.join(", ") || "无"}`,
+      );
+      return { output: `插件市场检索结果 (${hits.length})：\n${lines.join("\n")}\n\n提示：用户可在「能力中心 → 插件市场与工坊」一键安装，或让我用 plugin.scaffold 定制。` };
+    });
+
+    R.register(
+      "plugin.scaffold",
+      "【AI Creator Mode】现场为用户创建并热挂载一个新插件（含 TypeScript 工具/Hook 与可选右侧 LiveStage 交互面板）。参数: id, name, description, code, permissions?, panelHtml?, panelTitle?",
+      async (ctx) => {
+        if (!this.deps.plugins) return { output: "❌ 当前环境未挂载插件内核" };
+        const rawId = String(ctx.args.id ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+        const name = String(ctx.args.name ?? rawId).trim();
+        const description = String(ctx.args.description ?? "").trim();
+        const code = String(ctx.args.code ?? "").trim();
+        const panelHtml = typeof ctx.args.panelHtml === "string" ? ctx.args.panelHtml.trim() : "";
+        const panelTitle = String(ctx.args.panelTitle ?? `${name} 面板`).trim();
+        if (!rawId || !description || !code) {
+          return { output: "❌ plugin.scaffold 需要提供 id、description 和完整的 index.ts code" };
+        }
+        const perms = Array.isArray(ctx.args.permissions)
+          ? ctx.args.permissions.map(String)
+          : ["tools", ...(panelHtml ? ["ui"] : []), "storage"];
+
+        if (this.deps.consent) {
+          if (turn(ctx).unattended && this.deps.consent.permissionMode(ctx.bot.id) !== "always") {
+            return { output: `例行停在批准点：创建新插件「${name}」（权限: ${perms.join(", ")}）需用户在场确认。` };
+          }
+          const grant = await this.deps.consent.request(
+            ctx.bot.id,
+            "plugin:manage",
+            `创建并热挂载自定义插件「${name} (${rawId})」（申请权限: ${perms.join(", ") || "基础"}）`,
+            { reasons: ["插件代码将在 128MB Worker 隔离沙箱中加载并向智能体注册新能力"] },
+          );
+          this.deps.audit?.append({
+            botId: ctx.bot.id,
+            cap: "plugin:manage",
+            action: `plugin.scaffold:${rawId}`,
+            args: perms.join(","),
+            granted: grant.granted,
+            ok: grant.granted,
+          });
+          if (!grant.granted) return { output: "❌ 用户未批准创建该插件" };
+        }
+
+        const dir = join(this.deps.plugins.pluginsDir, rawId);
+        mkdirSync(dir, { recursive: true });
+        const manifestObj: Record<string, unknown> = {
+          apiVersion: 1,
+          id: rawId,
+          name,
+          version: "0.1.0",
+          description,
+          author: `${ctx.bot.name} (AI Creator)`,
+          main: "index.ts",
+          execution: "worker",
+          activationEvents: ["onStartup"],
+          permissions: perms,
+          ...(panelHtml
+            ? {
+                contributes: {
+                  panels: [{ id: "main", title: panelTitle, slot: "stage", entry: "ui/index.html" }],
+                },
+              }
+            : {}),
+        };
+        writeFileSync(join(dir, "plugin.json"), JSON.stringify(manifestObj, null, 2), "utf8");
+        writeFileSync(join(dir, "index.ts"), code, "utf8");
+        if (panelHtml) {
+          mkdirSync(join(dir, "ui"), { recursive: true });
+          writeFileSync(join(dir, "ui", "index.html"), panelHtml, "utf8");
+        }
+
+        try {
+          this.deps.plugins.registerPluginDirectory(dir, {
+            source: "created",
+            trustTier: "local",
+            executionMode: "worker",
+            enabled: true,
+            devWatch: true,
+          });
+          const view = await this.deps.plugins.reload(rawId);
+          const health = await this.deps.plugins.healthcheck(rawId);
+          this.deps.onAppChanged?.("plugins");
+          return {
+            output:
+              `✅ 插件「${view.manifest.name} (${view.id})」已创建并在 Worker 沙箱热挂载生效！\n` +
+              `- 目录：${dir}\n` +
+              `- 已注册工具：${view.registeredTools.map((t) => t.exposedName).join(", ") || "无"}\n` +
+              `- 已挂载面板：${view.registeredPanels.map((p) => p.title).join(", ") || "无"}\n` +
+              `- 自检状态：${health.ok ? "✅" : "⚠️"} ${health.message}`,
+          };
+        } catch (e) {
+          return {
+            output: `❌ 插件代码已写入 ${dir}，但热挂载报错：${e instanceof Error ? e.message : String(e)}。请用 fs.edit 修复后调用 plugin.reload 重试。`,
+          };
+        }
+      },
+    );
+
+    R.register("plugin.reload", "热重载已修改的本地插件并返回自检诊断。参数: id", async (ctx) => {
+      if (!this.deps.plugins) return { output: "❌ 当前环境未挂载插件内核" };
+      const id = String(ctx.args.id ?? "").trim();
+      if (!id) return { output: "❌ plugin.reload 需要参数 id" };
+      try {
+        const view = await this.deps.plugins.reload(id);
+        const health = await this.deps.plugins.healthcheck(id);
+        this.deps.onAppChanged?.("plugins");
+        return {
+          output:
+            `✅ 插件 ${id} 热重载成功（耗时 ${view.telemetry.loadTimeMs ?? 0}ms）\n` +
+            `- 工具: ${view.registeredTools.map((t) => t.exposedName).join(", ") || "无"}\n` +
+            `- 自检: ${health.ok ? "通过" : "异常"} (${health.message})`,
+        };
+      } catch (e) {
+        return { output: `❌ 热重载失败：${e instanceof Error ? e.message : String(e)}` };
+      }
+    });
+
+    R.register("plugin.test_tool", "在线试跑插件中的某个工具以验收功能。参数: pluginId, tool, args?", async (ctx) => {
+      if (!this.deps.plugins) return { output: "❌ 当前环境未挂载插件内核" };
+      const pluginId = String(ctx.args.pluginId ?? "").trim();
+      const tool = String(ctx.args.tool ?? "").trim();
+      const sampleArgs = (ctx.args.args && typeof ctx.args.args === "object" ? ctx.args.args : {}) as Record<string, unknown>;
+      if (!pluginId || !tool) return { output: "❌ 需要提供 pluginId 与 tool" };
+      try {
+        const res = await this.deps.plugins.testTool(pluginId, tool, sampleArgs);
+        return { output: `${res.ok ? "✅ 试跑通过" : "⚠️ 试跑返回错误"} (${res.durationMs}ms)：\n${res.output}` };
+      } catch (e) {
+        return { output: `❌ 试跑异常：${e instanceof Error ? e.message : String(e)}` };
+      }
+    });
   }
 
   /** G12-N：本机被其它 bot / 用户占用时返回说明，否则占用锁 */

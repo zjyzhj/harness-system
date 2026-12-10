@@ -21,6 +21,7 @@ export type Cap =
   | "term:open"
   | "browser:open"
   | "mcp:manage"
+  | "plugin:manage"
   | "webhook:out"
   | "system:observe"
   | `mcp:${string}`;
@@ -107,6 +108,7 @@ export const CAP_LABELS: Record<Cap, string> = {
   "term:open": "在工程目录打开后台终端",
   "browser:open": "打开 bot 内部浏览器",
   "mcp:manage": "安装 / 移除 MCP server",
+  "plugin:manage": "创建 / 安装 / 重载自定义插件",
   "webhook:out": "出站 Webhook（登记 / POST）",
   "system:observe": "系统观察（进程 / 磁盘 / 活动账本）",
 };

@@ -21,7 +21,7 @@ export const AWAY_PAUSE_NOTE = "离开较久，例行已暂停。回来后打开
 export const TASK_PUBLIC_PATCH_KEYS = [
   "name", "prompt", "cron", "enabled", "alarmAt", "skillKey", "source",
   "maxRetries", "notifyPet", "runPrompt", "deleteAfterRun", "sessionId",
-  "timezone", "schedule", "catchUpOnStart", "rememberLast",
+  "timezone", "schedule", "catchUpOnStart", "rememberLast", "notifyChannelIds",
 ] as const satisfies readonly (keyof ScheduledTask)[];
 
 /**
@@ -117,6 +117,7 @@ export class Scheduler {
     timezone?: string;
     catchUpOnStart?: boolean;
     rememberLast?: boolean;
+    notifyChannelIds?: string[];
   }): ScheduledTask {
     const kind = input.kind ?? "cron";
     if (kind === "cron" && !isValidCron(input.cron)) throw new Error(`cron 表达式无效: ${input.cron}（应为 5 段：分 时 日 月 周）`);
@@ -150,6 +151,7 @@ export class Scheduler {
       schedule: schedule ? undefined : false,
       catchUpOnStart: input.catchUpOnStart || undefined,
       rememberLast: input.rememberLast || undefined,
+      notifyChannelIds: Array.isArray(input.notifyChannelIds) && input.notifyChannelIds.length ? [...new Set(input.notifyChannelIds)] : undefined,
       history: [],
     };
     this.tasks.push(t);

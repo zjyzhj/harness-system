@@ -1,9 +1,11 @@
 /**
  * 桌宠工具实现 — 娱乐侧车专用；不进入 BotRuntime 核心 switch。
  */
+import { randomUUID } from "node:crypto";
 import type { Bot } from "../types";
 import type { Store } from "../store";
 import { defaultAvatar } from "../avatar";
+import { parseBeats } from "../pet-script";
 import type { ToolOutcome } from "../tool-registry";
 import type { PetHost } from "./host-port";
 
@@ -24,13 +26,17 @@ export async function runPetTool(
   const str = (k: string) => (args[k] === undefined || args[k] === null ? undefined : String(args[k]).trim());
   const find = (q: string) => {
     const all = store.listBots();
-    return all.find((b) => b.name === q) ?? all.find((b) => b.id === q) ?? all.find((b) => b.name.includes(q) || q.includes(b.name));
+    return (
+      all.find((b) => b.name === q)
+      ?? all.find((b) => b.id === q)
+      ?? (q.length >= 2 ? all.find((b) => b.name.includes(q) || (b.name.length >= 2 && q.includes(b.name))) : undefined)
+    );
   };
   const isSelfQuery = (q?: string) => !q || q === "me" || q === "自己" || q === bot.name || q === bot.id;
   const describe = (b: Bot) => {
     const skin = host.skinLabel(b.id);
     const shown = host.isShown?.(b.id);
-    const xp = host.xp?.(b.id) ?? 0;
+    const xp = Math.max(0, host.xp?.(b.id) ?? 0);
     const level = Math.floor(Math.sqrt(xp / 100)) + 1;
     const stage = !b.petEnabled ? "未上台" : shown === false ? "已上台但藏着" : shown === true ? "桌面可见" : (b.petEnabled ? "已上台" : "未上台");
     return `${b.name}：${stage}；形象「${skin}」；Lv.${level}（${xp} XP）`;
@@ -87,34 +93,7 @@ export async function runPetTool(
     case "pet.skin": {
       const want = str("skin") ?? str("name") ?? str("id");
       const skins = host.listSkins?.() ?? [];
-      if (want === "prev" || want === "revert" || want === "换回去" || want === "上一套" || args.revert === true) {
-        if (!host.revertSkin) return { output: "❌ 换回未就绪" };
-        const r = host.revertSkin(bot.id);
-        if (!r.ok) return { output: `❌ ${r.error}` };
-        deps.onAppChanged?.("bots");
-        return { output: `已换回「${r.label}」` };
-      }
-      if (!want || want === "list" || want === "列表") {
-        if (!skins.length) return { output: "本地还没有形象。用 pet.search 搜社区库，再 pet.install 下载。" };
-        const cur = host.skinLabel(bot.id);
-        return { output: `当前「${cur}」。本地已装：\n${skins.map((s) => `- ${s.name}（${s.id}）`).join("\n")}\n没有想要的可用 pet.search / pet.install 从 petdex 下载；换回去用 skin=prev。` };
-      }
-      if (!host.setSkin) return { output: "❌ 换装未就绪" };
-      const hit = skins.find((s) => s.id === want || s.name === want)
-        ?? skins.find((s) => s.name.includes(want) || want.includes(s.name));
-      if (!hit) {
-        // 本地没有 → 引导搜库 / 直接尝试安装
-        if (host.installCatalog) {
-          const inst = await host.installCatalog(want, { wearBotId: bot.id });
-          if (inst.ok) {
-            deps.onAppChanged?.("bots");
-            return { output: `本地没有「${want}」，已从 petdex 下载「${inst.label}」并换上（已加入形象列表）。` };
-          }
-          return { output: `本地没有「${want}」。${inst.error} 可先 pet.search query="${want}" 看看有没有近似的。` };
-        }
-        return { output: `找不到形象「${want}」。先 pet.skin 看本地列表，或 pet.search / pet.install 从社区下载。` };
-      }
-      // 默认只给自己换；给别人换装等同「操作他人桌宠」，需召唤开关
+      // 先解析目标对象并做权限闸门校验，防止 revert / 自动下载误作用到自身
       const whoQ = str("bot") ?? str("to");
       let target = bot;
       if (whoQ && !isSelfQuery(whoQ)) {
@@ -122,6 +101,33 @@ export async function runPetTool(
         const t = find(whoQ);
         if (!t) return { output: `找不到「${whoQ}」` };
         target = t;
+      }
+      if (want === "prev" || want === "revert" || want === "换回去" || want === "上一套" || args.revert === true) {
+        if (!host.revertSkin) return { output: "❌ 换回未就绪" };
+        const r = host.revertSkin(target.id);
+        if (!r.ok) return { output: `❌ ${r.error}` };
+        deps.onAppChanged?.("bots");
+        return { output: `已换回「${r.label}」` };
+      }
+      if (!want || want === "list" || want === "列表") {
+        if (!skins.length) return { output: "本地还没有形象。用 pet.search 搜社区库，再 pet.install 下载。" };
+        const cur = host.skinLabel(target.id);
+        return { output: `当前「${cur}」。本地已装：\n${skins.map((s) => `- ${s.name}（${s.id}）`).join("\n")}\n没有想要的可用 pet.search / pet.install 从 petdex 下载；换回去用 skin=prev。` };
+      }
+      if (!host.setSkin) return { output: "❌ 换装未就绪" };
+      const hit = skins.find((s) => s.id === want || s.name === want)
+        ?? (want.length >= 2 ? skins.find((s) => s.name.includes(want)) : undefined);
+      if (!hit) {
+        // 本地没有 → 引导搜库 / 直接尝试安装到目标桌宠身上
+        if (host.installCatalog) {
+          const inst = await host.installCatalog(want, { wearBotId: target.id });
+          if (inst.ok) {
+            deps.onAppChanged?.("bots");
+            return { output: `本地没有「${want}」，已从 petdex 下载「${inst.label}」并换上（已加入形象列表）。` };
+          }
+          return { output: `本地没有「${want}」。${inst.error} 可先 pet.search query="${want}" 看看有没有近似的。` };
+        }
+        return { output: `找不到形象「${want}」。先 pet.skin 看本地列表，或 pet.search / pet.install 从社区下载。` };
       }
       const r = host.setSkin(target.id, hit.id);
       if (!r.ok) return { output: `❌ ${r.error}` };
@@ -258,6 +264,7 @@ export async function runPetTool(
           return { output: "召唤/互访/自进化请用户在「桌面宠物智能」里开；我只能改自己的搭话/做事/换装节奏。" };
         }
         host.setPrefs(bot.id, patch);
+        deps.onAppChanged?.("pet-prefs");
         return { output: `已更新本宠偏好：${Object.entries(patch).map(([k, v]) => `${k}=${v}`).join("、")}` };
       }
       return { output: "pet.prefs action 用 get 或 set" };
@@ -323,7 +330,9 @@ export async function runPetTool(
         }
       }
       if (!delayMs && args.minutes != null) delayMs = Number(args.minutes) * 60_000;
-      if (!delayMs || delayMs < 5000) return { output: "pet.remind 需要 in（如 30m）或 minutes / delayMs，且至少 5 秒" };
+      if (!Number.isFinite(delayMs) || delayMs < 5000 || delayMs > 30 * 86_400_000) {
+        return { output: "pet.remind 需要 in（如 30m）或 minutes / delayMs，范围 5 秒～30 天" };
+      }
       const r = host.remind(bot.id, delayMs, text);
       if (!r.ok) return { output: `❌ ${r.error}` };
       const mins = Math.round(delayMs / 60_000);
@@ -340,7 +349,7 @@ export async function runPetTool(
         deps.onAppChanged?.("bots");
         return { output: `已有叫「${name}」的 bot，已帮它出台` };
       }
-      const id = `bot-${Date.now().toString(36)}`;
+      const id = `bot-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
       const nb: Bot = {
         id, name,
         role: str("role") ?? "桌宠伙伴",
@@ -351,29 +360,33 @@ export async function runPetTool(
         createdAt: Date.now(),
       };
       store.saveBot(nb);
+      host.registerBot?.(nb);
       host.show(id);
       deps.onAppChanged?.("bots");
       return { output: `已创建桌宠 [${name}](app:bot/${encodeURIComponent(name)}) 并出台` };
     }
     case "pet.visit": {
-      if (host.mayVisit && !host.mayVisit()) return { output: "❌ 用户已关闭「多宠互访」" };
+      if (host.mayVisit && !host.mayVisit(bot.id)) return { output: "❌ 用户已关闭「多宠互访」" };
       if (!host.visit) return { output: "❌ 互访未就绪" };
       const q = str("name") ?? str("to") ?? str("bot") ?? "";
       if (!q) return { output: "pet.visit 需要 name（要去拜访的伙伴）" };
       const target = find(q);
       if (!target) return { output: `找不到「${q}」` };
+      let changed = false;
       if (!target.petEnabled) {
         if (!host.maySpawn()) return { output: `「${target.name}」还没上台，且不允许自动召唤` };
         store.saveBot({ ...target, petEnabled: true });
         host.show(target.id);
+        changed = true;
       }
       // 自己也要上台才能串门
       const me = store.getBot(bot.id) || bot;
       if (!me.petEnabled) {
         store.saveBot({ ...me, petEnabled: true });
         host.show(me.id);
-        deps.onAppChanged?.("bots");
+        changed = true;
       }
+      if (changed) deps.onAppChanged?.("bots");
       const r = await host.visit(bot.id, target.id);
       return { output: r.ok ? r.line : `❌ ${r.error}` };
     }
@@ -389,7 +402,12 @@ export async function runPetTool(
     case "pet.activity": {
       if (!host.activity) return { output: "❌ 活动日志未就绪" };
       const q = str("name") ?? str("bot");
-      const targetId = q && !isSelfQuery(q) ? find(q)?.id : bot.id;
+      let targetId: string = bot.id;
+      if (q && !isSelfQuery(q)) {
+        const found = find(q);
+        if (!found) return { output: `找不到「${q}」` };
+        targetId = found.id;
+      }
       const rows = host.activity(targetId, args.limit != null ? Number(args.limit) : 12);
       if (!rows.length) return { output: "还没有桌宠自主行动记录（娱乐向；开智能开关后才会有）。" };
       return {
@@ -399,6 +417,13 @@ export async function runPetTool(
         ].join("\n"),
       };
     }
+    case "pet.script": {
+      if (!host.playScript) return { output: "❌ 节拍脚本未就绪" };
+      const beats = parseBeats(args.beats);
+      if (!beats?.length) return { output: "pet.script 需要有效的 beats 数组（action/fx/say/wait，最多 6 拍）" };
+      const r = host.playScript(bot.id, beats);
+      return { output: r.ok ? `已开演 ${beats.length} 拍连招（约 ${Math.round(r.ms / 100) / 10}s）` : `❌ ${r.error}` };
+    }
     case "pet.act": {
       if (!host.act) return { output: "❌ 动作未就绪" };
       const action = (str("action") ?? str("act") ?? str("motion") ?? "").toLowerCase();
@@ -406,6 +431,24 @@ export async function runPetTool(
       const hold = args.hold != null ? Number(args.hold) : args.seconds != null ? Number(args.seconds) : undefined;
       const r = host.act(bot.id, action, Number.isFinite(hold) ? hold : undefined);
       return { output: r.ok ? `已做娱乐动作：${r.action}` : `❌ ${r.error}` };
+    }
+    case "pet.move": {
+      if (!host.move) return { output: "❌ 桌面移动能力未就绪" };
+      const to = (str("to") ?? str("target") ?? str("dir") ?? "").toLowerCase() || undefined;
+      const roamRaw = (str("roam") ?? str("mode") ?? "").toLowerCase();
+      const roam = roamRaw === "on" || roamRaw === "off" || roamRaw === "follow-cursor" ? roamRaw : undefined;
+      if (!to && !roam) {
+        return { output: "pet.move 需要 to（left/right/up/down/center/top-left/top-right/bottom-left/bottom-right/edge-left/edge-right/cursor/home/stroll）或 roam（on/off/follow-cursor）" };
+      }
+      const dist = args.distancePx != null ? Number(args.distancePx) : undefined;
+      const dur = args.durationSec != null ? Number(args.durationSec) : undefined;
+      const r = host.move(bot.id, {
+        to,
+        roam,
+        distancePx: Number.isFinite(dist) ? dist : undefined,
+        durationSec: Number.isFinite(dur) ? dur : undefined,
+      });
+      return { output: r.ok ? r.message : `❌ ${r.error}` };
     }
     case "pet.say": {
       if (!host.say) return { output: "❌ 气泡说话未就绪" };

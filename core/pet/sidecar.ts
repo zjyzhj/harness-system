@@ -26,13 +26,14 @@ export interface PetEntertainmentTarget {
   }): void;
 }
 
-/** 把桌宠工具与提示词挂到已构造的 Runtime 上（幂等：重复调用会再注册前缀） */
+/** 把桌宠工具与提示词挂到已构造的 Runtime 上（幂等：先卸载旧 pet. 前缀再重挂） */
 export function attachPetEntertainment(runtime: PetEntertainmentTarget, opts: PetSidecarOpts): void {
   const { store, host, onAppChanged } = opts;
-  const R = runtime.toolRegistry();
+  const R = runtime.toolRegistry() as ToolRegistry & { unregisterPrefix?: (prefix: string) => void };
+  R.unregisterPrefix?.("pet.");
   R.registerPrefix(
     "pet.",
-    "桌宠娱乐工具（status/list/mind/activity/skin/act/say/fx/search/install/generate/show/hide/disable/prefs/evolve/visits/remind/visit/create）。桌宠不代替干活；用户谈桌宠时附手册",
+    "桌宠娱乐工具（status/list/peers/mind/activity/skin/act/move/say/fx/script/search/install/generate/show/hide/disable/prefs/evolve/visits/remind/visit/create）。桌宠不代替干活；用户谈桌宠时附手册",
     (ctx) => runPetTool(ctx.bot, ctx.tool, ctx.args, { store, host, onAppChanged }),
   );
   runtime.setPromptExtras({

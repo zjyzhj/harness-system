@@ -1,7 +1,21 @@
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
+import { randomUUID } from "node:crypto";
 import { readJsonSafe, writeJsonAtomic } from "../atomic-fs";
 import type { Presence, PresenceVoice } from "./types";
+
+function assertSafeRealmId(root: string, id: string): string {
+  const trimmed = String(id ?? "").trim();
+  if (!trimmed || !/^[a-zA-Z0-9_-]{1,80}$/.test(trimmed)) {
+    throw new Error(`非法灵境 Presence ID：${String(id).slice(0, 40)}`);
+  }
+  const base = resolve(root);
+  const target = resolve(base, trimmed);
+  if (target === base || !target.startsWith(base + sep)) {
+    throw new Error(`非法灵境路径：${trimmed}`);
+  }
+  return target;
+}
 
 /**
  * 灵境持久化：~/.harness-bot/realm/
@@ -26,8 +40,8 @@ export class RealmStore {
   }
 
   dirOf(id: string): string {
-    const d = join(this.root, id);
-    if (!existsSync(d)) mkdirSync(d, { recursive: true });
+    const d = assertSafeRealmId(this.root, id);
+    if (!existsSync(d)) mkdirSync(d, { recursive: true, mode: 0o700 });
     return d;
   }
 
@@ -78,9 +92,9 @@ export class RealmStore {
 
   /** 删除元数据与本地素材目录 */
   remove(id: string) {
+    const d = assertSafeRealmId(this.root, id);
     delete this.items[id];
     this.persist();
-    const d = join(this.root, id);
     if (existsSync(d)) rmSync(d, { recursive: true, force: true });
   }
 
@@ -92,16 +106,19 @@ export class RealmStore {
     }
     const safe = ext.replace(/^\./, "").replace(/[^a-z0-9]/gi, "") || "webm";
     const path = join(dir, `ref.${safe}`);
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, buf);
+    const tmp = `${path}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmp, buf, { mode: 0o600 });
     renameSync(tmp, path);
     return path;
   }
 
   /** 写入合成音频，返回绝对路径 */
   saveSpeechAudio(id: string, buf: Buffer, ext = "mp3"): string {
-    const path = join(this.audioDir(id), `${Date.now().toString(36)}.${ext}`);
-    writeFileSync(path, buf);
+    const safe = String(ext || "mp3").replace(/^\./, "").replace(/[^a-z0-9]/gi, "") || "mp3";
+    const path = join(this.audioDir(id), `${Date.now().toString(36)}-${randomUUID().slice(0, 6)}.${safe}`);
+    const tmp = `${path}.tmp`;
+    writeFileSync(tmp, buf, { mode: 0o600 });
+    renameSync(tmp, path);
     return path;
   }
 }

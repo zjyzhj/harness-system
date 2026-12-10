@@ -3,7 +3,8 @@
  * 各引擎仍写各自文件；决策前读 mind，决策后 noteDecision。
  */
 import { join } from "node:path";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendLinesSafe } from "./atomic-fs";
 import type { Bot, MemoryEntry, PersonaCard } from "./types";
 import type { PetPrefs } from "./pet-prefs";
 import { DEFAULT_PET_SKIN_ID } from "./pet-skin";
@@ -58,15 +59,42 @@ export interface PetMindSources {
   companionQuotas?: { dayCount: number; workCount: number; appearCount: number };
 }
 
+export interface PetEvoStageSpec {
+  level: number;
+  name: string;
+  badge: string;
+  minXp: number;
+  accessory: string;
+}
+
+/** 统一等级与阶段里程碑（严格对齐 xp = 100 * (level - 1)^2 曲线） */
+export const PET_EVO_STAGES: readonly PetEvoStageSpec[] = [
+  { level: 1, name: "幼年", badge: "🌱 幼年", minXp: 0, accessory: "🌱" },
+  { level: 4, name: "成长", badge: "✨ 成长", minXp: 900, accessory: "✨" },
+  { level: 7, name: "资深", badge: "🔥 资深", minXp: 3600, accessory: "🕶️" },
+  { level: 10, name: "传说", badge: "👑 传说", minXp: 8100, accessory: "👑" },
+] as const;
+
 export function levelFromXp(xp: number): number {
-  return Math.floor(Math.sqrt(Math.max(0, xp) / 100)) + 1;
+  const safe = Number.isFinite(xp) ? Math.max(0, xp) : 0;
+  return Math.floor(Math.sqrt(safe / 100)) + 1;
+}
+
+export function xpForLevel(level: number): number {
+  const lv = Math.max(1, Math.trunc(Number(level) || 1));
+  return 100 * (lv - 1) * (lv - 1);
+}
+
+export function stageSpecFromLevel(level: number): PetEvoStageSpec {
+  let picked = PET_EVO_STAGES[0]!;
+  for (const st of PET_EVO_STAGES) {
+    if (level >= st.level) picked = st;
+  }
+  return picked;
 }
 
 export function stageFromLevel(level: number): string {
-  if (level >= 10) return "传说";
-  if (level >= 7) return "资深";
-  if (level >= 4) return "成长";
-  return "幼年";
+  return stageSpecFromLevel(level).name;
 }
 
 /** 聚合一只宠的心智投影（纯函数，可测） */
@@ -128,9 +156,12 @@ export function formatMindForPrompt(mind: PetMind, opts?: { peers?: Array<{ id: 
     for (const t of mind.recentUserLines.slice(0, 5)) lines.push(`- ${t.slice(0, 60)}`);
   }
   const aff = Object.entries(mind.bond.affinity).sort((a, b) => b[1] - a[1]).slice(0, 4);
-  if (aff.length && opts?.peers?.length) {
-    const nameOf = (id: string) => opts.peers!.find((p) => p.id === id)?.name || id;
-    lines.push("关系：" + aff.map(([id, v]) => `${nameOf(id)}=${v}`).join("，"));
+  if (aff.length) {
+    const nameOf = (id: string) => opts?.peers?.find((p) => p.id === id)?.name || id;
+    const formatted = aff
+      .filter(([id]) => !opts?.peers || opts.peers.some((p) => p.id === id))
+      .map(([id, v]) => `${nameOf(id)}=${v}`);
+    if (formatted.length) lines.push("关系：" + formatted.join("，"));
   }
   const p = mind.autonomy.prefs;
   lines.push(
@@ -146,14 +177,21 @@ function on(v: boolean) {
   return v ? "开" : "关";
 }
 
-/** 追加一条活动（jsonl）；目录不存在则创建 */
+const MAX_ACTIVITY_BYTES = 512 * 1024;
+const KEEP_ACTIVITY_LINES = 400;
+
+/** 追加一条活动（jsonl）；使用原子安全行追加并按大小自动滚动裁剪 */
 export function notePetDecision(home: string, entry: Omit<PetActivityEntry, "at"> & { at?: number }): PetActivityEntry {
   const full: PetActivityEntry = { ...entry, at: entry.at ?? Date.now() };
   const dir = join(home, "logs");
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const file = join(dir, "pet-activity.jsonl");
   try {
-    appendFileSync(file, JSON.stringify(full) + "\n", "utf8");
+    appendLinesSafe(file, [JSON.stringify(full)]);
+    if (existsSync(file) && statSync(file).size > MAX_ACTIVITY_BYTES) {
+      const tail = readFileSync(file, "utf8").trim().split("\n").filter(Boolean).slice(-KEEP_ACTIVITY_LINES);
+      writeFileSync(file, tail.join("\n") + "\n", "utf8");
+    }
   } catch {
     /* 日志失败不影响主流程 */
   }
@@ -187,12 +225,15 @@ export function listPetActivity(home: string, opts?: { botId?: string; limit?: n
 }
 
 /**
- * 从自主发言里抽一句可沉淀的短事实；太闲聊则返回 null。
+ * 从自主发言里抽一句可沉淀的短事实；太闲聊或离线模板套话则返回 null（防止套娃自引用污染记忆）。
  */
 export function extractCompanionFact(text: string): string | null {
   const t = (text || "").replace(/\s+/g, " ").trim();
   if (t.length < 12 || t.length > 120) return null;
+  // 拦截 OfflinePersona 自引用套话与嵌套引号，杜绝「记得你之前说『记得你之前说…』」递归污染
+  if (/^对了，我记得你之前说「/.test(t) || /「[^」]*「/.test(t)) return null;
   if (/^(嗨|你好|在吗|早|晚安|嘿嘿|哼)/.test(t) && t.length < 24) return null;
+  if (/^要不要(喝口?水|休息|活动一下|歇会儿)/.test(t)) return null;
   if (/换上了「|串门|进化/.test(t)) return t.slice(0, 100);
   if (/记得|你说|上次|别忘|提醒|还没|未完成|要不要/.test(t)) return t.slice(0, 100);
   return null;
