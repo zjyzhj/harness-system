@@ -40,6 +40,21 @@ export const RESOURCE_KEY_HOST: ResourceKey = "host";
 
 export class ResourceLock {
   private holders = new Map<ResourceKey, ResourceHolder>();
+  private waiters = new Map<ResourceKey, Array<() => void>>();
+
+  private wakeNext(key: ResourceKey): void {
+    const q = this.waiters.get(key);
+    if (!q?.length) return;
+    // 唤醒队首等待者；若队首已超时放弃，由其回调或后续释放继续传递
+    while (q.length > 0) {
+      const fn = q.shift();
+      if (!q.length) this.waiters.delete(key);
+      if (fn) {
+        fn();
+        break;
+      }
+    }
+  }
 
   status(key: ResourceKey): ResourceHolder | null {
     return this.holders.get(key) ?? null;
@@ -73,6 +88,66 @@ export class ResourceLock {
     return { ok: false, key, holder: cur, error: this.conflictMessage(key, cur, (id) => id) };
   }
 
+  /**
+   * 支持多工程师同目录并发 FIFO 排队等待获取租约：
+   * - 若当前空闲或已由本 bot 持有 → 0ms 立即获得；
+   * - 若用户正手动独占接管（cur.user）→ 立即返回冲突，不盲等；
+   * - 若另一位队友正在写同一工程目录 → 按 FIFO 排队等待最多 waitMs（可随 AbortSignal 立即取消）。
+   */
+  async acquireWithWait(
+    key: ResourceKey,
+    botId: string,
+    opts?: {
+      sessionId?: string | null;
+      waitMs?: number;
+      signal?: AbortSignal;
+      onWaitStart?: (holder: ResourceHolder) => void;
+    },
+  ): Promise<ResourceAcquire> {
+    const immediate = this.tryAcquire(key, botId, opts?.sessionId);
+    if (immediate.ok || immediate.holder.user) return immediate;
+
+    const waitMs = Math.max(0, opts?.waitMs ?? 90_000);
+    if (waitMs === 0 || opts?.signal?.aborted) return immediate;
+
+    opts?.onWaitStart?.(immediate.holder);
+    const deadline = Date.now() + waitMs;
+
+    while (Date.now() < deadline && !opts?.signal?.aborted) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise<void>((resolveWait) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          opts?.signal?.removeEventListener("abort", onAbort);
+          const q = this.waiters.get(key);
+          if (q) {
+            const idx = q.indexOf(onWake);
+            if (idx >= 0) q.splice(idx, 1);
+            if (!q.length) this.waiters.delete(key);
+          }
+          resolveWait();
+        };
+        const onWake = () => finish();
+        const onAbort = () => finish();
+        const timer = setTimeout(finish, Math.min(remaining, 15_000));
+        const q = this.waiters.get(key) ?? [];
+        q.push(onWake);
+        this.waiters.set(key, q);
+        opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+
+      if (opts?.signal?.aborted) break;
+      const retry = this.tryAcquire(key, botId, opts?.sessionId);
+      if (retry.ok || retry.holder.user) return retry;
+    }
+
+    return this.tryAcquire(key, botId, opts?.sessionId);
+  }
+
   /** 用户独占（host 接管） */
   takeover(key: ResourceKey, botId?: string | null): void {
     this.holders.set(key, {
@@ -88,6 +163,7 @@ export class ResourceLock {
     if (!cur) return true;
     if (who.user) {
       this.holders.delete(key);
+      this.wakeNext(key);
       return true;
     }
     if (cur.user) return false;
@@ -95,20 +171,24 @@ export class ResourceLock {
       // 若指定 session，仅释放该 session 的租约
       if (who.sessionId != null && cur.sessionId && cur.sessionId !== who.sessionId) return false;
       this.holders.delete(key);
+      this.wakeNext(key);
       return true;
     }
     return false;
   }
 
-  /** 会话结束：释放该会话占住的全部键 */
+  /** 会话结束：释放该会话占住的全部键并唤醒排队队友 */
   releaseSession(sessionId: string): number {
     let n = 0;
+    const freed: ResourceKey[] = [];
     for (const [key, h] of this.holders) {
       if (!h.user && h.sessionId === sessionId) {
         this.holders.delete(key);
+        freed.push(key);
         n++;
       }
     }
+    for (const key of freed) this.wakeNext(key);
     return n;
   }
 
@@ -131,5 +211,9 @@ export class ResourceLock {
 
   clear(): void {
     this.holders.clear();
+    for (const q of this.waiters.values()) {
+      for (const fn of q.splice(0)) fn();
+    }
+    this.waiters.clear();
   }
 }

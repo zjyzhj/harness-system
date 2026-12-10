@@ -233,4 +233,104 @@ describe("G17 IssueBoard（任务单 / 依赖唤醒 / 防环 / Review Gate）", 
 
     store.close();
   });
+
+  test("跨部门独立审阅闭环：issue.create 按部门绑定 reviewer，执行岗完工强制进 in_review 唤醒审阅官，审阅通过才解锁下游", async () => {
+    const home = mkdtempSync(join(tmpdir(), "harness-g17-peer-review-"));
+    const store = new Store(home);
+    const board = new IssueBoard(home);
+    const reviewDispatched: string[] = [];
+    const devDispatched: string[] = [];
+
+    const lead: Bot = { id: "lead", name: "总控", role: "主控", persona: "", providerId: "", petEnabled: false, isMaster: true, section: "指挥办", createdAt: 1 };
+    const dev: Bot = { id: "dev", name: "核心研发", role: "iOS工程师", persona: "", providerId: "", petEnabled: false, section: "研发部", chiefOfStaff: true, createdAt: 2 };
+    const rev: Bot = { id: "rev", name: "合规审阅官", role: "AppStore合规与安全审阅", persona: "", providerId: "", petEnabled: false, section: "质量合规部", chiefOfStaff: true, computer: "off", createdAt: 3 };
+    const releaseBot: Bot = { id: "rel", name: "发布专员", role: "打包交付", persona: "", providerId: "", petEnabled: false, section: "研发部", createdAt: 4 };
+    for (const b of [lead, dev, rev, releaseBot]) store.saveBot(b);
+
+    const rt = new BotRuntime({
+      store,
+      providers: new ProviderCenter(store),
+      memory: new MemorySystem(home),
+      skills: new SkillRegistry(join(home, "skills")),
+      issues: board,
+      onIssueDispatch: (id) => devDispatched.push(id),
+      onIssueReviewDispatch: (id) => reviewDispatched.push(id),
+    });
+    const reg = rt.toolRegistry();
+
+    // 1. 主控建单：按部门名指派 assignee="研发部"、reviewer="质量合规部"，并建下游依赖单
+    const c1 = await reg.run({
+      bot: lead,
+      tool: "issue.create",
+      args: {
+        title: "实现相机与麦克风权限链路",
+        assignee: "研发部",
+        reviewer: "质量合规部",
+        autoWorktree: true,
+        autoStart: true,
+      },
+      originalText: "",
+      depth: 0,
+    });
+    expect(c1.output).toContain("指派给 核心研发");
+    expect(c1.output).toContain("独立审阅官：合规审阅官");
+
+    await reg.run({
+      bot: lead,
+      tool: "issue.create",
+      args: { title: "构建 RC 提审包", assignee: "发布专员", blockedBy: ["ISS-1"] },
+      originalText: "",
+      depth: 0,
+    });
+    expect(board.get("ISS-2")?.status).toBe("blocked");
+
+    // 2. 执行岗试图直接标 done 绕过审阅 → 被自动拦截转入 in_review 并唤醒审阅官！
+    const devDoneAttempt = await reg.run({
+      bot: dev,
+      tool: "issue.update",
+      args: { id: "ISS-1", status: "done", comment: "代码已提交" },
+      originalText: "",
+      depth: 0,
+    });
+    expect(devDoneAttempt.output).toContain("进入独立审阅（in_review）");
+    expect(board.get("ISS-1")?.status).toBe("in_review");
+    expect(board.get("ISS-2")?.status).toBe("blocked");
+    expect(reviewDispatched).toEqual(["ISS-1"]);
+
+    // 3. 执行岗试图调用 issue.review 自己给自己点 approve → 严格拒绝自审
+    const selfApprove = await reg.run({
+      bot: dev,
+      tool: "issue.review",
+      args: { id: "ISS-1", decision: "approve", note: "我自己审过了" },
+      originalText: "",
+      depth: 0,
+    });
+    expect(selfApprove.output).toContain("不能自己审批通过自己的任务单");
+
+    // 4. 独立审阅官第一轮打回 request_changes → 自动回退 in_progress 并重新派给核心研发
+    const rejectOut = await reg.run({
+      bot: rev,
+      tool: "issue.review",
+      args: { id: "ISS-1", decision: "request_changes", note: "缺少麦克风拒绝授权时的降级提示" },
+      originalText: "",
+      depth: 0,
+    });
+    expect(rejectOut.output).toContain("批注打回");
+    expect(board.get("ISS-1")?.status).toBe("in_progress");
+    expect(devDispatched).toContain("ISS-1");
+
+    // 5. 研发修复后独立审阅官二审通过 approve → ISS-1 进 done 并自动解锁唤醒下游 ISS-2！
+    const approveOut = await reg.run({
+      bot: rev,
+      tool: "issue.review",
+      args: { id: "ISS-1", decision: "approve", note: "权限用途描述与降级弹窗均符合 App Store 规范" },
+      originalText: "",
+      depth: 0,
+    });
+    expect(approveOut.output).toContain("已审阅通过 ISS-1");
+    expect(board.get("ISS-1")?.status).toBe("done");
+    expect(board.get("ISS-2")?.status).toBe("in_progress");
+
+    store.close();
+  });
 });

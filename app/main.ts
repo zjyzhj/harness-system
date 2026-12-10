@@ -46,6 +46,7 @@ import { AgentRegistry, buildSystemPrompt, inferArchetypeColor, ruleParse } from
 import {
   applyBotPermissionProfile,
   isBotPermissionFactoryBlank,
+  isStrictReadOnlyBot,
   resolveDelegatedThreadMode,
   type PermissionEnvContext,
 } from "../core/bot-permission-profile";
@@ -71,6 +72,7 @@ import { GroupRegistry } from "../core/group-registry";
 import { FileLogger } from "../core/logger";
 import { SCHEMA_VERSION, ensureSchema } from "../core/schema";
 import { DelegationIsolationHub } from "../core/delegation-isolation";
+import { resolveDepartmentTarget } from "../core/section-chief";
 import { ProactiveEngine, collectSignals } from "../core/proactive";
 import { GatewayServer } from "../core/gateway-server";
 import {
@@ -1102,6 +1104,7 @@ const wsSnapRootMain = join(home, "ws-snapshots");
 // 启动时清理历史崩溃/强制退出残留的 partial=true 僵尸草稿标记，防止 UI 永久转圈
 try { store.clearStalePartialMessages(); } catch { /* ignore */ }
 let dispatchIssueFn: ((id: string) => void) | null = null;
+let dispatchIssueReviewFn: ((id: string) => void) | null = null;
 const runtime: BotRuntime = new BotRuntime({
   store, providers, memory, skills, system, systemAccess, executor, offline: new OfflinePersona(), mcp, mcpManage, askBot, tasks: scheduler, notifyCheck,
   groups, secrets, env, workspaceRoot: workspace, harnessHome: home, demo: demoSkills, vault, connectors, logins, codingThreads, codingPresence, browserPresence, hostLock, knowledgeBase,
@@ -1121,6 +1124,7 @@ const runtime: BotRuntime = new BotRuntime({
     return Object.values(t ?? {}).reduce((sum, row) => sum + (row.input || 0) + (row.output || 0), 0);
   },
   onIssueDispatch: (issueId) => { dispatchIssueFn?.(issueId); },
+  onIssueReviewDispatch: (issueId) => { dispatchIssueReviewFn?.(issueId); },
   onPlanUpdate: (ev) => {
     const rec = { ...ev, updatedAt: Date.now() };
     sessionPlans.set(ev.sessionId, rec);
@@ -1310,6 +1314,7 @@ consent.threadMode = (botId) => {
   return resolveDelegatedThreadMode({
     botId,
     isUntrustedTemplate: Boolean(bot?.untrustedTemplate),
+    isReadOnlyBoundary: Boolean(bot && isStrictReadOnlyBot(bot)),
     sessionPermissionMode: session?.permissionMode ?? null,
     sessionOwnerBotId: session?.botId ?? null,
     isGroupSession: Boolean(sid?.startsWith("group-")),
@@ -1592,8 +1597,11 @@ const delegationHub = new DelegationIsolationHub();
 
 async function askBot(from: Bot, target: string, message: string, depth: number, parentSessionId?: string, signal?: AbortSignal, callChain?: string[]): Promise<string> {
   const all = store.listBots().filter((b) => b.id !== from.id);
-  const to = all.find((b) => b.name === target) ?? all.find((b) => b.name.includes(target) || target.includes(b.name));
-  if (!to) return `找不到名为「${target}」的 bot。现有成员：${all.map((b) => b.name).join("、")}`;
+  const to =
+    all.find((b) => b.name === target) ??
+    resolveDepartmentTarget(all, target, from.id)?.chief ??
+    all.find((b) => b.name.includes(target) || target.includes(b.name));
+  if (!to) return `找不到名为「${target}」的 bot 或部门。现有成员：${all.map((b) => b.name).join("、")}`;
   const sid = `b2b-${from.id}-${to.id}`;
   const trailSid = parentSessionId && !isB2bSession(parentSessionId) ? parentSessionId : undefined;
   let trailMsgId: number | undefined;
@@ -7056,13 +7064,38 @@ registerBrowserCodingIpc({
 
 let extremeRunJournal: import("../core/run-journal").DurableRunJournal | null = null;
 const issueBoundSessions = new Map<string, string>();
-const { dispatchIssue } = registerBoardDiscoveryIpc({
+const { dispatchIssue, dispatchIssueReview } = registerBoardDiscoveryIpc({
   home,
   board: issueBoard,
   store,
   providers,
   getRuntime: () => runtime,
   getRunJournal: () => extremeRunJournal,
+  getTimeoutConfig: () => {
+    const govCfg = budgetGovernor.get();
+    return {
+      idleTimeoutMs: Math.max(60, govCfg.delegationIdleTimeoutSec || 180) * 1000,
+      maxTimeoutMs: Math.max(5, govCfg.delegationMaxTimeoutMin || 30) * 60_000,
+    };
+  },
+  isBotPaused: (botId, sid) => {
+    if (delegationHub.hasActiveFrom(botId)) return true;
+    if (statuses.get(botId)?.state === "waiting") return true;
+    for (const c of pendingConsentMeta.values()) {
+      if (c.botId === botId || c.sessionId === sid) return true;
+    }
+    if (browserPresence.snapshot(botId)?.takeover) return true;
+    const idleMs = Math.max(60, budgetGovernor.get().delegationIdleTimeoutSec || 180) * 1000;
+    const liveCoding = codingPresence.groundingSnapshot(botId);
+    if (
+      liveCoding &&
+      (liveCoding.phase === "starting" || liveCoding.phase === "busy") &&
+      Date.now() - liveCoding.lastActiveAt < idleMs
+    ) {
+      return true;
+    }
+    return false;
+  },
   bindIssueExecutionContext: (botId, sid, creatorBotId) => {
     if (sid) {
       issueBoundSessions.set(botId, sid);
@@ -7127,6 +7160,7 @@ const { dispatchIssue } = registerBoardDiscoveryIpc({
   sendUi,
 });
 dispatchIssueFn = (id: string) => { void dispatchIssue(id); };
+dispatchIssueReviewFn = (id: string) => { void dispatchIssueReview(id); };
 
 const extremeCtx = registerExtremeIpc({
   home,

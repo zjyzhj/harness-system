@@ -1205,7 +1205,7 @@ export function ChatWorkspace() {
         } else if (key === "integrations") {
           setSpace("capabilities", "integrations");
         } else if (key === "cli") {
-          setSpace("capabilities", "cli");
+          setSpace("settings", "cli");
         } else if (key === "playbooks") {
           setSpace("capabilities", "playbooks");
         } else if (key === "compute") {

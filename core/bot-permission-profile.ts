@@ -227,6 +227,30 @@ export function classifyBotRoleProfile(bot: BotPermissionInput): BotPermissionPr
   return "creative_chat";
 }
 
+/**
+ * 判断某个岗位是否处于「物理只读审阅/合规边界」：
+ * - 未显式开启本机/容器可写挂载（computer 为 undefined 或 "off"），且：
+ *   1) 岗位角色画像为独立审阅/风控/合规（reviewer，不含需跑测试脚本的 QA 工程岗）；或
+ *   2) 显式开启了 computer="off" 且护栏红线声明严禁改写源码/原件。
+ * 命中该边界的岗位：
+ * - 绝不通过主控 bot.ask 委派链继承上游 Always/Auto 写权限；
+ * - 运行时硬拦截 cli.agent、交互终端与外部工程目录写删操作（仅允许在自身私有草稿箱输出审计报告）。
+ */
+export function isStrictReadOnlyBot(bot: BotPermissionInput): boolean {
+  if (bot.computer && bot.computer !== "off") return false;
+  if (classifyBotRoleProfile(bot) === "reviewer") return true;
+  if (
+    bot.computer === "off" &&
+    typeof bot.systemPrompt === "string" &&
+    /【严禁越界红线】[\s\S]{0,400}严禁[^。\n]{0,20}(?:修改|改写|覆写|删除)[^。\n]{0,20}(?:源码|代码|原件|业务文件)/.test(
+      bot.systemPrompt,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function computeScopedDisables(
   profileId: BotPermissionProfileId,
   bot: BotPermissionInput,
@@ -609,13 +633,15 @@ const MODE_RANK: Record<PermissionMode, number> = {
 export function resolveDelegatedThreadMode(opts: {
   botId: string;
   isUntrustedTemplate?: boolean;
+  /** 物理只读审阅/风控边界岗位：禁止通过委派链或宿主会话继承 Always/Auto 提权 */
+  isReadOnlyBoundary?: boolean;
   sessionPermissionMode?: PermissionMode | null;
   sessionOwnerBotId?: string | null;
   isGroupSession?: boolean;
   delegatedBy?: ReadonlyMap<string, string>;
   getBotMode: (id: string) => PermissionMode;
 }): PermissionMode | null {
-  if (opts.isUntrustedTemplate) return null;
+  if (opts.isUntrustedTemplate || opts.isReadOnlyBoundary) return null;
   if (opts.sessionPermissionMode) return opts.sessionPermissionMode;
 
   const ownMode = opts.getBotMode(opts.botId);

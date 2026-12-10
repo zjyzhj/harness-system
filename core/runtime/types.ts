@@ -94,6 +94,8 @@ export interface RuntimeDeps {
   issues?: import("../issue-board").IssueBoard;
   /** G17：当 Bot 创建并 autoStart 或 handoff 任务时，由宿主拉起目标 Bot 执行 */
   onIssueDispatch?: (issueId: string) => void;
+  /** G17+：当配置了独立审阅官（reviewerBotId）的任务单进入 in_review 时，由宿主自动拉起审阅官核查 */
+  onIssueReviewDispatch?: (issueId: string) => void;
   /** Wave 2：预算熔断 / 飞行模式 / 影子演练 / 分层路由治理器 */
   governor?: import("../budget-governor").BudgetGovernor;
   /** 出站与工具返回 DLP 脱敏网关（防密钥泄漏给云端模型或外发渠道） */

@@ -140,6 +140,7 @@ export function IssueBoardView() {
 
   // 顶部筛选与搜索
   const [searchQ, setSearchQ] = useState("");
+  const [filterSection, setFilterSection] = useState("");
   const [filterBot, setFilterBot] = useState("");
   const [filterPriority, setFilterPriority] = useState("");
   const [quickFilter, setQuickFilter] = useState<"all" | "live" | "zombie" | "review">("all");
@@ -149,9 +150,11 @@ export function IssueBoardView() {
   const [title, setTitle] = useState("");
   const [desc, setDesc] = useState("");
   const [assigneeBotId, setAssigneeBotId] = useState("");
+  const [reviewerBotId, setReviewerBotId] = useState("");
   const [priority, setPriority] = useState<"urgent" | "high" | "medium" | "low">("medium");
   const [blockedBy, setBlockedBy] = useState<string[]>([]);
   const [repoPath, setRepoPath] = useState("");
+  const [autoWorktree, setAutoWorktree] = useState(true);
   const [autoStart, setAutoStart] = useState(true);
 
   // 详情抽屉与行内编辑
@@ -246,18 +249,28 @@ export function IssueBoardView() {
     [issues],
   );
 
+  const departmentOptions = useMemo(
+    () => Array.from(new Set(bots.map((b) => (b.section || "").trim()).filter(Boolean))),
+    [bots],
+  );
+
   const filteredIssues = useMemo(() => {
     const kw = searchQ.trim().toLowerCase();
     return issues.filter((it) => {
       if (kw && !`${it.id} ${it.title} ${it.description}`.toLowerCase().includes(kw)) return false;
-      if (filterBot && it.assigneeBotId !== filterBot) return false;
+      if (filterSection) {
+        const assigneeSec = (bots.find((b) => b.id === it.assigneeBotId)?.section || "").trim();
+        const reviewerSec = (bots.find((b) => b.id === (it as any).reviewerBotId)?.section || "").trim();
+        if (assigneeSec !== filterSection && reviewerSec !== filterSection) return false;
+      }
+      if (filterBot && it.assigneeBotId !== filterBot && (it as any).reviewerBotId !== filterBot) return false;
       if (filterPriority && it.priority !== filterPriority) return false;
       if (quickFilter === "live" && !liveIssueRuns[it.id]) return false;
       if (quickFilter === "zombie" && !isIssueZombie(it)) return false;
       if (quickFilter === "review" && it.status !== "in_review") return false;
       return true;
     });
-  }, [issues, searchQ, filterBot, filterPriority, quickFilter, liveIssueRuns, consents]);
+  }, [issues, bots, searchQ, filterSection, filterBot, filterPriority, quickFilter, liveIssueRuns, consents]);
 
   const selected = issues.find((x) => x.id === selectedId) ?? null;
 
@@ -309,12 +322,15 @@ export function IssueBoardView() {
         description: desc.trim(),
         priority,
         assigneeBotId: assigneeBotId || undefined,
+        reviewerBotId: reviewerBotId && reviewerBotId !== assigneeBotId ? reviewerBotId : undefined,
         blockedBy,
         repoPath: repoPath.trim() || undefined,
+        autoWorktree,
         autoStart: autoStart && !!assigneeBotId && blockedBy.length === 0,
       });
       setTitle("");
       setDesc("");
+      setReviewerBotId("");
       setBlockedBy([]);
       setCreating(false);
       await refreshIssues();
@@ -421,9 +437,16 @@ export function IssueBoardView() {
             <button
               type="button"
               onClick={async () => {
-                for (const z of zombieIssues) await getBridge()?.issues.resume(z.id);
-                await refreshIssues();
-                flash(`已一键断点续跑 ${zombieIssues.length} 项中断任务`, "success");
+                const api = getBridge();
+                if (api?.issues?.resumeInterrupted) {
+                  const res = await api.issues.resumeInterrupted();
+                  await refreshIssues();
+                  flash(`已一键断点续跑 ${res?.count ?? zombieIssues.length} 项中断任务`, "success");
+                } else {
+                  for (const z of zombieIssues) await api?.issues.resume(z.id);
+                  await refreshIssues();
+                  flash(`已一键断点续跑 ${zombieIssues.length} 项中断任务`, "success");
+                }
               }}
               className="titlebar-no-drag inline-flex cursor-pointer items-center gap-1 rounded-full border border-amber-500/40 bg-[var(--amber-soft)] px-2.5 py-0.5 text-[11px] font-medium text-amber-600 hover:brightness-95 dark:text-amber-400"
             >
@@ -526,13 +549,29 @@ export function IssueBoardView() {
                   </button>
                 )}
               </div>
+              {departmentOptions.length > 0 && (
+                <select
+                  value={filterSection}
+                  onChange={(e) => setFilterSection(e.target.value)}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] outline-none"
+                >
+                  <option value="">全部部门</option>
+                  {departmentOptions.map((sec) => (
+                    <option key={sec} value={sec}>部门：{sec}</option>
+                  ))}
+                </select>
+              )}
               <select
                 value={filterBot}
                 onChange={(e) => setFilterBot(e.target.value)}
                 className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--fg-secondary)] outline-none"
               >
                 <option value="">全部智能体</option>
-                {bots.map((b) => <option key={b.id} value={b.id}>@{b.name}</option>)}
+                {bots.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    @{b.name}{b.section ? ` [${b.section}]` : ""}
+                  </option>
+                ))}
               </select>
               <select
                 value={filterPriority}
@@ -584,22 +623,38 @@ export function IssueBoardView() {
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="任务标题（如：重构登录鉴权中间件并补单测）"
-              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs outline-none focus:border-[var(--accent)] md:col-span-6"
+              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs outline-none focus:border-[var(--accent)] md:col-span-5"
             />
             <select
               value={assigneeBotId}
               onChange={(e) => setAssigneeBotId(e.target.value)}
-              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs outline-none md:col-span-3"
+              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs outline-none md:col-span-2"
             >
-              <option value="">指派给智能体（可选）</option>
+              <option value="">执行负责人（可选）</option>
               {bots.map((b) => (
-                <option key={b.id} value={b.id}>{b.name} · {b.role}</option>
+                <option key={b.id} value={b.id}>
+                  {b.section ? `[${b.section}] ` : ""}{b.name} · {b.role}
+                </option>
               ))}
+            </select>
+            <select
+              value={reviewerBotId}
+              onChange={(e) => setReviewerBotId(e.target.value)}
+              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs outline-none md:col-span-3"
+            >
+              <option value="">独立审阅官（完工自动验收/打回）</option>
+              {bots
+                .filter((b) => b.id !== assigneeBotId)
+                .map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.section ? `[${b.section}] ` : ""}{b.name} · {b.role}
+                  </option>
+                ))}
             </select>
             <select
               value={priority}
               onChange={(e) => setPriority(e.target.value as "urgent" | "high" | "medium" | "low")}
-              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-xs outline-none md:col-span-3"
+              className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-2 text-xs outline-none md:col-span-2"
             >
               <option value="urgent">紧急 (Urgent)</option>
               <option value="high">高优 (High)</option>
@@ -655,11 +710,17 @@ export function IssueBoardView() {
               </div>
             )}
 
-            <div className="flex items-center justify-between md:col-span-12">
-              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--fg-secondary)]">
-                <input type="checkbox" checked={autoStart} onChange={(e) => setAutoStart(e.target.checked)} />
-                创建后立即自动派工给指派智能体
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 md:col-span-12">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--fg-secondary)]">
+                  <input type="checkbox" checked={autoStart} onChange={(e) => setAutoStart(e.target.checked)} />
+                  创建后立即自动派工给执行负责人
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--fg-secondary)]">
+                  <input type="checkbox" checked={autoWorktree} onChange={(e) => setAutoWorktree(e.target.checked)} />
+                  同仓并发自动隔离 Git Worktree 分支（防踩踏）
+                </label>
+              </div>
               <div className="flex gap-2">
                 <button type="button" onClick={() => setCreating(false)} className="cursor-pointer rounded-lg px-3 py-1.5 text-xs text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]">
                   取消
@@ -823,21 +884,42 @@ export function IssueBoardView() {
                               <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--fg-secondary)]/80">{it.description}</p>
                             )}
 
-                            {/* 真实运行态遥测 HUD（已剔除原始工具 JSON 泄露） */}
+                            {/* 真实运行态遥测 HUD（区分执行岗编码 vs 独立审阅官核查） */}
                             {liveRun && (
-                              <div className="mt-2.5 overflow-hidden rounded-xl border border-sky-400/35 bg-gradient-to-br from-sky-500/15 via-[var(--bg-canvas)]/90 to-[var(--bg-canvas)]/95 p-2.5 text-[10.5px] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]">
-                                <div className="flex items-center justify-between gap-1 font-semibold text-sky-300">
+                              <div
+                                className={`mt-2.5 overflow-hidden rounded-xl border p-2.5 text-[10.5px] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)] ${
+                                  (liveRun as any).phase === "reviewing"
+                                    ? "border-violet-400/45 bg-gradient-to-br from-violet-500/18 via-[var(--bg-canvas)]/90 to-[var(--bg-canvas)]/95"
+                                    : "border-sky-400/35 bg-gradient-to-br from-sky-500/15 via-[var(--bg-canvas)]/90 to-[var(--bg-canvas)]/95"
+                                }`}
+                              >
+                                <div
+                                  className={`flex items-center justify-between gap-1 font-semibold ${
+                                    (liveRun as any).phase === "reviewing" ? "text-violet-300" : "text-sky-300"
+                                  }`}
+                                >
                                   <span className="inline-flex items-center gap-1.5 truncate">
-                                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-400" />
-                                    {liveRun.currentTool ? `执行 ${liveRun.currentTool}` : "深度推理中"}
+                                    <Loader2
+                                      className={`h-3 w-3 shrink-0 animate-spin ${
+                                        (liveRun as any).phase === "reviewing" ? "text-violet-400" : "text-sky-400"
+                                      }`}
+                                    />
+                                    {(liveRun as any).phase === "reviewing"
+                                      ? `独立审阅中${liveRun.currentTool ? ` · ${liveRun.currentTool}` : ""}`
+                                      : liveRun.currentTool
+                                        ? `执行 ${liveRun.currentTool}`
+                                        : "深度推理中"}
                                   </span>
-                                  <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums text-sky-200/80">
+                                  <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums opacity-85">
                                     {liveRun.stepCount > 0 && <span>{liveRun.stepCount} 步</span>}
                                     <span>{formatDuration(nowTick - liveRun.startedAt)}</span>
                                   </div>
                                 </div>
                                 <div className="mt-1.5 line-clamp-1 text-[10.5px] text-[var(--fg-secondary)]">
-                                  {cleanPreview || "正在分析上下文并调用工程工具…"}
+                                  {cleanPreview ||
+                                    ((liveRun as any).phase === "reviewing"
+                                      ? "独立审阅官正在核查代码改动与验收标准…"
+                                      : "正在分析上下文并调用工程工具…")}
                                 </div>
                               </div>
                             )}
@@ -888,10 +970,24 @@ export function IssueBoardView() {
                                   <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 py-0.5 pl-1 pr-2 font-medium text-[var(--fg-primary)]">
                                     <BotEmblem bot={assignedBot} size="xs" pulse={liveRun ? "working" : "idle"} showCrown={false} />
                                     <span>@{assignedBot.name}</span>
+                                    {assignedBot.section && (
+                                      <span className="rounded bg-[var(--bg-canvas)] px-1 py-0.2 text-[9.5px] text-[var(--fg-muted)]">
+                                        {assignedBot.section}
+                                      </span>
+                                    )}
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--bg-elevated)] px-2 py-0.5 font-medium text-[var(--fg-muted)]">
                                     未指派
+                                  </span>
+                                )}
+                                {(it as any).reviewerBotId && (
+                                  <span
+                                    title="完工后自动转交该独立审阅官验收"
+                                    className="inline-flex items-center gap-1 rounded-md bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300 ring-1 ring-violet-400/25"
+                                  >
+                                    审:@{botName((it as any).reviewerBotId)}
+                                    {(it as any).reviewRound ? ` #${(it as any).reviewRound}` : ""}
                                   </span>
                                 )}
                                 {isBlocked && (
@@ -1232,8 +1328,57 @@ export function IssueBoardView() {
                       className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] outline-none"
                     >
                       <option value="">未指派</option>
-                      {bots.map((b) => <option key={b.id} value={b.id}>@{b.name}</option>)}
+                      {bots.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          @{b.name}{b.section ? ` [${b.section}]` : ""}
+                        </option>
+                      ))}
                     </select>
+                  </div>
+                </div>
+
+                {/* 独立审阅官与自动分支隔离 */}
+                <div className="grid grid-cols-1 gap-2 border-t border-[var(--border-subtle)] pt-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[10px] text-[var(--fg-muted)]">
+                      独立审阅官（完工自动验收 / 打回）
+                    </label>
+                    <select
+                      value={(selected as any).reviewerBotId || ""}
+                      onChange={async (e) => {
+                        await getBridge()?.issues.update(selected.id, {
+                          reviewerBotId: e.target.value || "",
+                          autoDispatch: false,
+                        });
+                        await refreshIssues();
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] outline-none"
+                    >
+                      <option value="">不设自动审阅官</option>
+                      {bots
+                        .filter((b) => b.id !== selected.assigneeBotId)
+                        .map((b) => (
+                          <option key={b.id} value={b.id}>
+                            @{b.name}{b.section ? ` [${b.section}]` : ""}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div className="flex items-end pb-1">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--fg-secondary)]">
+                      <input
+                        type="checkbox"
+                        checked={Boolean((selected as any).autoWorktree)}
+                        onChange={async (e) => {
+                          await getBridge()?.issues.update(selected.id, {
+                            autoWorktree: e.target.checked,
+                            autoDispatch: false,
+                          });
+                          await refreshIssues();
+                        }}
+                      />
+                      <span>同仓并发自动隔离 Worktree</span>
+                    </label>
                   </div>
                 </div>
 

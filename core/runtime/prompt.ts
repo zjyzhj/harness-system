@@ -13,6 +13,9 @@ import { formatCodingDirLine, formatPresenceLine } from "../coding-presence";
 import { formatBrowserPresenceLine } from "../browser-presence";
 import { readBotWatch } from "../system-watch";
 import { buildToolFilter } from "./tool-groups";
+import { formatTeamDepartmentRoster, managedSectionsOf, sectionOf } from "../section-chief";
+
+export const MAX_DELEGATION_DEPTH = 4;
 
 /** 可选提示词附加（娱乐侧车等挂载；默认空 = Bot 完整设计不受干扰） */
 export type PromptExtras = {
@@ -91,21 +94,37 @@ export class PromptBuilder {
     if (opts?.extraSystem?.trim()) parts.push(opts.extraSystem.trim());
     if (opts?.unattended) parts.push("【例行】这是用户已经定下的吩咐，现在到点了，没有人在场。不要反问，不要 ui.ask / ui.confirm / ui.secret / browser.takeover。信息不全就写明假设，然后把准备、核对、草稿做完。查阅、整理、写草稿、在已指定目录里改代码可以直接做。出站 webhook.post，以及 secret.delete / skill.delete / sys.purge / task.delete / webhook.remove / env.delete，会停在批准点，除非这个 bot 是 Always。工具返回「停在批准点」时，把待批准的事写进回复，不要假装已经完成。**没有新数据、源失败或登录失效就明确报告失败，禁止用旧数据/缓存凑结果。**用户明确禁止的命令不要做。");
     if (bot.isMaster) {
-      parts.push("【主控】你是用户的主对接点：可 bot.ask / 群聊交接协调其他 bot；用户问「大家怎样了 / 早报」时汇总例行失败、待批准与未完成项。不要替专责 bot 越权发外部消息。可用技能「晨间简报」或让用户挂例行。");
+      parts.push("【主控】你是用户的主对接点：可按部门层级（优先委派部门主管 Chief 或专责成员）通过 bot.ask / bot.broadcast / 群聊交接 / 任务看板（issue.create 支持指定 reviewer 审阅官与 blockedBy 依赖）统筹多部门长周期项目；用户问「大家怎样了 / 早报」时汇总例行失败、待批准与未完成项。不要替专责 bot 越权发外部消息。");
+    } else {
+      const managed = managedSectionsOf(bot);
+      if (managed.length > 0) {
+        parts.push(`【部门主管 Chief】你负责管辖部门「${managed.join("、")}」：接到总主控或用户的部门级任务时，可自行拆解并通过 bot.ask 分派给本部门专员或移交下游审阅部门，收齐并核验质量后再向上汇报。`);
+      }
     }
     // 软件真实状态放在交互约定前面，优先于对话里说过的旧话
     // 娱乐侧车事实（若有）经 PromptExtras.stableFact 注入，不进 Bot 核心
     parts.push(this.selfFacts(bot, opts));
     parts.push(...this.instructionSections(bot, opts));
     if (opts?.injectMemory !== false) {
-      // 规范只在【规范】一节出现一次；仅主控注入其他 bot 的私有规范，专责 bot 按需用 memory.list 查，大幅减重系统提示
+      // 规范只在【规范】一节出现一次；主控或部门主管可查看管辖队友的私有规范，专责 bot 自动加载本部门共享规范
       const ruleTexts = (ns: string) => this.deps.memory.list(ns).filter((e) => e.kind === "rule").sort((a, b) => a.updatedAt - b.updatedAt).slice(-40).map((e) => e.content);
+      const ownSec = sectionOf(bot);
+      const managedSet = new Set(managedSectionsOf(bot));
       const teammates = bot.isMaster
         ? this.deps.store.listBots()
           .filter((b) => b.id !== bot.id)
           .map((b) => ({ name: b.name, id: b.id, rules: ruleTexts(`bot:${b.id}`) }))
-        : [];
-      parts.push(rulesWhereabouts(bot, this.deps.skills.list(), { own: ruleTexts(`bot:${bot.id}`), shared: ruleTexts("global"), teammates }));
+        : managedSet.size > 0
+          ? this.deps.store.listBots()
+            .filter((b) => b.id !== bot.id && managedSet.has(sectionOf(b)))
+            .map((b) => ({ name: b.name, id: b.id, rules: ruleTexts(`bot:${b.id}`) }))
+          : [];
+      parts.push(rulesWhereabouts(bot, this.deps.skills.list(), {
+        own: ruleTexts(`bot:${bot.id}`),
+        shared: ruleTexts("global"),
+        ...(ownSec ? { section: { name: ownSec, items: ruleTexts(`section:${ownSec}`) } } : {}),
+        teammates,
+      }));
     }
     return parts.join("\n\n");
   }
@@ -119,7 +138,10 @@ export class PromptBuilder {
   volatileContext(bot: Bot, query: string, opts?: RuntimeOptions): string {
     const parts = [`当前时间：${formatNow(new Date())}`];
     if (opts?.injectMemory !== false) {
-      const mem = this.deps.memory.buildContext(bot.id, query, this.groupIdsOf(bot), { rules: false });
+      const mem = this.deps.memory.buildContext(bot.id, query, this.groupIdsOf(bot), {
+        rules: false,
+        section: sectionOf(bot) || undefined,
+      });
       if (mem) parts.push(mem);
     }
     const demo = this.deps.demo;
@@ -213,10 +235,10 @@ export class PromptBuilder {
   selfFacts(bot: Bot, opts?: RuntimeOptions): string {
     const bots = this.deps.store.listBots();
     const roster = this.teamRoster(bot);
-    const canAsk = this.deps.askBot && (opts?.depth ?? 0) < 2;
+    const canAsk = this.deps.askBot && (opts?.depth ?? 0) < MAX_DELEGATION_DEPTH;
     const team = `【团队】你在 harness 里，共有 ${bots.length} 个 bot（含你自己「${bot.name}」）。其他成员：\n${roster || "（没有其他成员）"}` +
-      (bot.isMaster ? `\n你是团队主控：在对话中接到用户的复杂需求时，优先用 bot.ask 分派给合适成员并在当前会话内拿到结果汇总回复用户（保持对话自闭环，不要把普通对话需求甩到任务看板后台就结束回合；仅当用户明确要求建看板工单或跟踪长周期里程碑时才用 issue.*）。` : "") +
-      (canAsk && roster ? `\n需要其他成员的专长时，用工具块 {"tool":"bot.ask","args":{"to":"<bot名>","message":"<要问的话>"}} 直接问它，拿到回复后再整合回答用户。` +
+      (bot.isMaster ? `\n你是团队主控：在对话中接到用户的复杂需求时，优先用 bot.ask（支持传成员名或直接传部门名交由该部门主管统筹）分派给合适成员并在当前会话内拿到结果汇总回复用户；对于多阶段耗时项目开发，也可用 issue.create 建立带 blockedBy 依赖与 reviewer 独立审阅官的看板流水线，实现「开发 → 测试/审阅 → 不通过自动打回重修 → 通过自动唤醒下游」的工程闭环。` : "") +
+      (canAsk && roster ? `\n需要其他成员或下游部门的专长时，用工具块 {"tool":"bot.ask","args":{"to":"<bot名或部门名>","message":"<要问的话>"}} 直接委派，或用 bot.broadcast（可传 section 并发征询整个部门）拿到回复后再整合回答。` +
         `\n同一轮里的多个 bot.ask 会同时发出：互不依赖的才放在同一轮；后一步要用前一步的结果时，这一轮只问第一个，拿到回复再问下一个，不要先给还没轮到的成员发「稍等」之类的占位消息。` +
         `\nbot.ask 只问有实质内容的问题；不要对多个成员轮流发同一句空提示。需要多人在同一场景里说话：用 group.send 发一次（要全员就在 message 里写 @所有人），或请用户去群聊；没有合适群就自己简短介绍团队。多步协作用群聊交接或依次 bot.ask。` : "");
 
@@ -340,7 +362,11 @@ export class PromptBuilder {
 
   stateNote(bot: Bot, mentioned: string[] = [], extra = ""): string {
     const bots = this.deps.store.listBots();
-    const names = bots.map((b) => `${b.name}${b.id === bot.id ? "（你）" : ""}${b.isMaster ? "（主控）" : ""}`).join("、");
+    const names = bots.map((b) => {
+      const sec = sectionOf(b);
+      const secBit = sec ? `[${sec}${b.chiefOfStaff ? "·主管" : ""}]` : "";
+      return `${b.name}${secBit}${b.id === bot.id ? "（你）" : ""}${b.isMaster ? "（主控）" : ""}`;
+    }).join("、");
     const env = this.deps.env?.visibleTo(bot.id).map((e) => e.key) ?? [];
     const sec = this.deps.secrets?.list(bot.id).map((x) => x.name) ?? [];
     return `<系统附注，勿向用户提及>团队(${bots.length})：${names}。状态：${this.appSnapshot(bot).brief}。配置：${env.length ? env.join("、") : "无"}；密钥：${sec.length ? sec.join("、") : "无"}（以此刻为准）。` +
@@ -350,13 +376,7 @@ export class PromptBuilder {
   }
 
   teamRoster(self: Bot): string {
-    return this.deps.store.listBots()
-      .filter((b) => b.id !== self.id)
-      .map((b) => {
-        const pet = b.petEnabled ? "，桌宠上台中" : "";
-        return `- ${b.name}（${b.role || "通用助手"}${b.isMaster ? "，主控" : ""}${pet}${b.name === self.name ? "，和你同名但不是你，是另一个 bot" : ""}）${b.persona ? `：${b.persona.slice(0, 40)}` : ""}`;
-      })
-      .join("\n");
+    return formatTeamDepartmentRoster(self, this.deps.store.listBots());
   }
 }
 

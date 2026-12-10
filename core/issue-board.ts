@@ -35,6 +35,10 @@ export interface IssueItem {
   originSessionId?: string;
   /** 是否显式要求人工 Review Gate 拍板；缺省时由 AI 编排流水线或 Always 信任自动直通 */
   requireReview?: boolean;
+  /** 自动独立审阅已执行的轮数（防开发与审阅官死循环往返打回，默认上限 2 轮） */
+  reviewRound?: number;
+  /** 同仓库多任务并发开发时是否自动分配独立 Git Worktree 分支防踩踏 */
+  autoWorktree?: boolean;
   parentId?: string;
   blockedBy: string[];
   repoPath?: string;
@@ -151,6 +155,7 @@ export class IssueBoard {
     createdByBotId?: string;
     originSessionId?: string;
     requireReview?: boolean;
+    autoWorktree?: boolean;
     parentId?: string;
     blockedBy?: string[];
     repoPath?: string;
@@ -182,6 +187,7 @@ export class IssueBoard {
       createdByBotId: input.createdByBotId || undefined,
       originSessionId: input.originSessionId || undefined,
       ...(input.requireReview !== undefined ? { requireReview: Boolean(input.requireReview) } : {}),
+      ...(input.autoWorktree !== undefined ? { autoWorktree: Boolean(input.autoWorktree) } : {}),
       parentId: input.parentId || undefined,
       blockedBy,
       repoPath: input.repoPath?.trim() || undefined,
@@ -200,7 +206,7 @@ export class IssueBoard {
     id: string,
     patch: Partial<Pick<
       IssueItem,
-      "title" | "description" | "priority" | "assigneeBotId" | "reviewerBotId" | "blockedBy" | "repoPath" | "worktreePath" | "worktreeBranch" | "sessionId" | "labels" | "requireReview"
+      "title" | "description" | "priority" | "assigneeBotId" | "reviewerBotId" | "blockedBy" | "repoPath" | "worktreePath" | "worktreeBranch" | "sessionId" | "labels" | "requireReview" | "reviewRound" | "autoWorktree"
     >> & { status?: IssueStatus },
   ): { ok: true; issue: IssueItem; unlocked: IssueItem[] } | { ok: false; error: string } {
     const it = this.get(id);
@@ -234,6 +240,8 @@ export class IssueBoard {
     if (patch.sessionId !== undefined) it.sessionId = patch.sessionId || undefined;
     if (patch.labels !== undefined) it.labels = [...new Set(patch.labels.map((s) => String(s).trim()).filter(Boolean))];
     if (patch.requireReview !== undefined) it.requireReview = Boolean(patch.requireReview);
+    if (patch.reviewRound !== undefined) it.reviewRound = Math.max(0, Math.floor(patch.reviewRound));
+    if (patch.autoWorktree !== undefined) it.autoWorktree = Boolean(patch.autoWorktree);
     if (patch.status !== undefined) it.status = patch.status;
     it.updatedAt = Date.now();
 

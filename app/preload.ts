@@ -984,7 +984,7 @@ const api = {
     get: (id: string) => ipcRenderer.invoke("issues:get", id),
     create: (input: {
       title: string; description?: string; status?: string; priority?: string; assigneeBotId?: string;
-      reviewerBotId?: string; parentId?: string; blockedBy?: string[]; repoPath?: string; labels?: string[]; autoStart?: boolean;
+      reviewerBotId?: string; parentId?: string; blockedBy?: string[]; repoPath?: string; autoWorktree?: boolean; requireReview?: boolean; labels?: string[]; autoStart?: boolean;
     }) => ipcRenderer.invoke("issues:create", input),
     update: (id: string, patch: Record<string, unknown>) => ipcRenderer.invoke("issues:update", id, patch),
     comment: (id: string, body: string, kind?: "comment" | "review" | "steer" | "blocker") => ipcRenderer.invoke("issues:comment", id, body, kind),
@@ -992,9 +992,10 @@ const api = {
     review: (id: string, decision: "approve" | "request_changes", note?: string) => ipcRenderer.invoke("issues:review", id, decision, note),
     remove: (id: string) => ipcRenderer.invoke("issues:remove", id),
     run: (id: string, extra?: string) => ipcRenderer.invoke("issues:run", id, extra),
-    liveRuns: () => ipcRenderer.invoke("issues:liveRuns") as Promise<Array<{ issueId: string; botId: string; sessionId: string; startedAt: number; lastEventAt: number; currentTool?: string; stepCount: number; preview?: string }>>,
+    liveRuns: () => ipcRenderer.invoke("issues:liveRuns") as Promise<Array<{ issueId: string; botId: string; sessionId: string; startedAt: number; lastEventAt: number; phase?: "executing" | "reviewing"; currentTool?: string; stepCount: number; preview?: string }>>,
     stop: (id: string) => ipcRenderer.invoke("issues:stop", id) as Promise<{ ok: boolean; wasLive: boolean }>,
     resume: (id: string) => ipcRenderer.invoke("issues:resume", id) as Promise<{ ok: boolean; sessionId?: string; error?: string }>,
+    resumeInterrupted: () => ipcRenderer.invoke("issues:resumeInterrupted") as Promise<{ ok: boolean; count: number; resumedIds: string[] }>,
     provisionWorktree: (id: string, repoPath?: string) => ipcRenderer.invoke("issues:provisionWorktree", id, repoPath),
     worktreeDiff: (id: string) => ipcRenderer.invoke("issues:worktreeDiff", id),
     mergeWorktree: (id: string, opts?: { dryRun?: boolean; cleanup?: boolean }) => ipcRenderer.invoke("issues:mergeWorktree", id, opts) as Promise<{ ok: boolean; commits?: number; conflict?: boolean; summary?: string; error?: string }>,

@@ -158,7 +158,7 @@ export function CommandPalette() {
       { id: "plugins-hub", group: "action", label: "插件市场与创作者工坊：Cordis 可逆插件、零代码拼装与 AI 造插件", icon: Blocks, run: () => setSpace("capabilities", "plugins") },
       { id: "stage-plugins", group: "action", label: "打开右侧舞台：自定义插件交互面板", icon: Blocks, run: () => { setSpace("chat"); openStage("plugins"); } },
       { id: "integrations-hub", group: "action", label: "全域应用集成中心：macOS 原生套件、24+ 热门 MCP、电脑操控与入站网关", icon: Blocks, run: () => setSpace("capabilities", "integrations") },
-      { id: "cli-hub", group: "action", label: "Coding CLI 引擎中心：15 大主流 CLI 探测、一键安装与自定义接入", icon: Terminal, run: () => setSpace("capabilities", "cli") },
+      { id: "cli-hub", group: "action", label: "Coding CLI 引擎中心：15 大主流 CLI 探测、一键安装与模型挂载（设置中心）", icon: Terminal, run: () => setSpace("settings", "cli") },
       { id: "event-pipelines", group: "action", label: "事件驱动多智能体流水线：目录/Git/Webhook 自动触发接力", icon: Zap, run: () => setSpace("automation", "pipelines") },
       { id: "channels-hub", group: "action", label: "7 渠道双向远程遥控：飞书、钉钉、企微、Slack、Discord、Telegram", icon: Globe, run: () => setSpace("automation", "channels") },
       { id: "voice-vector", group: "action", label: "语音转写（STT/TTS）、语义向量 RAG 与多项目空间", icon: Settings, run: () => setSpace("settings", "voice") },

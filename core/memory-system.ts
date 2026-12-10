@@ -13,7 +13,9 @@ import { HashVectorEmbedder, cosine, keywordScore, type Embedder } from "./embed
  * - 维护：mergeDuplicate + evict
  * 旧路径 memory/<botId>.json 自动兼容映射到 bot:<botId>。
  */
-const nsFile = (ns: string) => ns.replace(/[^a-zA-Z0-9:_-]/g, "_");
+const nsFile = (ns: string) => ns.replace(/[^\p{L}\p{N}:_-]/gu, "_");
+const isKnownNsPrefix = (s: string) =>
+  s.startsWith("bot:") || s.startsWith("group:") || s.startsWith("section:") || s === "global";
 const MEMO_REWRITE_SOURCE = "memo-rewrite";
 const MEMO_REWRITE_DEBOUNCE_MS = 2_000;
 
@@ -68,13 +70,13 @@ export class MemorySystem {
       const key = basename(f, ".json");
       const arr = readJsonSafe<MemoryEntry[] | null>(join(this.dir, f), null);
       if (!Array.isArray(arr)) continue;
-      const ns = key.startsWith("bot:") || key.startsWith("group:") || key === "global" ? key : `bot:${key}`;
+      const ns = isKnownNsPrefix(key) ? key : `bot:${key}`;
       this.mem[ns] = arr;
     }
     // MEMORY.md
     for (const d of readdirSync(this.dir, { withFileTypes: true })) {
       if (!d.isDirectory()) continue;
-      const ns = d.name === "global" ? "global" : d.name.startsWith("bot:") || d.name.startsWith("group:") ? d.name : `bot:${d.name}`;
+      const ns = isKnownNsPrefix(d.name) ? d.name : `bot:${d.name}`;
       const mf = join(this.dir, d.name, "MEMORY.md");
       if (existsSync(mf)) this.memoNames[ns] = readFileSync(mf, "utf8");
     }
@@ -85,7 +87,7 @@ export class MemorySystem {
     let changed = false;
     for (const f of readdirSync(this.dir).filter((f) => f.endsWith(".json"))) {
       const key = basename(f, ".json");
-      if (key.startsWith("bot:") || key.startsWith("group:") || key === "global") continue;
+      if (isKnownNsPrefix(key)) continue;
       const legacyPath = join(this.dir, f);
       const ns = `bot:${key}`;
       const dest = this.fileFor(ns);
@@ -111,9 +113,9 @@ export class MemorySystem {
 
   private normNs(nsOrBotId: string, entryNamespace?: string): string {
     if (entryNamespace) return entryNamespace;
-    if (nsOrBotId.startsWith("bot:") || nsOrBotId.startsWith("group:")) return nsOrBotId;
-    // 兼容旧 botId / 显式 global
-    return nsOrBotId === "global" ? "global" : `bot:${nsOrBotId}`;
+    if (isKnownNsPrefix(nsOrBotId)) return nsOrBotId;
+    // 兼容旧 botId
+    return `bot:${nsOrBotId}`;
   }
 
   list(nsOrBotId: string, namespace?: string): MemoryEntry[] {
@@ -208,9 +210,15 @@ export class MemorySystem {
     return ranked.slice(0, limit).map((x) => x.e);
   }
 
-  /** 级联检索：bot → 其 group → global（合并去重，按分排序） */
-  async retrieveCascade(botId: string, groups: string[], query: string, limit = 8): Promise<MemoryEntry[]> {
-    const nsList = [`bot:${botId}`, ...groups.map((g) => `group:${g}`), "global"];
+  /** 级联检索：bot → 所属部门 section → 所在群 group → global（合并去重，按分排序） */
+  async retrieveCascade(botId: string, groups: string[], query: string, limit = 8, section?: string | null): Promise<MemoryEntry[]> {
+    const sec = (section ?? "").trim();
+    const nsList = [
+      `bot:${botId}`,
+      ...(sec ? [`section:${sec}`] : []),
+      ...groups.map((g) => `group:${g}`),
+      "global",
+    ];
     const seen = new Set<string>();
     const out: MemoryEntry[] = [];
     for (const ns of nsList) {
@@ -356,15 +364,26 @@ export class MemorySystem {
 
   // ---- 构建注入上下文（按需，对齐 Grok Bot：相关才带，不每轮塞满） ----
 
-  buildContext(botId: string, query?: string, groups: string[] = [], opts?: { rules?: boolean }): string {
+  buildContext(botId: string, query?: string, groups: string[] = [], opts?: { rules?: boolean; section?: string | null }): string {
     const parts: string[] = [];
     const q = (query ?? "").trim();
+    const sec = (opts?.section ?? "").trim();
     const own = this.list(`bot:${botId}`);
-    const shared = [...groups.flatMap((g) => this.list(`group:${g}`)), ...this.list("global")];
+    const secEntries = sec ? this.list(`section:${sec}`) : [];
+    const shared = [...secEntries, ...groups.flatMap((g) => this.list(`group:${g}`)), ...this.list("global")];
     const memoryAsk = isMemoryAsk(q);
     // 1) 规范：做事要求仍常驻（条数少、必须遵守）；rules:false 时由 system 的 rulesWhereabouts 负责
     const rules = opts?.rules === false ? [] : [...shared, ...own].filter((e) => e.kind === "rule").sort((a, b) => a.updatedAt - b.updatedAt).slice(-40);
     if (rules.length) parts.push("【必须遵守的规范（用户定下的，长期有效，与人设冲突时以这里为准；按时间从旧到新排列，互相矛盾时以靠后的为准）】\n" + rules.map((r) => `- ${r.content}`).join("\n"));
+    // 1.5) 部门共享契约/黑板（同部门研发/设计/测试自动共享接口契约、设计基线路径与部门规范）
+    if (sec && secEntries.length) {
+      const secDurable = secEntries
+        .filter((e) => e.kind === "fact" || e.kind === "note" || (opts?.rules !== false && e.kind === "rule"))
+        .slice(-8);
+      if (secDurable.length) {
+        parts.push(`【部门共享黑板 · ${sec}】（本部门成员共同可见的接口契约、基线路径与协同约定）\n` + secDurable.map((e) => `- ${e.content}`).join("\n"));
+      }
+    }
     // 2) MEMORY.md：只在用户问记忆，或本轮问题与总结正文相关时注入
     const ownMemo = this.memoOf(botId).trim();
     const globalMemo = this.memoOf("global").trim();

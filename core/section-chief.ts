@@ -107,3 +107,105 @@ export function faultsForChief(
 export function proposeConfigMessage(chiefName: string, targetName: string, proposal: string): string {
   return `【Chief 提议】${chiefName} 建议调整「${targetName}」的配置：${proposal}\n（这只是提议，不会自动改对方设置；需你或对方确认。）`;
 }
+
+export type RosterBot = SectionBot & {
+  role?: string;
+  persona?: string;
+  isMaster?: boolean;
+  petEnabled?: boolean;
+  hidden?: boolean;
+};
+
+/**
+ * 按部门名（精确或包含匹配）查找该部门全部成员及主管（Chief）。
+ * 供 bot.ask / bot.broadcast / issue.create 按部门路由或派单使用。
+ */
+export function resolveDepartmentTarget<T extends RosterBot>(
+  bots: T[],
+  query: string,
+  excludeBotId?: string,
+): { sectionName: string; members: T[]; chief: T | null } | null {
+  const q = (query || "").trim();
+  if (!q) return null;
+  const visible = bots.filter((b) => !b.hidden && b.id !== excludeBotId && sectionOf(b).length > 0);
+  if (!visible.length) return null;
+
+  const sections = [...new Set(visible.map((b) => sectionOf(b)))];
+  const exact = sections.find((s) => s === q || s.toLowerCase() === q.toLowerCase());
+  const fuzzy =
+    exact ??
+    sections.find(
+      (s) =>
+        s.toLowerCase().includes(q.toLowerCase()) ||
+        (q.length >= 2 && q.toLowerCase().includes(s.toLowerCase())),
+    );
+  if (!fuzzy) return null;
+
+  const members = visible.filter((b) => sectionOf(b) === fuzzy);
+  if (!members.length) return null;
+  const chief =
+    members.find((b) => b.chiefOfStaff) ??
+    visible.find((b) => (b.managedSections ?? []).map((x) => x.trim()).includes(fuzzy)) ??
+    members.find((b) => b.isMaster) ??
+    members[0] ??
+    null;
+  return { sectionName: fuzzy, members, chief };
+}
+
+/**
+ * 生成注入运行时系统提示的团队与部门层级名册：
+ * - 若团队尚无任何部门划分，退化为简洁扁平列表；
+ * - 若存在部门（section）或主管（chiefOfStaff / managedSections），按部门树输出汇报层级、主管标识与分管范围。
+ */
+export function formatTeamDepartmentRoster(self: RosterBot, allBots: RosterBot[]): string {
+  const peers = allBots.filter((b) => b.id !== self.id && !b.hidden);
+  if (!peers.length) return "";
+
+  const hasAnySection = allBots.some((b) => !b.hidden && (sectionOf(b).length > 0 || b.chiefOfStaff || (b.managedSections?.length ?? 0) > 0));
+  const formatMemberLine = (b: RosterBot, indent = "") => {
+    const badges: string[] = [];
+    if (b.isMaster) badges.push("总主控");
+    if (b.chiefOfStaff) badges.push("本部门主管");
+    const extraManaged = (b.managedSections ?? []).map((s) => s.trim()).filter((s) => s && s !== sectionOf(b));
+    if (extraManaged.length) badges.push(`分管:${extraManaged.join("/")}`);
+    if (b.petEnabled) badges.push("桌宠上台中");
+    if (b.name === self.name) badges.push("和你同名但不是你，是另一个 bot");
+    const badgeStr = badges.length ? `，${badges.join("，")}` : "";
+    const personaStr = b.persona ? `：${b.persona.slice(0, 40)}` : "";
+    return `${indent}- ${b.name}（${b.role || "通用助手"}${badgeStr}）${personaStr}`;
+  };
+
+  if (!hasAnySection) {
+    return peers.map((b) => formatMemberLine(b)).join("\n");
+  }
+
+  const byDept = new Map<string, RosterBot[]>();
+  for (const b of peers) {
+    const sec = sectionLabel(sectionOf(b));
+    const arr = byDept.get(sec) ?? [];
+    arr.push(b);
+    byDept.set(sec, arr);
+  }
+
+  const lines: string[] = [];
+  const ownSec = sectionOf(self);
+  const ownManaged = managedSectionsOf(self);
+  if (ownSec || ownManaged.length) {
+    const identityBits: string[] = [];
+    if (ownSec) identityBits.push(`你隶属部门「${ownSec}」`);
+    if (self.chiefOfStaff && ownSec) identityBits.push(`担任「${ownSec}」部门主管 (Chief)`);
+    if (ownManaged.length) identityBits.push(`管辖范围：${ownManaged.join("、")}`);
+    lines.push(`（你的组织席位：${identityBits.join(" · ")}）`);
+  }
+
+  for (const [deptName, members] of byDept.entries()) {
+    const chief = members.find((m) => m.chiefOfStaff);
+    const selfIsChiefHere = self.chiefOfStaff && sectionLabel(ownSec) === deptName;
+    const chiefTag = chief ? ` · 主管: ${chief.name}` : selfIsChiefHere ? ` · 主管: ${self.name}（你）` : "";
+    lines.push(`▸ 部门【${deptName}】（${members.length} 人${chiefTag}）`);
+    for (const m of members) {
+      lines.push(formatMemberLine(m, "  "));
+    }
+  }
+  return lines.join("\n");
+}

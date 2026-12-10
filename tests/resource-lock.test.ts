@@ -38,4 +38,37 @@ describe("resource-lock B5", () => {
     expect(host.release({ user: true })).toBe(true);
     expect(host.tryAcquire("b").ok).toBe(true);
   });
+
+  test("acquireWithWait：同工程目录多工程师并发按 FIFO 排队等待，前序释放瞬间自动唤醒接力", async () => {
+    const lock = new ResourceLock();
+    const key = resourceKeyCwd("/tmp/shared-repo");
+    const order: string[] = [];
+
+    expect(lock.tryAcquire(key, "eng-A", "s-A").ok).toBe(true);
+    order.push("A-acquired");
+
+    let waitNotified = false;
+    const pB = (async () => {
+      const got = await lock.acquireWithWait(key, "eng-B", {
+        sessionId: "s-B",
+        waitMs: 1500,
+        onWaitStart: (h) => {
+          if (h.botId === "eng-A") waitNotified = true;
+        },
+      });
+      expect(got.ok).toBe(true);
+      order.push("B-acquired");
+      lock.release(key, { botId: "eng-B", sessionId: "s-B" });
+    })();
+
+    await new Promise((r) => setTimeout(r, 45));
+    expect(waitNotified).toBe(true);
+    expect(order).toEqual(["A-acquired"]);
+
+    order.push("A-releasing");
+    lock.release(key, { botId: "eng-A", sessionId: "s-A" });
+    await pB;
+    expect(order).toEqual(["A-acquired", "A-releasing", "B-acquired"]);
+    expect(lock.status(key)).toBeNull();
+  });
 });

@@ -60,7 +60,7 @@ const CATEGORY_LABEL: Record<string, string> = {
   custom: "自定义",
 };
 
-export function CodingCliHub() {
+export function CodingCliHub({ onSwitchToProviders }: { onSwitchToProviders?: () => void } = {}) {
   const pushToast = useAppStore((s) => s.pushToast);
   const setSpace = useAppStore((s) => s.setSpace);
 
@@ -256,7 +256,13 @@ export function CodingCliHub() {
           tone: "success",
           title: r.existed ? `${item.label} 已在模型供应商列表中` : `已将 ${item.label} 一键接入对话模型供应商`,
           detail: "现在任意智能体都可以直接选用它作为对话或派工引擎",
-          action: { label: "查看模型列表", onClick: () => setSpace("settings", "models") },
+          action: {
+            label: "查看已接入模型列表",
+            onClick: () => {
+              if (onSwitchToProviders) onSwitchToProviders();
+              else setSpace("settings", "models");
+            },
+          },
         });
       }
     } catch (err) {

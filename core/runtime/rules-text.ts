@@ -3,8 +3,12 @@ import type { Bot } from "../types";
 
 export const SKILL_RULES_HEADING = "## 用户补充的规范（与上文冲突时以这里为准）";
 
-export function memoryLink(bot: Bot, kind: string, shared = false): string {
+export function memoryLink(bot: Bot, kind: string, shared: boolean | "section" = false, sectionName?: string): string {
   const label = kind === "rule" ? "规范" : "记忆";
+  if (shared === "section") {
+    const sec = (sectionName || bot.section || "本部门").trim();
+    return `[部门「${sec}」共享${label}](app:memory/section:${encodeURIComponent(sec)}/${kind})`;
+  }
   return shared ? `[全局共享的${label}](app:memory/global/${kind})` : `[${bot.name} 的${label}](app:memory/${bot.id}/${kind})`;
 }
 
@@ -12,7 +16,7 @@ export function memoryLink(bot: Bot, kind: string, shared = false): string {
 export function rulesWhereabouts(
   bot: Bot,
   skills: { key: string; name: string; owner?: string; enabled?: boolean; body: string }[],
-  rules: { own: string[]; shared: string[]; teammates?: { name: string; id: string; rules: string[] }[] } = { own: [], shared: [] },
+  rules: { own: string[]; shared: string[]; section?: { name: string; items: string[] }; teammates?: { name: string; id: string; rules: string[] }[] } = { own: [], shared: [] },
 ): string {
   const ruleSkills = skills.filter((k) => k.enabled !== false && (k.owner === bot.id || (!k.owner && k.body.includes(SKILL_RULES_HEADING))));
   const listOf = (xs: string[]) => (xs.length ? xs.map((x, i) => `    ${i + 1}. ${x}`).join("\n") : "    （没有）");
@@ -28,6 +32,9 @@ export function rulesWhereabouts(
   return [
     "【必须遵守的规范】用户定下的，长期有效，与人设冲突时以这里为准；每处按时间从旧到新排列，互相矛盾时以靠后的为准。链接是存放位置，不是规范本身。",
     `- 存在 ${memoryLink(bot, "rule")}，共 ${rules.own.length} 条：\n${listOf(rules.own)}`,
+    rules.section?.name
+      ? `- 存在 ${memoryLink(bot, "rule", "section", rules.section.name)}（本部门全员遵守），共 ${rules.section.items.length} 条：\n${listOf(rules.section.items)}`
+      : "",
     `- 存在 ${memoryLink(bot, "rule", true)}（所有 bot 都遵守），共 ${rules.shared.length} 条：\n${listOf(rules.shared)}`,
     teamLines,
     ruleSkills.length ? `- 写在技能里的规范（做这类任务时照做）：\n${ruleSkills.map((k) => `  · [${k.name}](app:skill/${k.key})：\n${skillRuleLines(k.body).map((x) => `    ${x}`).join("\n")}`).join("\n")}` : "- 技能里暂时没有用户写进去的规范",

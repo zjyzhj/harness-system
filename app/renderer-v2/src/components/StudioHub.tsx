@@ -211,12 +211,11 @@ const HUB_SPECS: Record<Exclude<SpaceId, "chat" | "mission" | "inbox" | "board">
   },
   capabilities: {
     title: "能力中心",
-    desc: "开放插件市场与工坊、全域应用集成、Coding CLI 生态、组织剧本、多机算力与 MCP",
+    desc: "开放插件市场与工坊、全域应用集成、组织剧本、多机算力、技能与 MCP 生态",
     items: [
       { id: "pets", label: "桌宠舞台与衣橱", Icon: Cat },
       { id: "plugins", label: "插件市场与工坊", Icon: Blocks },
       { id: "integrations", label: "应用集成中心", Icon: Blocks },
-      { id: "cli", label: "Coding CLI 引擎", Icon: Terminal },
       { id: "playbooks", label: "组织剧本画廊", Icon: LayoutGrid },
       { id: "compute", label: "多机算力机房", Icon: Cpu },
       { id: "skills", label: "技能管理", Icon: Sparkles },
@@ -225,9 +224,9 @@ const HUB_SPECS: Record<Exclude<SpaceId, "chat" | "mission" | "inbox" | "board">
   },
   settings: {
     title: "设置中心",
-    desc: "模型、语音向量、外观通知、安全雷达、手机伴侣与同步备份",
+    desc: "模型与 Coding CLI、语音向量、外观通知、安全雷达、手机伴侣与同步备份",
     items: [
-      { id: "models", label: "模型与供应商", Icon: Sliders },
+      { id: "models", label: "模型与 Coding CLI", Icon: Sliders },
       { id: "pets", label: "桌面宠物智能", Icon: Cat },
       { id: "voice", label: "语音、向量与项目", Icon: AudioLines },
       { id: "general", label: "外观与通知", Icon: Palette },
@@ -239,9 +238,9 @@ const HUB_SPECS: Record<Exclude<SpaceId, "chat" | "mission" | "inbox" | "board">
   },
 };
 
-function SectionModels() {
+function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" | "cli" }) {
   const pushToast = useAppStore((s) => s.pushToast);
-  const setSpace = useAppStore((s) => s.setSpace);
+  const [subTab, setSubTab] = useState<"providers" | "cli">(initialTab);
   const [list, setList] = useState<ProviderRow[]>([]);
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
@@ -255,11 +254,21 @@ function SectionModels() {
   const [scanning, setScanning] = useState(false);
   const [discovered, setDiscovered] = useState<DiscoveryReport | null>(null);
 
+  useEffect(() => {
+    setSubTab(initialTab);
+  }, [initialTab]);
+
   const load = async () => {
     const res = (await getBridge()?.providers.list()) ?? [];
     setList(res as ProviderRow[]);
   };
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+    const unsub = getBridge()?.onAppChanged?.((what) => {
+      if (what === "providers") void load();
+    });
+    return () => { unsub?.(); };
+  }, []);
 
   const runScan = async () => {
     setScanning(true);
@@ -353,21 +362,70 @@ function SectionModels() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold">模型与供应商</h2>
-          <p className="mt-0.5 text-xs text-[var(--fg-muted)]">API Key 通过系统钥匙串安全加密存储（拒绝明文降级）；支持添加、编辑与连通性预检。</p>
+          <h2 className="text-base font-semibold">模型、供应商与 Coding CLI</h2>
+          <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
+            一站式管理云端 OpenAI 兼容接口、本地 Ollama / LM Studio 模型与 15+ 本机 Coding CLI 引擎（API Key 经系统钥匙串加密存储）。
+          </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void runScan()}
-          disabled={scanning}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium hover:border-[var(--accent)]"
-        >
-          <Cpu className={`h-3.5 w-3.5 text-[var(--accent)] ${scanning ? "animate-spin" : ""}`} />
-          {scanning ? "探测中…" : "一键探测本机 Ollama / CLI"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                void load();
+                setSubTab("providers");
+              }}
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+                subTab === "providers"
+                  ? "bg-[var(--accent)] text-white shadow-xs"
+                  : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+              }`}
+            >
+              <Sliders className="h-3.5 w-3.5" />
+              <span>模型与 API 供应商</span>
+              <span className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${subTab === "providers" ? "bg-white/20 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
+                {list.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab("cli")}
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors ${
+                subTab === "cli"
+                  ? "bg-[var(--accent)] text-white shadow-xs"
+                  : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+              }`}
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              <span>Coding CLI 引擎 (15+)</span>
+            </button>
+          </div>
+
+          {subTab === "providers" && (
+            <button
+              type="button"
+              onClick={() => void runScan()}
+              disabled={scanning}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium hover:border-[var(--accent)]"
+            >
+              <Cpu className={`h-3.5 w-3.5 text-[var(--accent)] ${scanning ? "animate-spin" : ""}`} />
+              {scanning ? "探测中…" : "一键探测本机 Ollama / CLI"}
+            </button>
+          )}
+        </div>
       </div>
+
+      {subTab === "cli" ? (
+        <CodingCliHub
+          onSwitchToProviders={() => {
+            void load();
+            setSubTab("providers");
+          }}
+        />
+      ) : (
+        <>
       {msg && (
         <div
           className={`rounded-xl px-3.5 py-2 text-xs ${
@@ -426,7 +484,7 @@ function SectionModels() {
               </div>
               <button
                 type="button"
-                onClick={() => setSpace("capabilities", "cli")}
+                onClick={() => setSubTab("cli")}
                 className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:opacity-85"
               >
                 <Terminal className="h-3 w-3" />
@@ -497,6 +555,15 @@ function SectionModels() {
                 <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--fg-muted)]">{p.model} · {p.baseUrl || p.kind}</div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
+                {p.kind === "cli" && (
+                  <button
+                    type="button"
+                    onClick={() => setSubTab("cli")}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[var(--accent)] hover:border-[var(--accent)]"
+                  >
+                    <Terminal className="h-3 w-3" /> 管理 CLI
+                  </button>
+                )}
                 {!p.isDefault && (
                   <button
                     type="button"
@@ -566,6 +633,8 @@ function SectionModels() {
           );
         })}
       </div>
+        </>
+      )}
     </div>
   );
 }
@@ -2646,7 +2715,7 @@ export function StudioHub() {
           </div>
           <div className="mt-5 space-y-1">
             {spec.items.map(({ id, label, Icon }) => {
-              const active = hubSection === id;
+              const active = hubSection === id || (id === "models" && hubSection === "cli");
               return (
                 <button
                   key={id}
@@ -2680,10 +2749,12 @@ export function StudioHub() {
       </aside>
 
       <section className="flex-1 overflow-y-auto px-8 py-7">
-        <div className={`mx-auto ${["pets", "plugins", "cli", "integrations", "pipelines", "mcp", "skills", "compute"].includes(hubSection) ? "max-w-5xl" : "max-w-3xl"}`}>
+        <div className={`mx-auto ${["pets", "plugins", "models", "cli", "integrations", "pipelines", "mcp", "skills", "compute"].includes(hubSection) ? "max-w-5xl" : "max-w-3xl"}`}>
           {hubSection === "pets" && <PetStudioPanel />}
           {hubSection === "plugins" && <PluginMarketplaceHub />}
-          {hubSection === "models" && <SectionModels />}
+          {(hubSection === "models" || hubSection === "cli") && (
+            <SectionModels initialTab={hubSection === "cli" ? "cli" : "providers"} />
+          )}
           {hubSection === "voice" && <VoiceAndVectorSection />}
           {hubSection === "general" && <SectionGeneral />}
           {hubSection === "security" && <SectionSecurity />}
@@ -2694,7 +2765,6 @@ export function StudioHub() {
           {hubSection === "channels" && <SectionChannels />}
           {hubSection === "kb" && <KnowledgeBasePanel />}
           {hubSection === "integrations" && <IntegrationsHub />}
-          {hubSection === "cli" && <CodingCliHub />}
           {hubSection === "playbooks" && <TeamPlaybooksStudio />}
           {hubSection === "compute" && <ComputeMeshPanel />}
           {hubSection === "mcp" && <McpEcosystemPanel />}

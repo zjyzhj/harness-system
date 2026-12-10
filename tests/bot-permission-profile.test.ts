@@ -12,6 +12,7 @@ import {
   inferBotPermissionProfile,
   inferSmartProjectWriteRoot,
   isBotPermissionFactoryBlank,
+  isStrictReadOnlyBot,
   resolveDelegatedThreadMode,
   type PermissionEnvContext,
 } from "../core/bot-permission-profile";
@@ -373,5 +374,94 @@ describe("智能岗位职责权限画像引擎 (bot-permission-profile)", () => 
     writeFileSync(join(repo, "Packages", "SubPkg", "Package.swift"), "// swift-tools-version: 6.0\n");
     const realRepo = inferSmartProjectWriteRoot(join(repo, "Packages", "SubPkg", "Sources", "Foo.swift"));
     expect(realRepo.endsWith("/ExistingMono")).toBe(true);
+  });
+
+  test("物理只读硬沙箱防穿透：独立审阅官 (computer=off) 绝不被主控 Always 穿透提权，且运行时硬拦截写外部工程与 cli.agent", async () => {
+    const home = mkdtempSync(join(tmpdir(), "harness-readonly-sandbox-"));
+    const extRepo = mkdtempSync(join(tmpdir(), "harness-ext-repo-"));
+    const wsRoot = join(home, "workspace");
+    const store = new Store(home);
+    const consent = new ConsentCenter(home);
+    consent.setPermissionMode("master-1", "always");
+    consent.setPermissionMode("rev-1", "ask");
+
+    const reviewer = {
+      id: "rev-1",
+      name: "独立安全审阅官",
+      role: "代码安全审计与合规审查",
+      persona: "严禁改业务代码",
+      providerId: "",
+      petEnabled: false,
+      computer: "off" as const,
+      createdAt: Date.now(),
+    };
+    const qaEng = {
+      id: "qa-1",
+      name: "QA 验收工程师",
+      role: "自动化测试工程师",
+      persona: "编写并运行自动化测试",
+      providerId: "",
+      petEnabled: false,
+      computer: "host" as const,
+      createdAt: Date.now(),
+    };
+    store.saveBot(reviewer);
+    store.saveBot(qaEng);
+
+    expect(isStrictReadOnlyBot(reviewer)).toBe(true);
+    expect(isStrictReadOnlyBot(qaEng)).toBe(false);
+
+    // 即使处于 Always 主控委派链下，只读审阅官也绝不继承 Always 写权限
+    const delegatedBy = new Map<string, string>([["rev-1", "master-1"]]);
+    expect(
+      resolveDelegatedThreadMode({
+        botId: "rev-1",
+        isReadOnlyBoundary: isStrictReadOnlyBot(reviewer),
+        sessionOwnerBotId: "master-1",
+        delegatedBy,
+        getBotMode: (id) => consent.botPermissionMode(id),
+      }),
+    ).toBeNull();
+
+    // 运行时物理拦截：审阅官调 cli.agent 或 fs.write 写外部仓库均被硬沙箱阻断，但在自身私有工作区写审计报告允许通过
+    const rt = new BotRuntime({
+      store,
+      providers: new ProviderCenter(store),
+      memory: new MemorySystem(home),
+      skills: new SkillRegistry(join(home, "skills")),
+      consent,
+      workspaceRoot: wsRoot,
+      executor: new ToolExecutor({ allowedRoots: [wsRoot, extRepo], consent, audit: new AuditLog(home) }, undefined as any, undefined as any),
+    });
+
+    const blockedWrite = await (rt as any).executeTool(
+      reviewer,
+      { callId: "c1", tool: "fs.write", args: { path: join(extRepo, "hacked.ts"), content: "export const x = 1;" } },
+      "",
+      1,
+      "b2b-master-1-rev-1",
+    );
+    expect(blockedWrite.output).toContain("物理边界拦截");
+
+    const blockedCli = await (rt as any).executeTool(
+      reviewer,
+      { callId: "c2", tool: "cli.agent", args: { cwd: extRepo, task: "直接改代码" } },
+      "",
+      1,
+      "b2b-master-1-rev-1",
+    );
+    expect(blockedCli.output).toContain("物理边界拦截");
+
+    const ownScratch = join(rt.workspaceOf(reviewer)!, "audit-report.md");
+    const allowedReport = await (rt as any).executeTool(
+      reviewer,
+      { callId: "c3", tool: "fs.write", args: { path: ownScratch, content: "# 审计报告\n未发现越权" } },
+      "",
+      1,
+      "b2b-master-1-rev-1",
+    );
+    expect(allowedReport.output).not.toContain("物理边界拦截");
+
+    store.close();
   });
 });

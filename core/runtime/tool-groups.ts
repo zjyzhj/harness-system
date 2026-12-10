@@ -4,6 +4,7 @@
  */
 import type { Bot } from "../types";
 import type { RuntimeDeps } from "./types";
+import { isStrictReadOnlyBot } from "../bot-permission-profile";
 
 export type ToolGroup =
   | "core"
@@ -29,7 +30,7 @@ export function toolGroupOf(name: string): ToolGroup {
   if (name === "web.search" || name === "web.fetch") return "web";
   if (name.startsWith("browser.")) return "browser";
   if (name === "cli.agent" || name === "cli.term" || name.startsWith("term.")) return "coding";
-  if (name === "bot.ask" || name.startsWith("group.")) return "team";
+  if (name === "bot.ask" || name === "bot.broadcast" || name.startsWith("group.")) return "team";
   if (name.startsWith("task.")) return "tasks";
   if (name.startsWith("sys.")) return "system";
   if (name.startsWith("mcp.")) return "mcp";
@@ -42,7 +43,7 @@ export function toolGroupOf(name: string): ToolGroup {
 
 /**
  * 判断某个工具是否应对当前 Bot 暴露在系统提示 / 原生 tools 里。
- * 原则：只裁剪明确未挂载的能力组（零副作用、不破坏任何已有功能或测试）。
+ * 原则：裁剪未挂载能力组 + 对物理只读审阅边界岗位隐藏写仓 Coding CLI / 交互终端 / 删除工具。
  */
 export function buildToolFilter(bot: Bot, deps: RuntimeDeps): (name: string) => boolean {
   const hasBrowser = !!deps.browserPresence;
@@ -52,11 +53,17 @@ export function buildToolFilter(bot: Bot, deps: RuntimeDeps): (name: string) => 
   const hasScheduler = !!deps.tasks;
   const hasImage = !!deps.imageConfig?.();
   const hasMultiBot = deps.store.listBots().length > 1 || (deps.groups?.list(bot.id).length ?? 0) > 0;
+  const strictReadOnly = isStrictReadOnlyBot(bot);
 
   return (name: string): boolean => {
     if (deps.plugins) {
       const ownerPlugin = deps.plugins.ownerOfTool(name);
       if (ownerPlugin && (bot.disabledPlugins ?? []).includes(ownerPlugin)) {
+        return false;
+      }
+    }
+    if (strictReadOnly) {
+      if (name === "cli.agent" || name === "cli.term" || name.startsWith("term.") || name === "fs.delete" || name === "sys.purge") {
         return false;
       }
     }

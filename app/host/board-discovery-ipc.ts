@@ -4,12 +4,15 @@
 import { ipcMain } from "electron";
 import { join } from "node:path";
 import type { BotRuntime } from "../../core/bot-runtime";
-import type { IssueBoard, IssueItem, IssuePriority, IssueStatus } from "../../core/issue-board";
+import { DelegationIsolationHub } from "../../core/delegation-isolation";
+import { isUmbrellaCoordinatorIssue, type IssueBoard, type IssueItem, type IssuePriority, type IssueStatus } from "../../core/issue-board";
 import type { DurableRunJournal } from "../../core/run-journal";
 import { createWorktree, isGitRepo, listWorktrees, removeWorktree, worktreeDiffSummary, mergeWorktreeBranch } from "../../core/git-worktree";
 import { scanLocalRuntimes, type LocalModelCandidate } from "../../core/auto-discover";
 import type { ProviderCenter } from "../../core/provider-center";
 import type { Store } from "../../core/store";
+
+const MAX_AUTO_REVIEW_ROUNDS = 2;
 
 export interface IssueLiveRunSnapshot {
   issueId: string;
@@ -17,6 +20,7 @@ export interface IssueLiveRunSnapshot {
   sessionId: string;
   startedAt: number;
   lastEventAt: number;
+  phase?: "executing" | "reviewing";
   currentTool?: string;
   stepCount: number;
   preview?: string;
@@ -29,6 +33,10 @@ export interface BoardDiscoveryIpcDeps {
   providers: ProviderCenter;
   getRuntime: () => BotRuntime;
   getRunJournal?: () => DurableRunJournal | null;
+  /** 读取双时钟心跳超时配置（默认 180s 无输出僵死 / 45m 总硬顶） */
+  getTimeoutConfig?: () => { idleTimeoutMs: number; maxTimeoutMs: number };
+  /** 判断该 Bot 当前是否处于人工审批、浏览器接管、Coding CLI 活跃或下级委派等待（自动暂停无心跳计时） */
+  isBotPaused?: (botId: string, sessionId: string) => boolean;
   setBotStatus?: (botId: string, state: "running" | "idle" | "error", task?: string, sessionId?: string) => void;
   /** 绑定看板后台执行的会话与发起主控委派关系，使权限审批 sessionId 准确落位且继承主控 Always 信任 */
   bindIssueExecutionContext?: (botId: string, sessionId: string | null, creatorBotId?: string) => void;
@@ -43,6 +51,24 @@ export interface BoardDiscoveryIpcDeps {
   }) => void;
   onIssueBlocked?: (info: { issueId: string; title: string; botName: string; sessionId: string; error: string }) => void;
   sendUi: (channel: string, payload: unknown) => void;
+}
+
+/** 从独立审阅官的自然语言/结构化结论中判定「通过」或「打回修改」 */
+export function parsePeerReviewVerdict(rawText: string): { decision: "approve" | "request_changes"; summary: string } {
+  const clean = String(rawText || "").trim();
+  const tail = clean.slice(-800);
+  const explicitReject =
+    /【审阅结论[:：]\s*(?:打回|不通过|需修改|拒绝)】|VERDICT\s*[:：]\s*REQUEST_CHANGES|DECISION\s*[:：]\s*REQUEST_CHANGES/i.test(clean) ||
+    /(?:审阅不通过|验收不通过|打回修改|打回重修|阻塞项尚未解决)/.test(tail);
+  const explicitApprove =
+    /【审阅结论[:：]\s*(?:通过|批准|LGTM)】|VERDICT\s*[:：]\s*APPROVE|DECISION\s*[:：]\s*APPROVE/i.test(clean);
+
+  const decision: "approve" | "request_changes" =
+    explicitReject && !explicitApprove ? "request_changes" : explicitReject ? "request_changes" : "approve";
+  return {
+    decision,
+    summary: clean.slice(0, 1200) || (decision === "approve" ? "独立审阅通过 ✅" : "独立审阅发现需整改问题"),
+  };
 }
 
 /** 清洗看板卡片实时流式预览，彻底剔除原始 ```tool / JSON 协议片段与思考标签 */
@@ -60,19 +86,238 @@ function sanitizeLivePreview(rawText: string): string {
 
 export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
   const { home, board, store, providers, getRuntime, getRunJournal, setBotStatus, sendUi } = deps;
-  const liveRuns = new Map<string, IssueLiveRunSnapshot & { ctrl: AbortController }>();
+  const liveRuns = new Map<string, IssueLiveRunSnapshot & { ctrl: AbortController; targetRepo?: string }>();
+  const boardWatchdog = new DelegationIsolationHub();
   const worktreeBase = join(home, "worktrees");
 
   const serializeLiveRuns = (): IssueLiveRunSnapshot[] =>
-    Array.from(liveRuns.values()).map(({ ctrl: _ctrl, ...rest }) => rest);
+    Array.from(liveRuns.values()).map(({ ctrl: _ctrl, targetRepo: _repo, ...rest }) => rest);
 
   const emitLiveRuns = () => {
     sendUi("issues:live", serializeLiveRuns());
   };
 
-  /** 自动派工：为任务单创建/复用会话并拉起指派的 Bot 异步执行，完成后推入 in_review */
-  async function dispatchIssue(issueId: string, extraInstruction?: string): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
+  const checkAllSiblingsDone = (issue: IssueItem, botName: string, unlockedIds: string[]) => {
+    if (!issue.originSessionId) return;
+    const siblings = board.list().filter((x) => x.originSessionId === issue.originSessionId);
+    if (siblings.length > 0 && siblings.every((x) => x.status === "done")) {
+      deps.onIssueMilestone?.({
+        kind: "all_children_done",
+        issue: board.get(issue.id) ?? issue,
+        botName,
+        unlockedIds,
+      });
+    }
+  };
+
+  /**
+   * 跨部门自动独立审阅引擎（Review Gate）：
+   * 当任务单配置了 reviewerBotId 且执行岗完工后，自动拉起独立审阅官核验产物与代码：
+   * - 审阅通过 → 自动推进至 done 并唤醒下游依赖（若同时勾了人工 requireReview 则保留 in_review 供用户终审）；
+   * - 审阅打回 → 若未达 MAX_AUTO_REVIEW_ROUNDS 上限，自动附批注打回给执行岗重修；达上限则挂起请人工/主控裁决，绝不死循环烧 Token。
+   */
+  async function dispatchIssueReview(issueId: string): Promise<{ ok: boolean; error?: string }> {
     const it = board.get(issueId);
+    if (!it || !it.reviewerBotId) return { ok: false, error: "该任务未指定独立审阅官" };
+    if (liveRuns.has(issueId)) return { ok: true };
+    const reviewer = store.getBot(it.reviewerBotId);
+    if (!reviewer) return { ok: false, error: `找不到审阅官 ${it.reviewerBotId}` };
+
+    const roundNum = (it.reviewRound ?? 0) + 1;
+    if (roundNum > MAX_AUTO_REVIEW_ROUNDS) return { ok: false, error: "已达自动审阅往返上限" };
+
+    const baseSid = it.sessionId || `issue-${it.id.toLowerCase()}`;
+    const revSid = `${baseSid}-review-r${roundNum}`;
+    store.ensureSession(revSid, reviewer.id, `[审阅 ${it.id} #${roundNum}] ${it.title}`);
+    board.update(issueId, { status: "in_review", reviewRound: roundNum });
+
+    const timeoutCfg = deps.getTimeoutConfig?.() ?? { idleTimeoutMs: 180_000, maxTimeoutMs: 30 * 60_000 };
+    const iso = boardWatchdog.register({
+      runId: `rev-${issueId}-r${roundNum}-${Date.now()}`,
+      parentSessionId: it.originSessionId,
+      fromBotId: it.assigneeBotId || "board",
+      toBotId: reviewer.id,
+      toBotName: reviewer.name,
+      preview: `审阅 [${it.id}] ${it.title}`,
+      idleTimeoutMs: timeoutCfg.idleTimeoutMs,
+      maxTimeoutMs: timeoutCfg.maxTimeoutMs,
+      isPaused: () => Boolean(deps.isBotPaused?.(reviewer.id, revSid)),
+    });
+
+    const now = Date.now();
+    const liveEntry: IssueLiveRunSnapshot & { ctrl: AbortController; targetRepo?: string } = {
+      issueId,
+      botId: reviewer.id,
+      sessionId: revSid,
+      startedAt: now,
+      lastEventAt: now,
+      phase: "reviewing",
+      stepCount: 0,
+      preview: `独立审阅官 @${reviewer.name} 正在进行第 ${roundNum} 轮验收审查…`,
+      ctrl: iso.controller,
+    };
+    liveRuns.set(issueId, liveEntry);
+    deps.bindIssueExecutionContext?.(reviewer.id, revSid, it.createdByBotId);
+    setBotStatus?.(reviewer.id, "running", `[独立审阅 ${it.id}] ${it.title}`, revSid);
+    emitLiveRuns();
+
+    const targetDir = it.worktreePath || it.repoPath || "";
+    const recentLogs = it.comments
+      .slice(-6)
+      .map((c) => `- [${c.authorName}/${c.kind}] ${c.body}`)
+      .join("\n");
+    const reviewPrompt = [
+      `【独立质量/合规审阅派工 · ${it.id}（第 ${roundNum}/${MAX_AUTO_REVIEW_ROUNDS} 轮）】${it.title}`,
+      it.description ? `原始需求与验收标准：\n${it.description}` : "",
+      targetDir ? `待审阅代码/工件目录：${targetDir}` : "",
+      recentLogs ? `执行岗交付记录与历史批注：\n${recentLogs}` : "",
+      `请你以独立审阅官身份客观核查真实文件改动、边界条件、安全合规或只读巡检结果（请勿越俎代庖直接改写业务源码）。`,
+      `核查完毕后，必须在回复末尾明确给出以下二选一结论标记：`,
+      `- 若全部达标，末尾写：【审阅结论：通过】并简述核验依据；`,
+      `- 若存在未完成项、Bug 或违规，末尾写：【审阅结论：打回】并列出具体可执行的修改清单。`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const rt = getRuntime();
+    let lastLiveEmit = 0;
+
+    void (async () => {
+      try {
+        const res = await rt.handleStream(
+          {
+            bot: reviewer,
+            from: "user",
+            text: reviewPrompt,
+            sessionId: revSid,
+            history: [],
+          },
+          {
+            signal: iso.signal,
+            onBlock: (b) => {
+              iso.touch();
+              const tNow = Date.now();
+              liveEntry.lastEventAt = tNow;
+              if (b.type === "tool_call") {
+                liveEntry.currentTool = (b as any).tool;
+                if ((b as any).status !== "running") liveEntry.stepCount += 1;
+              } else if (b.type === "text" && (b as any).text) {
+                const candidate = sanitizeLivePreview(`${liveEntry.preview ?? ""} ${String((b as any).text)}`);
+                if (candidate) liveEntry.preview = candidate;
+              }
+              sendUi("chat:stream", { ...b, sessionId: revSid, botId: reviewer.id });
+              if (tNow - lastLiveEmit >= 450 || b.type === "tool_call") {
+                lastLiveEmit = tNow;
+                emitLiveRuns();
+              }
+            },
+          },
+        );
+
+        if (iso.controller.signal.aborted) return;
+        if (iso.signal.aborted) {
+          const why = iso.abortReason() === "max_timeout" ? "审阅超时达硬上限" : "审阅连续无心跳僵死";
+          board.addComment(issueId, {
+            authorId: "system",
+            authorName: "审阅守护器",
+            kind: "review",
+            body: `⚠️ 独立审阅官 @${reviewer.name} 中止（${why}），任务保留在待审阅队列供人工/重试拍板。`,
+          });
+          return;
+        }
+
+        // 若审阅官在对话中已主动调用 issue.review 工具完成了状态流转，不重复判分
+        if (res.toolCalls.some((c) => c.tool === "issue.review")) {
+          return;
+        }
+
+        const verdict = parsePeerReviewVerdict(res.text);
+        const latest = board.get(issueId);
+        if (!latest) return;
+
+        if (verdict.decision === "approve") {
+          if (latest.requireReview) {
+            board.addComment(issueId, {
+              authorId: reviewer.id,
+              authorName: reviewer.name,
+              kind: "review",
+              body: `✅ AI 独立审阅通过（第 ${roundNum} 轮，等待用户最终拍板）：\n${verdict.summary}`,
+            });
+            deps.onIssueMilestone?.({
+              kind: "review_needed",
+              issue: board.get(issueId) ?? latest,
+              botName: reviewer.name,
+              unlockedIds: [],
+            });
+          } else {
+            const approved = board.review(issueId, {
+              decision: "approve",
+              authorId: reviewer.id,
+              authorName: reviewer.name,
+              note: `（第 ${roundNum} 轮独立审阅）${verdict.summary}`,
+            });
+            const unlockedIds = approved.ok ? approved.unlocked.map((u) => u.id) : [];
+            checkAllSiblingsDone(latest, reviewer.name, unlockedIds);
+          }
+        } else {
+          if (roundNum < MAX_AUTO_REVIEW_ROUNDS && latest.assigneeBotId) {
+            const rejected = board.review(issueId, {
+              decision: "request_changes",
+              authorId: reviewer.id,
+              authorName: reviewer.name,
+              note: `（第 ${roundNum} 轮独立审阅打回）${verdict.summary}`,
+            });
+            if (rejected.ok) {
+              // 等 finally 释放当前 liveRuns 槽位后立即自动拉起执行岗返工
+              setTimeout(() => {
+                void dispatchIssue(
+                  issueId,
+                  `独立审阅官 @${reviewer.name}（第 ${roundNum} 轮审阅）批注打回，请严格对照以下审查意见逐项修复并重新验证：\n\n${verdict.summary}`,
+                );
+              }, 30);
+            }
+          } else {
+            board.addComment(issueId, {
+              authorId: reviewer.id,
+              authorName: reviewer.name,
+              kind: "review",
+              body: `⚠️ 第 ${roundNum} 轮独立审阅仍未通过（已达自动打回上限 ${MAX_AUTO_REVIEW_ROUNDS} 轮，转交人工/总控裁决）：\n${verdict.summary}`,
+            });
+            deps.onIssueMilestone?.({
+              kind: "review_needed",
+              issue: board.get(issueId) ?? latest,
+              botName: reviewer.name,
+              unlockedIds: [],
+            });
+          }
+        }
+      } catch (e) {
+        if (!iso.controller.signal.aborted) {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          board.addComment(issueId, {
+            authorId: "system",
+            authorName: "审阅执行器",
+            kind: "blocker",
+            body: `独立审阅异常：${errMsg}`,
+          });
+        }
+      } finally {
+        iso.cleanup();
+        liveRuns.delete(issueId);
+        deps.bindIssueExecutionContext?.(reviewer.id, null, it.createdByBotId);
+        setBotStatus?.(reviewer.id, "idle");
+        emitLiveRuns();
+        sendUi("chat:stream", { type: "stream_end", sessionId: revSid, botId: reviewer.id });
+        sendUi("issues:changed", { id: issueId });
+      }
+    })();
+
+    return { ok: true };
+  }
+
+  /** 自动派工：为任务单创建/复用会话并拉起指派的 Bot 异步执行（含双时钟心跳防僵死、同仓并发自动 Worktree 隔离、完工自动转独立审阅） */
+  async function dispatchIssue(issueId: string, extraInstruction?: string): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
+    let it = board.get(issueId);
     if (!it) return { ok: false, error: `找不到任务 ${issueId}` };
     if (!it.assigneeBotId) return { ok: false, error: `任务 ${issueId} 尚未指派负责的智能体` };
     const gate = board.canStart(issueId);
@@ -85,22 +330,61 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
       return { ok: true, sessionId: it.sessionId };
     }
 
+    // 同仓并发防踩踏：若开启了 autoWorktree，或检测到另一条正在执行的任务正操作同一 Git 仓库，自动分配隔离 Worktree 分支
+    const candidateRepo = (it.repoPath || bot.agentCwd || "").trim();
+    if (!it.worktreePath && candidateRepo) {
+      const concurrentOnSameRepo = Array.from(liveRuns.values()).some(
+        (lr) => lr.issueId !== issueId && lr.phase !== "reviewing" && lr.targetRepo === candidateRepo,
+      );
+      if ((it.autoWorktree || concurrentOnSameRepo) && (await isGitRepo(candidateRepo).catch(() => false))) {
+        const wtRes = await createWorktree(candidateRepo, it.id, worktreeBase).catch(() => null);
+        if (wtRes?.ok) {
+          board.update(it.id, {
+            repoPath: candidateRepo,
+            worktreePath: wtRes.worktreePath,
+            worktreeBranch: wtRes.branch,
+          });
+          board.addComment(it.id, {
+            authorId: "system",
+            authorName: "并发隔离引擎",
+            kind: "comment",
+            body: `${concurrentOnSameRepo ? "检测到队友正并发修改同一仓库，" : ""}已自动创建隔离 Git Worktree：${wtRes.worktreePath}（分支 ${wtRes.branch}）`,
+          });
+          it = board.get(issueId) ?? it;
+        }
+      }
+    }
+
     const sid = it.sessionId || `issue-${it.id.toLowerCase()}`;
     store.ensureSession(sid, bot.id, `[${it.id}] ${it.title}`);
     if (it.status !== "in_progress" || it.sessionId !== sid) {
       board.update(issueId, { status: "in_progress", sessionId: sid });
     }
 
-    const ctrl = new AbortController();
+    const timeoutCfg = deps.getTimeoutConfig?.() ?? { idleTimeoutMs: 180_000, maxTimeoutMs: 45 * 60_000 };
+    const iso = boardWatchdog.register({
+      runId: `iss-${issueId}-${Date.now()}`,
+      parentSessionId: it.originSessionId,
+      fromBotId: it.createdByBotId || "board",
+      toBotId: bot.id,
+      toBotName: bot.name,
+      preview: `[${it.id}] ${it.title}`,
+      idleTimeoutMs: timeoutCfg.idleTimeoutMs,
+      maxTimeoutMs: timeoutCfg.maxTimeoutMs,
+      isPaused: () => Boolean(deps.isBotPaused?.(bot.id, sid)),
+    });
+
     const now = Date.now();
-    const liveEntry: IssueLiveRunSnapshot & { ctrl: AbortController } = {
+    const liveEntry: IssueLiveRunSnapshot & { ctrl: AbortController; targetRepo?: string } = {
       issueId,
       botId: bot.id,
       sessionId: sid,
       startedAt: now,
       lastEventAt: now,
+      phase: "executing",
       stepCount: 0,
-      ctrl,
+      ctrl: iso.controller,
+      targetRepo: it.worktreePath || candidateRepo || undefined,
     };
     liveRuns.set(issueId, liveEntry);
     deps.bindIssueExecutionContext?.(bot.id, sid, it.createdByBotId);
@@ -128,6 +412,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
     let lastLiveEmit = 0;
 
     void (async () => {
+      let pendingAutoReview = false;
       try {
         const res = await rt.handleStream(
           {
@@ -138,8 +423,9 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
             history: store.listMessages(sid).filter((m) => m.kind !== "event").slice(-24),
           },
           {
-            signal: ctrl.signal,
+            signal: iso.signal,
             onBlock: (b) => {
+              iso.touch();
               const tNow = Date.now();
               liveEntry.lastEventAt = tNow;
               if (b.type === "tool_call") {
@@ -160,8 +446,26 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
             },
           },
         );
-        if (ctrl.signal.aborted) {
+        if (iso.controller.signal.aborted) {
           if (jRun) journal?.finishRun(jRun.runId, "cancelled");
+          return;
+        }
+        if (iso.signal.aborted) {
+          const why =
+            iso.abortReason() === "max_timeout"
+              ? `已达 ${Math.round(timeoutCfg.maxTimeoutMs / 60_000)} 分钟运行硬上限`
+              : `连续 ${Math.round(timeoutCfg.idleTimeoutMs / 1000)} 秒无心跳输出（疑似僵死）`;
+          const partial = (res.text || "").trim().slice(0, 900);
+          const errMsg = `${why}${partial ? `\n已保留中止前进度摘要：\n${partial}` : "（已落盘的文件修改均完整保留，可直接点断点续跑）"}`;
+          if (jRun) journal?.finishRun(jRun.runId, "failed", why);
+          board.addComment(issueId, {
+            authorId: "system",
+            authorName: "心跳守护器",
+            kind: "blocker",
+            body: `⏱ 任务执行超时保护触发：${errMsg}`,
+          });
+          board.update(issueId, { status: "blocked" });
+          deps.onIssueBlocked?.({ issueId, title: it.title, botName: bot.name, sessionId: sid, error: why });
           return;
         }
         const summary = (res.text || "").trim().slice(0, 1200) || "已完成本轮执行";
@@ -173,38 +477,34 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
         });
         const latest = board.get(issueId);
         if (latest && (latest.status === "in_progress" || latest.status === "in_review")) {
-          const autoPass = deps.shouldAutoApproveIssue ? deps.shouldAutoApproveIssue(latest) : false;
-          if (autoPass) {
-            const r = board.update(issueId, { status: "done" });
-            const unlockedIds = r.ok ? r.unlocked.map((u) => u.id) : [];
-            // 检查同源流水线是否已全部收口完成
-            if (latest.originSessionId) {
-              const siblings = board
-                .list()
-                .filter((x) => x.originSessionId === latest.originSessionId);
-              if (siblings.length > 0 && siblings.every((x) => x.status === "done")) {
-                deps.onIssueMilestone?.({
-                  kind: "all_children_done",
-                  issue: board.get(issueId) ?? latest,
-                  botName: bot.name,
-                  unlockedIds,
-                });
-              }
-            }
-          } else if (latest.status === "in_progress") {
+          const needsPeerReview =
+            Boolean(latest.reviewerBotId) &&
+            latest.reviewerBotId !== bot.id &&
+            (latest.reviewRound ?? 0) < MAX_AUTO_REVIEW_ROUNDS;
+          if (needsPeerReview) {
             board.update(issueId, { status: "in_review" });
-            deps.onIssueMilestone?.({
-              kind: "review_needed",
-              issue: board.get(issueId) ?? latest,
-              botName: bot.name,
-              unlockedIds: [],
-            });
+            pendingAutoReview = true;
+          } else {
+            const autoPass = deps.shouldAutoApproveIssue ? deps.shouldAutoApproveIssue(latest) : false;
+            if (autoPass) {
+              const r = board.update(issueId, { status: "done" });
+              const unlockedIds = r.ok ? r.unlocked.map((u) => u.id) : [];
+              checkAllSiblingsDone(latest, bot.name, unlockedIds);
+            } else if (latest.status === "in_progress") {
+              board.update(issueId, { status: "in_review" });
+              deps.onIssueMilestone?.({
+                kind: "review_needed",
+                issue: board.get(issueId) ?? latest,
+                botName: bot.name,
+                unlockedIds: [],
+              });
+            }
           }
         }
         if (jRun) journal?.finishRun(jRun.runId, "completed");
         sendUi("messages:new", { sessionId: sid, from: bot.id, to: "user" });
       } catch (e) {
-        if (ctrl.signal.aborted) {
+        if (iso.controller.signal.aborted) {
           if (jRun) journal?.finishRun(jRun.runId, "cancelled");
         } else {
           const errMsg = e instanceof Error ? e.message : String(e);
@@ -219,12 +519,18 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
           deps.onIssueBlocked?.({ issueId, title: it.title, botName: bot.name, sessionId: sid, error: errMsg });
         }
       } finally {
+        iso.cleanup();
         liveRuns.delete(issueId);
         deps.bindIssueExecutionContext?.(bot.id, null, it.createdByBotId);
         setBotStatus?.(bot.id, "idle");
         emitLiveRuns();
         sendUi("chat:stream", { type: "stream_end", sessionId: sid, botId: bot.id });
         sendUi("issues:changed", { id: issueId });
+        if (pendingAutoReview) {
+          setTimeout(() => {
+            void dispatchIssueReview(issueId);
+          }, 30);
+        }
       }
     })();
 
@@ -252,6 +558,8 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
     parentId?: string;
     blockedBy?: string[];
     repoPath?: string;
+    autoWorktree?: boolean;
+    requireReview?: boolean;
     labels?: string[];
     autoStart?: boolean;
   }) => {
@@ -321,6 +629,26 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
       String(id || ""),
       "上一轮执行因应用重启或中断未能收尾。请先检查当前工作区已落盘的文件和本会话历史上下文，不要重复已完成的工作，直接从断点继续完成并提交审阅。",
     ));
+  ipcMain.handle("issues:resumeInterrupted", async () => {
+    const all = board.list();
+    const masterIds = new Set(store.listBots().filter((b) => b.isMaster).map((b) => b.id));
+    const targets = all.filter(
+      (it) =>
+        it.status === "in_progress" &&
+        Boolean(it.assigneeBotId) &&
+        !liveRuns.has(it.id) &&
+        !isUmbrellaCoordinatorIssue(it, all, masterIds),
+    );
+    const resumedIds: string[] = [];
+    for (const it of targets) {
+      const r = await dispatchIssue(
+        it.id,
+        "上一轮执行因应用重启或中断未能收尾。请先检查当前工作区已落盘的文件和本会话历史上下文，不要重复已完成的工作，直接从断点继续推进并收尾交付。",
+      );
+      if (r.ok) resumedIds.push(it.id);
+    }
+    return { ok: true, count: resumedIds.length, resumedIds };
+  });
 
   // ---- Git Worktree IPC ----
   ipcMain.handle("issues:provisionWorktree", async (_e, id: string, repoPath?: string) => {
@@ -410,5 +738,5 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
     return { ok: true, provider: created, existed: false };
   });
 
-  return { dispatchIssue };
+  return { dispatchIssue, dispatchIssueReview };
 }

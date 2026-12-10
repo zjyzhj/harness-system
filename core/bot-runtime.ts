@@ -10,7 +10,8 @@ import { supportsNativeTools, type CompletionResult, type WireTurn } from "./ada
 import { looksSecret, normalizeEnvKey } from "./env-store";
 import { defaultAvatar } from "./avatar";
 import { ruleParse, buildSystemPrompt, inferArchetypeColor } from "./agent-registry";
-import { applyBotPermissionProfile, inferSmartProjectWriteRoot } from "./bot-permission-profile";
+import { applyBotPermissionProfile, inferSmartProjectWriteRoot, isStrictReadOnlyBot } from "./bot-permission-profile";
+import { resolveDepartmentTarget, sectionOf } from "./section-chief";
 import { seedBotWelcome } from "./bot-onboard";
 import { seedGroupWelcome } from "./group-onboard";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
@@ -21,7 +22,7 @@ import { addSource, QUIET_TOOLS, CONTINUE_HINT, THINK_PROMPT, stripToolBlocks, t
 import { memoryLink, appendSkillRules, isDuplicateRule, type MemoryDraft, CLAIMS_SAVED, memoryFromText } from "./runtime/rules-text";
 import { runTaskTool, sendFiles, uiTool, ownHistoryText, isSensitivePath, parseRunAt } from "./runtime/tool-helpers";
 import { unattendedApprovalKind } from "./routine-boundary";
-import { PromptBuilder, type PromptExtras } from "./runtime/prompt";
+import { PromptBuilder, MAX_DELEGATION_DEPTH, type PromptExtras } from "./runtime/prompt";
 import { summarizeToolCall } from "./runtime/native-schemas";
 import { coalesceNarrationBlocks, type LiveTurn } from "./runtime/live-turn";
 import { buildToolFilter } from "./runtime/tool-groups";
@@ -439,7 +440,7 @@ export class BotRuntime {
     /** 同一段工具往来的原生形式（assistant tool_calls + tool 结果），端点支持原生工具时用它 */
     const tail: WireTurn[] = [];
     const failedCalls = new Map<string, string>();
-    const canAsk = !!this.deps.askBot && (opts?.depth ?? 0) < 2;
+    const canAsk = !!this.deps.askBot && (opts?.depth ?? 0) < MAX_DELEGATION_DEPTH;
     const mentioned = canAsk && !sessionId.startsWith("group-") ? this.prompt.mentionedBots(bot, text) : [];
     const note = this.prompt.stateNote(bot, mentioned, turnContext);
     let nudgedAsk = false, nudgedGround = false, nudgedChoice = false;
@@ -1057,6 +1058,21 @@ export class BotRuntime {
     if (toolMeta?.pluginId && (bot.disabledPlugins ?? []).includes(toolMeta.pluginId)) {
       return { output: `❌ 当前智能体「${bot.name}」未启用插件 ${toolMeta.pluginId}，工具 ${t.tool} 不可用。` };
     }
+    // 物理只读审阅/合规岗位硬沙箱：即使主控为 Always 也不得启动写仓 CLI、打开交互写终端或删除文件
+    if (
+      isStrictReadOnlyBot(bot) &&
+      (t.tool === "cli.agent" ||
+        t.tool === "cli.term" ||
+        t.tool === "term.open" ||
+        t.tool === "term.write" ||
+        t.tool === "term.keys" ||
+        t.tool === "fs.delete" ||
+        t.tool === "sys.purge")
+    ) {
+      return {
+        output: `🛑 物理边界拦截：当前岗位「${bot.name}」为独立只读审阅/合规边界（computer=off），禁止执行 ${t.tool}。请使用 fs.read / fs.glob / fs.search 或只读巡检命令审查，并将修改要求交接给研发执行部门。`,
+      };
+    }
     // Wave 2：隐私飞行模式（拦截一切外网工具、外部 Coding CLI、非本机 MCP 及声明了 network 副作用的插件工具）
     const activeGov = this.deps.governor?.get();
     if (activeGov?.airGapMode) {
@@ -1339,10 +1355,20 @@ export class BotRuntime {
     builtin("bash.run", "短命令（授权卡片）。只读列目录用 fs.list / fs.glob；搜内容用 fs.search。被拒绝就别换写法重试。参数: command");
     if (this.deps.issues) {
       const board = this.deps.issues;
-      const resolveBot = (nameOrId: string | undefined) => {
+      const resolveBotOrDeptLead = (nameOrId: string | undefined, preferReviewer = false) => {
         const q = String(nameOrId ?? "").trim();
         if (!q) return null;
-        return this.deps.store.listBots().find((b) => b.id === q || b.name === q) ?? null;
+        const all = this.deps.store.listBots();
+        const direct = all.find((b) => b.id === q || b.name === q);
+        if (direct) return direct;
+        const dept = resolveDepartmentTarget(all, q);
+        if (dept) {
+          if (preferReviewer) {
+            return dept.members.find((b) => isStrictReadOnlyBot(b)) ?? dept.chief ?? dept.members[0] ?? null;
+          }
+          return dept.chief ?? dept.members[0] ?? null;
+        }
+        return all.find((b) => b.name.includes(q) || q.includes(b.name)) ?? null;
       };
       R.register("issue.list", "列出看板任务单（可按 status 筛选：backlog|todo|in_progress|in_review|done|blocked）。参数: status?, mine?", (ctx) => {
         const list = board.list({
@@ -1352,13 +1378,17 @@ export class BotRuntime {
         if (!list.length) return { output: "（当前看板没有符合条件的任务单）" };
         const lines = list.slice(0, 30).map((it) => {
           const who = it.assigneeBotId ? (this.deps.store.getBot(it.assigneeBotId)?.name ?? it.assigneeBotId) : "未指派";
+          const rev = it.reviewerBotId ? ` · 审阅: ${this.deps.store.getBot(it.reviewerBotId)?.name ?? it.reviewerBotId}` : "";
           const deps = it.blockedBy.length ? ` · 依赖: ${it.blockedBy.join(",")}` : "";
-          return `- [${it.id}] (${it.status}/${it.priority}) ${it.title} · 负责: ${who}${deps}`;
+          return `- [${it.id}] (${it.status}/${it.priority}) ${it.title} · 负责: ${who}${rev}${deps}`;
         });
         return { output: lines.join("\n") };
       });
-      R.register("issue.create", "在任务看板创建任务单（支持指派队友、声明前置依赖 blockedBy、autoStart 自动派工）。参数: title, description?, assignee?, priority?, blockedBy?, parentId?, repoPath?, autoStart?, requireReview?", (ctx) => {
-        const assignee = resolveBot(ctx.args.assignee ? String(ctx.args.assignee) : undefined);
+      R.register("issue.create", "在任务看板创建任务单（支持指派队友或部门名、指定独立审阅官/审阅部门 reviewer、声明前置依赖 blockedBy、autoWorktree 同仓并发分支隔离、autoStart 自动派工）。参数: title, description?, assignee?, reviewer?, priority?, blockedBy?, parentId?, repoPath?, autoWorktree?, autoStart?, requireReview?", (ctx) => {
+        const assignee = resolveBotOrDeptLead(ctx.args.assignee ? String(ctx.args.assignee) : undefined, false);
+        const reviewerRaw = ctx.args.reviewer ?? ctx.args.reviewerBotId;
+        const reviewer = reviewerRaw ? resolveBotOrDeptLead(String(reviewerRaw), true) : null;
+        const safeReviewer = reviewer && reviewer.id !== assignee?.id ? reviewer : null;
         const blockedBy = Array.isArray(ctx.args.blockedBy) ? ctx.args.blockedBy.map(String) : [];
         // 若主控已为自己建了 in_progress 的总纲单且未显式传 parentId，自动挂载到该总纲单下以便统筹收口
         const explicitParent = ctx.args.parentId ? String(ctx.args.parentId) : undefined;
@@ -1371,9 +1401,11 @@ export class BotRuntime {
           description: ctx.args.description ? String(ctx.args.description) : "",
           priority: (["urgent", "high", "medium", "low"].includes(String(ctx.args.priority)) ? String(ctx.args.priority) : "medium") as any,
           assigneeBotId: assignee?.id,
+          reviewerBotId: safeReviewer?.id,
           createdByBotId: ctx.bot.id,
           originSessionId: ctx.sessionId,
           requireReview: ctx.args.requireReview === true,
+          autoWorktree: ctx.args.autoWorktree === true,
           parentId: explicitParent || autoUmbrella,
           blockedBy,
           repoPath: ctx.args.repoPath ? String(ctx.args.repoPath) : undefined,
@@ -1382,9 +1414,11 @@ export class BotRuntime {
         if (ctx.args.autoStart && created.status === "in_progress" && created.assigneeBotId) {
           this.deps.onIssueDispatch?.(created.id);
         }
-        return { output: `已创建任务单 ${created.id}「${created.title}」（状态：${created.status}${assignee ? `，指派给 ${assignee.name}` : ""}）` };
+        return {
+          output: `已创建任务单 ${created.id}「${created.title}」（状态：${created.status}${assignee ? `，指派给 ${assignee.name}` : ""}${safeReviewer ? `，独立审阅官：${safeReviewer.name}` : ""}）`,
+        };
       });
-      R.register("issue.update", "更新看板任务单状态或追加进度/阻塞说明（常规子任务完工请设为 done 以自动解锁唤醒下游依赖；仅需人工拍板时设 in_review）。参数: id, status?, comment?, kind?", (ctx) => {
+      R.register("issue.update", "更新看板任务单状态或追加进度/阻塞说明（未配审阅官且未勾人工验收的子任务完工设 done 自动解锁下游；若配置了 reviewer 审阅官，完工进入 in_review 会自动流转审阅官核查）。参数: id, status?, comment?, kind?", (ctx) => {
         const id = String(ctx.args.id ?? "").trim();
         if (!id) return { output: "❌ issue.update 需要 id" };
         if (ctx.args.comment) {
@@ -1398,20 +1432,60 @@ export class BotRuntime {
         if (ctx.args.status) {
           let nextStatus = String(ctx.args.status) as any;
           const existing = board.get(id);
-          // 除非该任务单显式开启了 requireReview（需人工验收），否则智能体完工自设 in_review 时一律自动直通 done 解锁下游，绝不在后台把会话流水线卡住
-          if (nextStatus === "in_review" && existing && !existing.requireReview) {
+          const hasActivePeerReviewer =
+            Boolean(existing?.reviewerBotId) &&
+            existing?.reviewerBotId !== ctx.bot.id &&
+            (existing?.reviewRound ?? 0) < 2;
+          // 除非该任务单显式开启了 requireReview（需人工验收）或绑定了独立审阅官（需先过审阅关），否则智能体完工自设 in_review 时一律自动直通 done 解锁下游
+          if (nextStatus === "in_review" && existing && !existing.requireReview && !hasActivePeerReviewer) {
             nextStatus = "done";
+          } else if (nextStatus === "done" && existing && hasActivePeerReviewer && ctx.bot.id === existing.assigneeBotId) {
+            // 执行岗完工自标 done 但该单绑定了独立审阅官且尚未过审：强制转入 in_review 触发独立审阅
+            nextStatus = "in_review";
           }
           const r = board.update(id, { status: nextStatus });
           if (!r.ok) return { output: `❌ ${r.error}` };
+          if (r.issue.status === "in_review" && hasActivePeerReviewer) {
+            this.deps.onIssueReviewDispatch?.(r.issue.id);
+            const revName = this.deps.store.getBot(r.issue.reviewerBotId!)?.name ?? r.issue.reviewerBotId;
+            return { output: `已提交 ${id} 进入独立审阅（in_review），系统正自动唤醒审阅官 @${revName} 验收` };
+          }
           const woke = r.unlocked.length ? `；并自动唤醒下游任务：${r.unlocked.map((u) => u.id).join("、")}` : "";
           return { output: `已更新 ${id} 状态为 ${r.issue.status}${woke}` };
         }
         return { output: `已更新任务单 ${id}` };
       });
-      R.register("issue.handoff", "把任务单显式交接给另一名 bot（如开发完交接给审阅员）。参数: id, to（bot名）, note（交接说明）, status?", (ctx) => {
+      R.register("issue.review", "独立审阅官或主管对任务单出具验收结论：approve（通过并解锁下游）或 request_changes（附修改意见打回重修）。参数: id, decision(approve|request_changes), note", (ctx) => {
         const id = String(ctx.args.id ?? "").trim();
-        const target = resolveBot(String(ctx.args.to ?? ""));
+        const decisionRaw = String(ctx.args.decision ?? "").trim().toLowerCase();
+        const decision: "approve" | "request_changes" =
+          decisionRaw === "request_changes" || decisionRaw === "reject" || decisionRaw === "changes"
+            ? "request_changes"
+            : "approve";
+        const note = String(ctx.args.note ?? ctx.args.comment ?? "").trim();
+        if (!id) return { output: "❌ issue.review 需要 id" };
+        const existing = board.get(id);
+        if (!existing) return { output: `❌ 找不到任务 ${id}` };
+        if (existing.assigneeBotId === ctx.bot.id && decision === "approve") {
+          return { output: "❌ 执行负责人不能自己审批通过自己的任务单，请交由独立审阅官或用户验收。" };
+        }
+        const r = board.review(id, {
+          decision,
+          note,
+          authorId: ctx.bot.id,
+          authorName: ctx.bot.name,
+        });
+        if (!r.ok) return { output: `❌ ${r.error}` };
+        if (decision === "request_changes" && r.issue.assigneeBotId) {
+          this.deps.onIssueDispatch?.(r.issue.id);
+          return { output: `已将 ${id} 批注打回给负责人重修（状态：${r.issue.status}）` };
+        }
+        const woke = r.unlocked.length ? `；并自动唤醒下游任务：${r.unlocked.map((u) => u.id).join("、")}` : "";
+        return { output: `已审阅通过 ${id}（状态：${r.issue.status}）${woke}` };
+      });
+      R.register("issue.handoff", "把任务单显式交接给另一名 bot 或另一个部门（如开发完交接给审阅部门）。参数: id, to（bot名或部门名）, note（交接说明）, status?", (ctx) => {
+        const id = String(ctx.args.id ?? "").trim();
+        const target = resolveBotOrDeptLead(String(ctx.args.to ?? ""), false);
         if (!id || !target) return { output: "❌ issue.handoff 需要有效的 id 与目标 bot 名（to）" };
         const r = board.handoff(id, {
           fromId: ctx.bot.id,
@@ -1428,7 +1502,7 @@ export class BotRuntime {
     }
 
     builtin("notify", "系统通知。参数: title, body");
-    builtin("memory.add", "长期记住一件事（重启后还在）。rule=对本角色的做事要求（默认只你）；fact=关于用户的稳定事实/偏好（姓名、时区等默认建议 scope:all）。参数: content, kind（rule|fact）, bot?, scope?（all=全局）。一次性任务要求不要记。没调用就不要说「记下了」");
+    builtin("memory.add", "长期记住一件事（重启后还在）。rule=做事规范；fact=稳定事实/接口契约/基线路径。scope 支持：默认私有（仅你）、scope:\"section\"（本部门全员共享契约黑板）、scope:\"all\"（全局共享）。参数: content, kind（rule|fact）, bot?, section?, scope?（bot|section|all）");
     R.register("env.set", "保存一项普通配置 / 环境变量（接口地址、账号名、项目 ID、区域等，重启后还在，bash.run 自动注入）。默认所有 bot 共用（账号级交接）。密码 / Token 不要用它，用 ui.secret。参数: key（英文大写，如 FEISHU_APP_ID）, value, label?（中文名称）, note?（用途）, scope?（bot = 仅你覆盖；默认共用）", (ctx) => this.envTool(ctx.bot, "env.set", ctx.args));
     R.register("env.delete", "删除配置。默认只删你的私有覆盖；要删全员共用项必须 scope:\"all\"。参数: key, scope?", (ctx) => this.envTool(ctx.bot, "env.delete", ctx.args));
     R.register("secret.share", "确认密钥名在账号级保险库里（全员本就能用）。参数: name", (ctx) => this.secretShareTool(ctx.bot, ctx.args));
@@ -1483,18 +1557,18 @@ export class BotRuntime {
     });
     // 后台暖探测缓存，让工具说明 / 提示词能跟上本机安装变化
     void probeCodingAgents().catch(() => {});
-    builtin("memory.list", "列出某个 bot 已存的规范/事实单条。用户问「你记得什么 / 关于我知道些什么」时用。参数: bot?（bot 名，默认你自己）, kind?（rule=规范 / fact=事实，默认全部）");
-    builtin("memory.search", "按意思检索记忆和过往对话（如「上次聊的那个方案」）。参数: query");
+    builtin("memory.list", "列出某个 bot 或某个部门（scope:\"section\"）已存的规范/事实单条。参数: bot?（bot 名，默认你自己）, section?, scope?（section|all）, kind?（rule=规范 / fact=事实，默认全部）");
+    builtin("memory.search", "按意思检索记忆（自动级联检索你私有 + 所属部门共享黑板 + 群聊 + 全局）和过往对话。参数: query");
     if (this.deps.knowledgeBase) {
       builtin("kb.search", "检索用户已添加到本地知识库的文档/笔记/代码文件夹，返回精确文件路径与行号片段。参数: query, limit?");
     }
     builtin("plan.update", "执行 3 步以上复杂任务时，实时向用户界面推送/更新可视化任务进度清单。参数: title?, steps: [{title, status: pending|in_progress|done|skipped|failed}]");
-    builtin("memory.update", "改一条已存的记忆 / 规范（用户纠正、规范要改时用，不要再 add 一条相反的）。参数: match（原文里的几个字，用来定位）, content（改成什么）, bot?（改哪个 bot 的，默认你自己）, scope?（all = 全局共享的）");
-    builtin("memory.forget", "删掉一条已存的记忆 / 规范（用户说不用再遵守、记错了时用）。参数: match（原文里的几个字）, bot?（删哪个 bot 的，默认你自己）, scope?（all = 全局共享的）");
+    builtin("memory.update", "改一条已存的记忆 / 规范。参数: match（原文里的几个字，用来定位）, content（改成什么）, bot?, section?, scope?（section=部门共享 / all=全局共享）");
+    builtin("memory.forget", "删掉一条已存的记忆 / 规范。参数: match（原文里的几个字）, bot?, section?, scope?（section=部门共享 / all=全局共享）");
     builtin("remember", "同 memory.add");
-    builtin("bot.list", "列出团队其他 bot");
-    builtin("bot.ask", "向另一个 bot 提一个有实质内容的问题并拿回复（支持 context 交接背景与 expect 指定返回格式）。密钥 / 环境是账号级共用的，不必为凭据再转问。参数: to, message, context?, expect?");
-    builtin("bot.broadcast", "同时并发咨询多位专业 bot 并汇总各自意见（如架构/安全/产品多视角评审，速度比逐个问快数倍）。参数: targets?（bot 名数组，省去则问全部可见成员）, message, context?, expect?");
+    builtin("bot.list", "列出团队部门架构与成员（可选 section 按部门筛选）。参数: section?");
+    builtin("bot.ask", "向另一个 bot 或某个部门（传部门名会自动路由给该部门主管 Chief）委派实质任务并拿回复（支持最多 4 级防环委派）。参数: to（bot名或部门名）, message, context?, expect?");
+    builtin("bot.broadcast", "同时并发咨询多位专业 bot 或整个部门（传 section 可指定某部门全员并发评审）并汇总各自意见。参数: targets?（bot 名数组）, section?（部门名或数组）, message, context?, expect?");
     builtin("opinion.second", "用已接通的另一个模型开一条「第二意见」线程，结果回到当前对话。不要新建 bot。参数: providerId 或 model（目标模型）, question?（默认用用户最近一问）。不能从群聊发起，也不能在第二意见线程里再开一层。");
     builtin("task.create", "建例行/定时任务。参数: name, prompt, cron|at|in；webhook:true 开通入站（外系统 POST JSON：message=用户话；priority=normal|urgent）。紧急可打断并通知。入站 URL 让用户到例行面板 🪝 复制，勿把令牌写进聊天。一次性可设 runPrompt:false 仅宠物闹钟。每个 bot 最多 50 条；周期两次至少隔 5 分钟。");
     builtin("task.list", "列出定时任务");
@@ -1790,6 +1864,42 @@ export class BotRuntime {
     return `❌ ${lock.conflictMessage(key, got.holder, nameOf)}`;
   }
 
+  /**
+   * 工程目录并发写租约（支持 FIFO 排队等待 + 作用域自动释放）：
+   * 多位工程师对同一仓库并发执行 cli.agent 或 fs.write/edit/delete 时自动排队，防止锁冲突报错与文件踩踏。
+   */
+  private async acquireCwdLease(
+    cwd: string,
+    botId: string,
+    turn?: TurnCtx,
+    waitMs = 90_000,
+  ): Promise<{ ok: true; release: () => void } | { ok: false; output: string }> {
+    const lock = this.deps.hostLock?.resourceLock;
+    if (!lock) return { ok: true, release: () => {} };
+    const key = resourceKeyCwd(cwd);
+    const alreadyHeld = lock.status(key)?.botId === botId;
+    const nameOf = (id: string) => this.deps.store.getBot(id)?.name ?? id;
+    const got = await lock.acquireWithWait(key, botId, {
+      sessionId: turn?.sessionId ?? null,
+      waitMs,
+      signal: turn?.signal,
+      onWaitStart: (holder) => {
+        turn?.onToolProgress?.(`⏳ 工程目录 ${cwd} 正由「${nameOf(holder.botId)}」写入中，已自动进入排队等待…`);
+      },
+    });
+    if (!got.ok) {
+      return { ok: false, output: `❌ ${lock.conflictMessage(key, got.holder, nameOf)}` };
+    }
+    return {
+      ok: true,
+      release: () => {
+        if (!alreadyHeld) {
+          lock.release(key, { botId, sessionId: turn?.sessionId ?? null });
+        }
+      },
+    };
+  }
+
   /** 联网：搜索结果和打开的网页都编号进本轮来源，回复里用 [n] 引用 */
   private async webTool(bot: Bot, tool: string, args: Record<string, unknown>, turn: TurnCtx): Promise<ToolOutcome> {
     try {
@@ -1907,6 +2017,13 @@ export class BotRuntime {
     if (this.pathInWorkspace(bot, abs)) {
       const roots = [this.workspaceOf(bot), this.deps.workspaceRoot].filter((x): x is string => !!x);
       return { writeRoots: roots };
+    }
+    // 物理只读审阅/合规岗位（computer=off）：仅允许在自身私有工作区输出审计报告，严禁改写外部用户仓库文件
+    if (isStrictReadOnlyBot(bot)) {
+      const ownWs = this.workspaceOf(bot);
+      return {
+        error: `🛑 物理边界拦截：当前岗位「${bot.name}」处于独立只读审阅/合规边界（computer=off），禁止修改或创建外部工程路径（${abs}）。请仅输出审查结论并交接研发部门修改${ownWs ? `（如需保存审查报告草稿可写入专属工作区 ${ownWs}）` : ""}。`,
+      };
     }
     const root = this.writeRootFor(bot, abs);
     if (!this.deps.consent) return { error: "❌ 没有授权中心，拒绝改工作区外文件" };
@@ -2646,6 +2763,15 @@ export class BotRuntime {
       };
     }
     if (t.tool === "bot.list") {
+      const secFilter = String(args.section ?? "").trim();
+      if (secFilter) {
+        const hit = resolveDepartmentTarget(this.deps.store.listBots(), secFilter);
+        if (!hit) return { output: `（未找到名为「${secFilter}」的部门）\n${this.prompt.teamRoster(bot) || ""}`.trim() };
+        const lines = hit.members.map(
+          (b) => `- ${b.name}（${b.role || "成员"}${b.chiefOfStaff ? " · 部门主管" : ""}${b.isMaster ? " · 总主控" : ""}）`,
+        );
+        return { output: `部门【${hit.sectionName}】（共 ${hit.members.length} 人${hit.chief ? ` · 主管: ${hit.chief.name}` : ""}）：\n${lines.join("\n")}` };
+      }
       return { output: this.prompt.teamRoster(bot) || "（暂无其他 bot）" };
     }
     if (t.tool === "opinion.second") {
@@ -2717,7 +2843,7 @@ export class BotRuntime {
     }
     if (t.tool === "bot.broadcast") {
       if (!this.deps.askBot) return { output: "bot 间通信未启用" };
-      if (depth >= 2) return { output: "❌ 这一问已经转过两手了，不再继续并发咨询，请基于已有信息直接总结。" };
+      if (depth >= MAX_DELEGATION_DEPTH) return { output: `❌ 这一问已经转过 ${MAX_DELEGATION_DEPTH} 层了，不再继续并发咨询，请基于已有信息直接总结。` };
       const message = String(args.message ?? args.text ?? args.question ?? "").trim();
       if (!message) return { output: "❌ bot.broadcast 需要 message" };
       const contextStr = String(args.context ?? "").trim();
@@ -2730,13 +2856,37 @@ export class BotRuntime {
       const allPeers = this.deps.store.listBots().filter((b) => b.id !== bot.id && !b.hidden);
       const chain = turn?.callChain ?? [bot.id];
       const rawTargets = Array.isArray(args.targets) ? args.targets.map((x) => String(x).trim()).filter(Boolean) : [];
+      const rawSections = Array.isArray(args.section)
+        ? args.section.map((x) => String(x).trim()).filter(Boolean)
+        : args.section
+          ? [String(args.section).trim()].filter(Boolean)
+          : [];
       const chosen: Bot[] = [];
+      if (rawSections.length) {
+        for (const secName of rawSections) {
+          const dept = resolveDepartmentTarget(allPeers, secName, bot.id);
+          if (dept) {
+            for (const member of dept.members) {
+              if (!chosen.some((x) => x.id === member.id) && !chain.includes(member.id)) chosen.push(member);
+            }
+          }
+        }
+      }
       if (rawTargets.length) {
         for (const name of rawTargets) {
           const hit = allPeers.find((b) => b.name === name) ?? allPeers.find((b) => b.name.includes(name) || name.includes(b.name));
-          if (hit && !chosen.some((x) => x.id === hit.id) && !chain.includes(hit.id)) chosen.push(hit);
+          if (hit && !chosen.some((x) => x.id === hit.id) && !chain.includes(hit.id)) {
+            chosen.push(hit);
+            continue;
+          }
+          const dept = resolveDepartmentTarget(allPeers, name, bot.id);
+          if (dept) {
+            for (const member of dept.members) {
+              if (!chosen.some((x) => x.id === member.id) && !chain.includes(member.id)) chosen.push(member);
+            }
+          }
         }
-      } else {
+      } else if (!rawSections.length) {
         for (const b of allPeers) {
           if (!chain.includes(b.id)) chosen.push(b);
           if (chosen.length >= 5) break;
@@ -2764,14 +2914,25 @@ export class BotRuntime {
     }
     if (t.tool === "bot.ask") {
       if (!this.deps.askBot) return { output: "bot 间通信未启用" };
-      // 允许被问方再转问一层（Grok：bots coordinate）；再深容易环，卡住
-      if (depth >= 2) return { output: "❌ 这一问已经转过两手了，不要再 bot.ask，请凭已有信息直接回答；需要用户拍板的写进回复里。" };
-      const target = String(args.to ?? args.bot ?? args.name ?? "").trim();
+      // 支持最高 4 层分级组织调度（总主控 → 部门主管 → 核心执行岗 → 辅助/核查岗），由下方 callChain 严格防环
+      if (depth >= MAX_DELEGATION_DEPTH) return { output: `❌ 这一问已经转过 ${MAX_DELEGATION_DEPTH} 层了，不要再继续向下 bot.ask，请凭已有信息直接回答；需要用户拍板的写进回复里。` };
+      const rawTarget = String(args.to ?? args.bot ?? args.name ?? "").trim();
       const message = String(args.message ?? args.text ?? args.question ?? "");
-      if (!target || !message) return { output: "❌ bot.ask 需要 to（bot 名）和 message" };
-      // 真实环检测：拦截 A → B → A 循环委派
+      if (!rawTarget || !message) return { output: "❌ bot.ask 需要 to（bot 名或部门名）和 message" };
       const peers = this.deps.store.listBots().filter((b) => b.id !== bot.id);
-      const hitTarget = peers.find((b) => b.name === target) ?? peers.find((b) => b.name.includes(target) || target.includes(b.name));
+      let hitTarget = peers.find((b) => b.name === rawTarget);
+      let deptRouteNote = "";
+      if (!hitTarget) {
+        const deptHit = resolveDepartmentTarget(peers, rawTarget, bot.id);
+        if (deptHit?.chief) {
+          hitTarget = deptHit.chief;
+          deptRouteNote = `（按部门「${deptHit.sectionName}」自动路由至主管 @${hitTarget.name}）\n`;
+        } else {
+          hitTarget = peers.find((b) => b.name.includes(rawTarget) || rawTarget.includes(b.name));
+        }
+      }
+      const target = hitTarget ? hitTarget.name : rawTarget;
+      // 真实环检测：拦截 A → B → A 或 A → B → C → A 循环委派
       const chain = turn?.callChain ?? [bot.id];
       if (hitTarget && chain.includes(hitTarget.id)) {
         const chainNames = chain.map((id) => this.deps.store.getBot(id)?.name ?? id).join(" → ");
@@ -2789,13 +2950,13 @@ export class BotRuntime {
       const now = Date.now();
       // 原文完全相同才复用成功结果；软失败（找不到人等）不缓存，避免修好后仍吃旧错
       if (hit && now - hit.at < 90_000) {
-        return { output: `（与刚才问过的相同，直接复用上一次回复）\n${hit.output}` };
+        return { output: `（与刚才问过的相同，直接复用上一次回复）\n${deptRouteNote}${hit.output}` };
       }
       const pending = this.inflightAsks.get(askKey);
       if (pending) {
         try {
           const output = await pending;
-          return { output: `（与刚才问过的相同，直接复用上一次回复）\n${output}` };
+          return { output: `（与刚才问过的相同，直接复用上一次回复）\n${deptRouteNote}${output}` };
         } catch (e) {
           return { output: `❌ 询问 ${target} 失败：${e instanceof Error ? e.message : String(e)}` };
         }
@@ -2817,7 +2978,7 @@ export class BotRuntime {
       this.inflightAsks.set(askKey, run);
       try {
         const output = await run;
-        return { output };
+        return { output: `${deptRouteNote}${output}` };
       } catch (e) {
         return { output: `❌ 询问 ${target} 失败：${e instanceof Error ? e.message : String(e)}` };
       } finally {
@@ -2895,17 +3056,37 @@ export class BotRuntime {
       const browseRoots = [...new Set([...codingDirList(bot), ...(projectRoot ? [projectRoot] : [])])];
       const extraRoots = t.tool === "bash.run" ? browseRoots : [];
       let writeRoots: string[] | undefined;
+      let externalWriteRoot: string | null = null;
       if (t.tool === "fs.write" || t.tool === "fs.edit" || t.tool === "fs.mkdir" || t.tool === "fs.delete") {
         const kind = t.tool === "fs.delete" ? "delete" : t.tool === "fs.mkdir" ? "mkdir" : "write";
-        const gate = await this.ensureFsWriteAccess(bot, String(args.path ?? ""), !!turn?.unattended, kind);
+        const pathStr = String(args.path ?? "");
+        const abs = this.resolveWriteAbs(pathStr);
+        const inOwnWs = abs ? this.pathInWorkspace(bot, abs) : false;
+        const gate = await this.ensureFsWriteAccess(bot, pathStr, !!turn?.unattended, kind);
         if ("error" in gate) return { output: gate.error };
         writeRoots = gate.writeRoots;
+        if (!inOwnWs && writeRoots?.[0]) {
+          externalWriteRoot = writeRoots[0];
+        }
       }
       // glob/search 默认落到工程根，少让模型瞎扫家目录
       const runArgs: Record<string, unknown> = { ...args, botId: bot.id, sessionId, extraRoots, ...(writeRoots ? { writeRoots } : {}), signal: turn?.signal, unattended: !!turn?.unattended };
       if ((t.tool === "fs.glob" || t.tool === "fs.search") && !String(args.path ?? args.cwd ?? args.root ?? "").trim()) {
         const fallback = projectRoot || codingDirList(bot)[0] || this.workspaceOf(bot);
         if (fallback) runArgs.path = fallback;
+      }
+      if (externalWriteRoot) {
+        const lease = await this.acquireCwdLease(externalWriteRoot, bot.id, turn, Number(args.lockWaitMs ?? 60_000));
+        if (!lease.ok) return { output: lease.output };
+        try {
+          const r = await this.deps.executor.run(t.tool, runArgs);
+          return {
+            output: r.ok && (t.tool === "fs.read" || t.tool === "web.fetch") ? untrusted(String(args.path ?? args.url ?? ""), r.output) : r.output,
+            ...(r.checkpoint ? { checkpoint: r.checkpoint } : {}),
+          };
+        } finally {
+          lease.release();
+        }
       }
       const r = await this.deps.executor.run(t.tool, runArgs);
       return {
@@ -2920,6 +3101,23 @@ export class BotRuntime {
       // 「以后称呼我…」「回答都用…」是对 bot 的要求：存成规范才会常驻，存成事实会被新事实挤掉
       const kind = asked === "fact" && looksLikeRule(content) ? "rule" : asked;
       const shared = args.scope === "all" || args.scope === "global";
+      const isSectionScope = args.scope === "section" || Boolean(String(args.section ?? "").trim());
+      if (isSectionScope && !shared) {
+        const secName = String(args.section ?? "").trim() || sectionOf(bot);
+        if (!secName) {
+          return { output: "❌ 当前智能体未归属任何部门，写入部门共享黑板请显式指定 section 参数（如 section:\"研发工程部\"）。" };
+        }
+        const entry = this.deps.memory.add(bot.id, {
+          kind,
+          content,
+          tags: args.tags ? String(args.tags).split(",").map((s) => s.trim()) : undefined,
+          source: "bot",
+          namespace: `section:${secName}`,
+        });
+        return {
+          output: `已写入部门「${secName}」共享黑板${kind === "rule" ? "（部门规范）" : ""}：${entry.content}\n查看 / 修改：${memoryLink(bot, kind, "section", secName)}`,
+        };
+      }
       const target = this.resolveMemoryBot(bot, args);
       if ("error" in target) return { output: target.error };
       const entry = this.deps.memory.add(target.bot.id, {
@@ -2933,17 +3131,30 @@ export class BotRuntime {
       return { output: `已记住${kind === "rule" ? "（规范）" : ""}${forWhom}：${entry.content}\n查看 / 修改：${memoryLink(target.bot, kind, shared)}` };
     }
     if (t.tool === "memory.list") {
-      const target = this.resolveMemoryBot(bot, args);
-      if ("error" in target) return { output: target.error };
       const kindRaw = String(args.kind ?? "").trim().toLowerCase();
       const kind = kindRaw === "rule" || kindRaw === "规范" ? "rule"
         : kindRaw === "fact" || kindRaw === "事实" ? "fact"
         : kindRaw || "";
+      const label = (k: string) => (k === "rule" ? "规范" : k === "fact" ? "事实" : k);
+      const isSectionScope = args.scope === "section" || Boolean(String(args.section ?? "").trim());
+      if (isSectionScope) {
+        const secName = String(args.section ?? "").trim() || sectionOf(bot);
+        if (!secName) return { output: "❌ 当前智能体未归属任何部门，请传入 section 参数指定要查看的部门名。" };
+        const entries = this.deps.memory.list(`section:${secName}`)
+          .filter((e) => !kind || e.kind === kind)
+          .filter((e) => e.kind === "rule" || e.kind === "fact" || e.kind === "note")
+          .sort((a, b) => a.updatedAt - b.updatedAt);
+        const link = memoryLink(bot, kind === "fact" ? "fact" : "rule", "section", secName);
+        if (!entries.length) return { output: `部门「${secName}」共享${kind ? label(kind) : "黑板记忆"}：0 条\n查看：${link}` };
+        const lines = entries.map((e, i) => `${i + 1}. [${label(e.kind)}] ${e.content}`);
+        return { output: `部门「${secName}」共享${kind ? label(kind) : "黑板记忆"}，共 ${entries.length} 条：\n${lines.join("\n")}\n查看 / 修改：${link}` };
+      }
+      const target = this.resolveMemoryBot(bot, args);
+      if ("error" in target) return { output: target.error };
       const entries = this.deps.memory.list(`bot:${target.bot.id}`)
         .filter((e) => !kind || e.kind === kind)
         .filter((e) => e.kind === "rule" || e.kind === "fact" || e.kind === "note")
         .sort((a, b) => a.updatedAt - b.updatedAt);
-      const label = (k: string) => (k === "rule" ? "规范" : k === "fact" ? "事实" : k);
       const link = memoryLink(target.bot, kind === "fact" ? "fact" : "rule");
       if (!entries.length) {
         return { output: `${target.bot.name} 的${kind ? label(kind) : "记忆"}：0 条\n查看：${link}` };
@@ -2955,14 +3166,20 @@ export class BotRuntime {
       const match = String(args.match ?? args.find ?? args.old ?? "").trim();
       if (!match) return { output: `❌ ${t.tool} 需要 match（原文里的几个字）` };
       const shared = args.scope === "all" || args.scope === "global";
-      const target = this.resolveMemoryBot(bot, args);
+      const isSectionScope = !shared && (args.scope === "section" || Boolean(String(args.section ?? "").trim()));
+      const secName = isSectionScope ? (String(args.section ?? "").trim() || sectionOf(bot)) : "";
+      if (isSectionScope && !secName) {
+        return { output: `❌ ${t.tool} 操作部门共享记忆时请传入 section 参数` };
+      }
+      const target = isSectionScope ? { bot } : this.resolveMemoryBot(bot, args);
       if ("error" in target) return { output: target.error };
-      const ns = shared ? "global" : `bot:${target.bot.id}`;
+      const ns = shared ? "global" : isSectionScope ? `section:${secName}` : `bot:${target.bot.id}`;
       const hits = this.deps.memory.list(ns).filter((e) => e.content.includes(match));
-      if (!hits.length) return { output: `❌ 没找到包含「${match}」的${shared ? "全局" : target.bot.id !== bot.id ? target.bot.name + " 的" : ""}记忆，先看【规范存放位置】里的原文再定位` };
+      const whereLabel = shared ? "全局" : isSectionScope ? `部门「${secName}」共享` : target.bot.id !== bot.id ? `${target.bot.name} 的` : "";
+      if (!hits.length) return { output: `❌ 没找到包含「${match}」的${whereLabel}记忆，先看【规范存放位置】里的原文再定位` };
       if (hits.length > 1) return { output: `❌ 有 ${hits.length} 条都包含「${match}」，match 再写具体一点：\n${hits.slice(0, 8).map((h) => `- ${h.content}`).join("\n")}` };
       const [hit] = hits;
-      const link = memoryLink(target.bot, hit.kind, shared);
+      const link = isSectionScope ? memoryLink(bot, hit.kind, "section", secName) : memoryLink(target.bot, hit.kind, shared);
       if (t.tool === "memory.forget") {
         this.deps.memory.delete(ns, hit.id);
         return { output: `已删除：${hit.content}\n查看：${link}` };
@@ -3002,7 +3219,7 @@ export class BotRuntime {
       const semantic = this.deps.recall ? await this.deps.recall(bot, q).catch(() => "") : "";
       if (semantic) return { output: semantic };
       const groups = this.prompt.groupIdsOf(bot);
-      const hits = await this.deps.memory.retrieveCascade(bot.id, groups, q, 6);
+      const hits = await this.deps.memory.retrieveCascade(bot.id, groups, q, 6, sectionOf(bot));
       return { output: hits.length ? hits.map((h) => `- [${h.namespace ?? "bot"}] ${h.content}`).join("\n") : "（暂无相关记忆）" };
     }
     if (t.tool === "apple.openApp" || t.tool === "apple.activate" || t.tool === "apple.type" || t.tool === "apple.click" || t.tool === "apple.hotkey" || t.tool === "apple.tellApp") {
@@ -3193,11 +3410,11 @@ export class BotRuntime {
     let cwd: string;
     try {
       cwd = resolveAgentCwd(cwdRaw, { harnessHome });
-      const busy = this.resourceBusyMessage(resourceKeyCwd(cwd), bot.id, turn.sessionId);
-      if (busy) return { ok: false, output: busy };
     } catch (e) {
       return { ok: false, output: `❌ ${e instanceof Error ? e.message : String(e)}` };
     }
+    const cwdLease = await this.acquireCwdLease(cwd, bot.id, turn, Number(args.lockWaitMs ?? 120_000));
+    if (!cwdLease.ok) return { ok: false, output: cwdLease.output };
     const desc =
       `派本机 ${cli} CLI（可写 Agent）改工程\n目录：${cwd}\n任务：${task.slice(0, 500)}${task.length > 500 ? "…" : ""}`;
 
@@ -3207,6 +3424,7 @@ export class BotRuntime {
       unattended: !!turn.unattended,
     });
     if (!r.granted) {
+      cwdLease.release();
       this.deps.audit?.append({ botId: bot.id, cap: "cli:agent", action: "cli.agent", args: `${cli} ${cwd}`, granted: false });
       return { ok: false, output: "❌ 用户没有批准派工 Coding CLI，不要换别的 CLI 重试绕过，直接告诉用户" };
     }
@@ -3221,9 +3439,10 @@ export class BotRuntime {
       turn.onToolProgress?.(`偏好 ${preferred} 未就绪，改用 ${cli}`);
     }
 
-    const rules = [...this.deps.memory.list("global"), ...this.deps.memory.list(bot.id)]
+    const secMem = sectionOf(bot) ? this.deps.memory.list(`section:${sectionOf(bot)}`) : [];
+    const rules = [...this.deps.memory.list("global"), ...secMem, ...this.deps.memory.list(bot.id)]
       .filter((e) => e.kind === "rule")
-      .slice(-12)
+      .slice(-14)
       .map((e) => e.content.trim())
       .filter(Boolean);
     const constraints = rules.length ? rules.map((r) => `- ${r}`).join("\n").slice(0, 1800) : undefined;
@@ -3311,6 +3530,8 @@ export class BotRuntime {
         detail: msg.slice(0, 200),
       });
       return { ok: false, output: `❌ 派工失败：${msg}` };
+    } finally {
+      cwdLease.release();
     }
   }
 

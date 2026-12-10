@@ -834,6 +834,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ space });
       if (space === "mission" || space === "inbox") void get().refreshInbox();
       if (space === "board" || space === "inbox") void get().refreshIssues();
+    } else if (space === "capabilities" && section === "cli") {
+      set({ space: "settings", hubSection: "cli" });
     } else {
       set({ space, hubSection: section || DEFAULT_SECTION[space] });
     }
