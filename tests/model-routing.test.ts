@@ -109,4 +109,36 @@ describe("推理模型先想 → 执行 → 自检", () => {
     expect(r.text).toContain("核对完了");
     expect(calls.complete.some((c) => String(c.system).includes("轮数已经用完"))).toBe(false);
   });
+
+  test("超过 40 轮的正常推进长任务（每轮参数有进展）不会被 24/36 小上限腰斩；连续 12 轮完全相同死循环则自动熔断收尾", async () => {
+    let step = 0;
+    const { rt, calls } = setup(
+      () => {
+        step += 1;
+        if (step <= 45) {
+          // 模拟逐文件/逐区段推进的真实工程盘点（每轮参数不同，不是死循环）
+          return "```tool\n" + JSON.stringify({ tool: "memory.list", args: { scope: `part-${step}` } }) + "\n```";
+        }
+        return "全仓 45 步深度盘点与验证全部完成";
+      },
+      () => "不该触发轮数耗尽收尾",
+    );
+    const r = await rt.handleStream({ bot: worker, from: "user", text: "全仓盘点", sessionId: "s-deep-45" }, { onBlock: () => {} });
+    expect(r.text).toContain("全部完成");
+    expect(step).toBe(46);
+    expect(calls.complete.length).toBe(0);
+
+    // 模拟模型陷入真正死循环（连续重复完全相同的工具+参数且输出不变）
+    let loopCount = 0;
+    const dead = setup(
+      () => {
+        loopCount += 1;
+        return "```tool\n" + JSON.stringify({ tool: "memory.list", args: {} }) + "\n```";
+      },
+      (req) => (String(req.system).includes("防死循环熔断") ? "检测到重复调用已自动熔断收尾" : "意外提示"),
+    );
+    const rDead = await dead.rt.handleStream({ bot: worker, from: "user", text: "卡死测试", sessionId: "s-dead" }, { onBlock: () => {} });
+    expect(loopCount).toBe(12);
+    expect(rDead.text).toContain("自动熔断收尾");
+  });
 });

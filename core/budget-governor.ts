@@ -9,6 +9,8 @@ export interface GovernorConfig {
   maxDailyTokens: number;
   /** 单会话连续调用硬上限（0 表示不限制） */
   maxSessionTurns: number;
+  /** 单轮回复内工具连续调用轮数上限（0 表示不限制常规长任务，仅由防死循环熔断兜底） */
+  maxToolRoundsPerTurn: number;
   /** 隐私飞行模式：强制本地模型 + 禁止外网检索/Webhook + 断网沙箱 */
   airGapMode: boolean;
   /** 影子演练模式：高风险写文件与 Shell 命令先预演，不直接改动磁盘 */
@@ -30,6 +32,7 @@ export interface GovernorConfig {
 export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
   maxDailyTokens: 0,
   maxSessionTurns: 0,
+  maxToolRoundsPerTurn: 0,
   airGapMode: false,
   dryRunMode: false,
   requireTouchIdHighRisk: false,
@@ -85,6 +88,7 @@ export class BudgetGovernor {
       ...patch,
       maxDailyTokens: Math.max(0, Math.floor(Number(patch.maxDailyTokens ?? cur.maxDailyTokens) || 0)),
       maxSessionTurns: Math.max(0, Math.floor(Number(patch.maxSessionTurns ?? cur.maxSessionTurns) || 0)),
+      maxToolRoundsPerTurn: Math.max(0, Math.floor(Number(patch.maxToolRoundsPerTurn ?? cur.maxToolRoundsPerTurn) || 0)),
       delegationIdleTimeoutSec: Math.min(900, Math.max(60, Math.floor(Number.isFinite(rawIdle) ? rawIdle : 180))),
       delegationMaxTimeoutMin: Math.min(120, Math.max(5, Math.floor(Number.isFinite(rawMax) ? rawMax : 30))),
     };

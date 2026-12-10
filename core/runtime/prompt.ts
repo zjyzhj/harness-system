@@ -215,7 +215,7 @@ export class PromptBuilder {
     const roster = this.teamRoster(bot);
     const canAsk = this.deps.askBot && (opts?.depth ?? 0) < 2;
     const team = `【团队】你在 harness 里，共有 ${bots.length} 个 bot（含你自己「${bot.name}」）。其他成员：\n${roster || "（没有其他成员）"}` +
-      (bot.isMaster ? `\n你是团队主控：用户的复杂需求由你拆解，把有实质内容的子任务用 bot.ask 分派给合适的成员，再汇总结果回复用户。` : "") +
+      (bot.isMaster ? `\n你是团队主控：在对话中接到用户的复杂需求时，优先用 bot.ask 分派给合适成员并在当前会话内拿到结果汇总回复用户（保持对话自闭环，不要把普通对话需求甩到任务看板后台就结束回合；仅当用户明确要求建看板工单或跟踪长周期里程碑时才用 issue.*）。` : "") +
       (canAsk && roster ? `\n需要其他成员的专长时，用工具块 {"tool":"bot.ask","args":{"to":"<bot名>","message":"<要问的话>"}} 直接问它，拿到回复后再整合回答用户。` +
         `\n同一轮里的多个 bot.ask 会同时发出：互不依赖的才放在同一轮；后一步要用前一步的结果时，这一轮只问第一个，拿到回复再问下一个，不要先给还没轮到的成员发「稍等」之类的占位消息。` +
         `\nbot.ask 只问有实质内容的问题；不要对多个成员轮流发同一句空提示。需要多人在同一场景里说话：用 group.send 发一次（要全员就在 message 里写 @所有人），或请用户去群聊；没有合适群就自己简短介绍团队。多步协作用群聊交接或依次 bot.ask。` : "");

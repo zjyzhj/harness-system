@@ -484,7 +484,13 @@ export function BotConfigModal() {
             ) : diagnosis ? (
               <div className="flex items-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 text-[10.5px] text-[var(--fg-secondary)]">
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                <span>{diagnosis.recommendation.summary}</span>
+                <span>
+                  {permMode === "always"
+                    ? "当前已启用「全自动信任」：本智能体及其委派子成员的读写文件、终端命令与协同流转全程免弹窗直通（仅禁止命令规则仍生效）"
+                    : permMode === "auto" && diagnosis.recommendation.permissionMode !== "auto"
+                      ? "当前已启用「安全自动」：工作区与绑定工程目录内自动放行，首次写外部陌生目录与高危破坏命令仍在当前对话内确认"
+                      : diagnosis.recommendation.summary}
+                </span>
               </div>
             ) : null}
 

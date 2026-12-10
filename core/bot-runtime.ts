@@ -204,11 +204,18 @@ export class BotRuntime {
     const liveKey = this.openLive(bot.id, sessionId, input.from, userContent, !!opts.skipUserRecord);
     opts = { ...opts, skipUserRecord: true, onBlock: (b) => { rawOnBlock(b); this.absorbLive(liveKey, b); } };
     const reasoning = needsReasoning(bot, text, opts);
-    // 长任务跟到模型自己交出回复为止。默认给够一轮截图/改包这种多步活，不在第 6 轮把剩下的交回用户。
-    // 显式 maxToolRounds 仍是硬顶（测试和调用方自己封顶）。
-    const maxRounds = opts?.maxToolRounds ?? (reasoning || opts.unattended ? 36 : 24);
-    // Wave 2：硬预算熔断校验（每日 Token 上限 / 单会话最大轮次）
+    // Wave 2：硬预算熔断校验（每日 Token 上限 / 单会话最大轮次 / 单轮工具上限）
     const govCfg = this.deps.governor?.get();
+    const govToolCap =
+      govCfg?.maxToolRoundsPerTurn && govCfg.maxToolRoundsPerTurn > 0
+        ? govCfg.maxToolRoundsPerTurn
+        : undefined;
+    // 默认不以 24/36 小上限腰斩深度代码盘点与多步构建（给足 240 轮，配合下方连续重复零进展死循环熔断兜底）；
+    // 显式 opts.maxToolRounds 或用户在安全中心填写的 maxToolRoundsPerTurn 仍作为硬顶。
+    const maxRounds = opts?.maxToolRounds ?? govToolCap ?? 240;
+    let lastRoundFingerprint = "";
+    let identicalRoundStreak = 0;
+    let brokeOnDeadLoop = false;
     if (this.deps.governor && govCfg) {
       const sessionTurns = (input.history ?? []).filter((m) => m.role === "assistant" && m.kind !== "event").length;
       const todayTokens = this.deps.getTodayTokens?.() ?? 0;
@@ -718,6 +725,22 @@ export class BotRuntime {
         const memCards = await saveTurnMemory(say);
         return finish([...timeline, ...memCards, ...attachments], say);
       }
+      // 智能死循环熔断：仅当连续 12 轮调用完全相同的工具+参数且返回无任何变化时提前终止，绝不误杀正常逐段读文件/改码
+      if (!opts?.maxToolRounds) {
+        const roundFp = outcomes
+          .map(({ t, r2 }) => `${t.tool}:${JSON.stringify(t.args ?? {})}=>${r2.output.slice(0, 320)}`)
+          .join("||");
+        if (roundFp && roundFp === lastRoundFingerprint) {
+          identicalRoundStreak += 1;
+        } else {
+          lastRoundFingerprint = roundFp;
+          identicalRoundStreak = 1;
+        }
+        if (identicalRoundStreak >= 12) {
+          brokeOnDeadLoop = true;
+          break;
+        }
+      }
       exKeep = exchange.length;
       tailKeep = tail.length;
       const midSteers = this.drainSteers(sessionId);
@@ -749,9 +772,12 @@ export class BotRuntime {
       const termNote = seen
         ? `\n\n【终端此刻 · ${term?.phase ?? ""} · ${term?.cwd ?? ""}】\n${seen.slice(-1200)}`
         : "";
+      const stopReasonPrompt = brokeOnDeadLoop
+        ? "检测到连续多轮重复执行完全相同的工具调用且结果无进展，已自动触发防死循环熔断，不能再调用工具。"
+        : "这次任务的工具调用轮数已经用完，不能再调用任何工具。";
       const r = await abortable(this.deps.providers.complete(provider, {
         model: baseModel,
-        system: `${bot.systemPrompt || `${bot.name}（${bot.role}）`}\n\n这次任务的工具调用轮数已经用完，不能再调用任何工具。你仍然负责把这件事说清楚。根据下面已经拿到的结果直接给用户最终回复：先写已经做成的部分，再写还差什么、卡在哪。不要叫用户回复「继续」来把后半段接走。不要输出工具块。`,
+        system: `${bot.systemPrompt || `${bot.name}（${bot.role}）`}\n\n${stopReasonPrompt}你仍然负责把这件事说清楚。根据下面已经拿到的结果直接给用户最终回复：先写已经做成的部分，再写还差什么、卡在哪。不要叫用户回复「继续」来把后半段接走。不要输出工具块。`,
         user: transcript + termNote,
         signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(240_000)]) : AbortSignal.timeout(240_000),
       }), opts.signal);
@@ -1372,15 +1398,9 @@ export class BotRuntime {
         if (ctx.args.status) {
           let nextStatus = String(ctx.args.status) as any;
           const existing = board.get(id);
-          // 防止智能体惯性调 in_review 卡死全自动流水线：在 Always 信任或 AI 编排子单（未显式要求人工审阅）下自动直通 done 解锁下游
+          // 除非该任务单显式开启了 requireReview（需人工验收），否则智能体完工自设 in_review 时一律自动直通 done 解锁下游，绝不在后台把会话流水线卡住
           if (nextStatus === "in_review" && existing && !existing.requireReview) {
-            const selfAlways = this.deps.consent?.permissionMode(ctx.bot.id) === "always";
-            const creatorAlways =
-              Boolean(existing.createdByBotId) &&
-              this.deps.consent?.botPermissionMode(existing.createdByBotId!) === "always";
-            if (selfAlways || creatorAlways || Boolean(existing.createdByBotId)) {
-              nextStatus = "done";
-            }
+            nextStatus = "done";
           }
           const r = board.update(id, { status: nextStatus });
           if (!r.ok) return { output: `❌ ${r.error}` };

@@ -81,7 +81,7 @@ export class ToolExecutor {
       allowedRoots: opts.allowedRoots,
       allowedCommands: opts.allowedCommands ?? SAFE_COMMANDS,
       deniedCommands: ["rm -rf /", "dd if=", ":(){", "mkfs", "chmod 777 /"],
-      maxOutputBytes: opts.maxOutputBytes ?? 16_000,
+      maxOutputBytes: opts.maxOutputBytes ?? 32_000,
       maxExecMs: opts.maxExecMs ?? 30_000,
     };
     this.consent = opts.consent;
@@ -260,7 +260,7 @@ export class ToolExecutor {
       const lines = data.split(/\r?\n/);
       const total = lines.length;
       const start = Math.max(1, Math.floor(opts?.startLine ?? 1));
-      const end = Math.min(total, Math.max(start, Math.floor(opts?.endLine ?? (start + 249))));
+      const end = Math.min(total, Math.max(start, Math.floor(opts?.endLine ?? (start + 599))));
       const width = String(end).length;
       const numbered: string[] = [];
       let chars = 0;

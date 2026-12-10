@@ -20,6 +20,7 @@ import { useAppStore } from "../store/appStore";
 interface GovernorState {
   maxDailyTokens: number;
   maxSessionTurns: number;
+  maxToolRoundsPerTurn?: number;
   airGapMode: boolean;
   dryRunMode: boolean;
   requireTouchIdHighRisk: boolean;
@@ -48,6 +49,7 @@ export function ExtremeGovernancePanel() {
   const [snaps, setSnaps] = useState<WsSnap[]>([]);
   const [dailyInput, setDailyInput] = useState("0");
   const [turnsInput, setTurnsInput] = useState("0");
+  const [toolRoundsInput, setToolRoundsInput] = useState("0");
   const [idleSecInput, setIdleSecInput] = useState("180");
   const [maxMinInput, setMaxMinInput] = useState("30");
   const [todayTokens, setTodayTokens] = useState<number | null>(null);
@@ -70,6 +72,7 @@ export function ExtremeGovernancePanel() {
       setGov(g as GovernorState);
       setDailyInput(String(g.maxDailyTokens || 0));
       setTurnsInput(String(g.maxSessionTurns || 0));
+      setToolRoundsInput(String(g.maxToolRoundsPerTurn || 0));
       setIdleSecInput(String(g.delegationIdleTimeoutSec ?? 180));
       setMaxMinInput(String(g.delegationMaxTimeoutMin ?? 30));
     }
@@ -291,6 +294,7 @@ export function ExtremeGovernancePanel() {
               {
                 maxDailyTokens: Math.max(0, Number.parseInt(dailyInput, 10) || 0),
                 maxSessionTurns: Math.max(0, Number.parseInt(turnsInput, 10) || 0),
+                maxToolRoundsPerTurn: Math.max(0, Number.parseInt(toolRoundsInput, 10) || 0),
                 delegationIdleTimeoutSec: clampedIdle,
                 delegationMaxTimeoutMin: clampedMaxMin,
               },
@@ -317,6 +321,7 @@ export function ExtremeGovernancePanel() {
                   onClick={() => {
                     setDailyInput(p.tokens);
                     setTurnsInput(p.turns);
+                    if (p.tokens === "0") setToolRoundsInput("0");
                   }}
                   className="cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
                 >
@@ -344,13 +349,24 @@ export function ExtremeGovernancePanel() {
               />
             </div>
             <div className="min-w-40 flex-1">
-              <label className="mb-1 block text-[11px] text-[var(--fg-muted)]">单次对话最多自动执行轮数（0=不限）</label>
+              <label className="mb-1 block text-[11px] text-[var(--fg-muted)]">单会话最多问答回合（0=不限）</label>
               <input
                 type="number"
                 min={0}
                 step={5}
                 value={turnsInput}
                 onChange={(e) => setTurnsInput(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+            <div className="min-w-44 flex-1">
+              <label className="mb-1 block text-[11px] text-[var(--fg-muted)]">单轮连续工具步数（0=不限·死循环自熔断）</label>
+              <input
+                type="number"
+                min={0}
+                step={20}
+                value={toolRoundsInput}
+                onChange={(e) => setToolRoundsInput(e.target.value)}
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
               />
             </div>

@@ -7085,13 +7085,11 @@ const { dispatchIssue } = registerBoardDiscoveryIpc({
     }
   },
   shouldAutoApproveIssue: (issue) => {
-    // 1. 负责人、建单主控或当前团队主控开启了「全自动信任 (Always)」→ 免人工卡 Review Gate，自动进 done 并唤醒下游
+    // 看板默认不拦截流水线：在 Ask / Auto / Always 三种权限模式下，只要任务单未显式勾选 requireReview（需人工验收），跑完一律直接进 done 并解锁下游；
+    // 若主控或负责人处于 Always（全自动信任），即便旧单标记了审阅也自动直通，确保会话绝不被看板卡住。
+    if (!issue.requireReview) return true;
     if (issue.assigneeBotId && consent.botPermissionMode(issue.assigneeBotId) === "always") return true;
     if (issue.createdByBotId && consent.botPermissionMode(issue.createdByBotId) === "always") return true;
-    const masterBot = store.listBots().find((b) => b.isMaster);
-    if (masterBot && consent.botPermissionMode(masterBot.id) === "always" && !issue.requireReview) return true;
-    // 2. 由智能体自动拆单编排且未显式要求人工审阅的流水线子单 → 自动流转不阻塞下游队友
-    if (issue.createdByBotId && !issue.requireReview) return true;
     return false;
   },
   onIssueMilestone: ({ kind, issue, botName }) => {
