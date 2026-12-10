@@ -162,8 +162,10 @@ export interface ChatMsg {
 export interface ConsentPrompt {
   id: string;
   botId: string;
+  botName?: string;
   sessionId?: string;
   cap: string;
+  capLabel?: string;
   description: string;
   requiresStrongConsent?: boolean;
   onceOnly?: boolean;

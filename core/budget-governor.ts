@@ -21,6 +21,10 @@ export interface GovernorConfig {
   seatbeltSandbox: boolean;
   /** 执行 bash.run / cli.agent 前自动拍摄 APFS CoW 工作区快照 */
   autoSnapshotBeforeShell: boolean;
+  /** 子委派（bot.ask）连续无新输出判定卡死的空闲心跳超时（秒，默认 180s，范围 60~900s） */
+  delegationIdleTimeoutSec: number;
+  /** 子委派（bot.ask）单次运行硬性总上限（分钟，默认 30 分钟，范围 5~120 分钟） */
+  delegationMaxTimeoutMin: number;
 }
 
 export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
@@ -32,6 +36,8 @@ export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
   autoRouteFastModel: true,
   seatbeltSandbox: false,
   autoSnapshotBeforeShell: false,
+  delegationIdleTimeoutSec: 180,
+  delegationMaxTimeoutMin: 30,
 };
 
 export interface BudgetCheckResult {
@@ -71,11 +77,16 @@ export class BudgetGovernor {
   }
 
   update(patch: Partial<GovernorConfig>): GovernorConfig {
+    const cur = this.get();
+    const rawIdle = Number(patch.delegationIdleTimeoutSec ?? cur.delegationIdleTimeoutSec);
+    const rawMax = Number(patch.delegationMaxTimeoutMin ?? cur.delegationMaxTimeoutMin);
     const next: GovernorConfig = {
-      ...this.get(),
+      ...cur,
       ...patch,
-      maxDailyTokens: Math.max(0, Math.floor(Number(patch.maxDailyTokens ?? this.get().maxDailyTokens) || 0)),
-      maxSessionTurns: Math.max(0, Math.floor(Number(patch.maxSessionTurns ?? this.get().maxSessionTurns) || 0)),
+      maxDailyTokens: Math.max(0, Math.floor(Number(patch.maxDailyTokens ?? cur.maxDailyTokens) || 0)),
+      maxSessionTurns: Math.max(0, Math.floor(Number(patch.maxSessionTurns ?? cur.maxSessionTurns) || 0)),
+      delegationIdleTimeoutSec: Math.min(900, Math.max(60, Math.floor(Number.isFinite(rawIdle) ? rawIdle : 180))),
+      delegationMaxTimeoutMin: Math.min(120, Math.max(5, Math.floor(Number.isFinite(rawMax) ? rawMax : 30))),
     };
     writeJsonAtomic(this.file, next);
     return next;

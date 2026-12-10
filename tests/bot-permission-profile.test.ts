@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentRegistry } from "../core/agent-registry";
@@ -10,7 +10,9 @@ import {
   classifyBotRoleProfile,
   diagnoseBotPermissionMismatch,
   inferBotPermissionProfile,
+  inferSmartProjectWriteRoot,
   isBotPermissionFactoryBlank,
+  resolveDelegatedThreadMode,
   type PermissionEnvContext,
 } from "../core/bot-permission-profile";
 import { BotRuntime } from "../core/bot-runtime";
@@ -301,5 +303,75 @@ describe("智能岗位职责权限画像引擎 (bot-permission-profile)", () => 
     expect(consent.has(recruited.id, "browser:open")).toBe(true);
 
     store.close();
+  });
+
+  test("主控设为「全自动信任 (always)」时，其委派的子成员链（含多跳）自动继承免弹窗写仓，独立对话不受影响，未信任模板不提权", async () => {
+    const home = mkdtempSync(join(tmpdir(), "harness-delegated-always-"));
+    const consent = new ConsentCenter(home);
+    consent.setPermissionMode("master-bot", "always");
+    consent.setPermissionMode("ios-arch", "auto");
+    consent.setPermissionMode("av-spec", "ask");
+
+    const delegatedBy = new Map<string, string>();
+    const untrustedSet = new Set<string>(["ext-bot"]);
+    let activeOwner: string | null = "master-bot";
+
+    consent.threadMode = (botId) =>
+      resolveDelegatedThreadMode({
+        botId,
+        isUntrustedTemplate: untrustedSet.has(botId),
+        sessionOwnerBotId: activeOwner,
+        delegatedBy,
+        getBotMode: (id) => consent.botPermissionMode(id),
+      });
+
+    let prompts = 0;
+    consent.decider = () => {
+      prompts++;
+      return "deny";
+    };
+
+    // 主控 → iOS功能架构师 → 音视频权限专员 多跳委派下写外部新目录零弹窗直通
+    delegatedBy.set("ios-arch", "master-bot");
+    delegatedBy.set("av-spec", "ios-arch");
+    expect(consent.permissionMode("ios-arch")).toBe("always");
+    expect(consent.permissionMode("av-spec")).toBe("always");
+    expect(
+      (await consent.requestFsWrite("ios-arch", join(home, "RunSheet"), "新建工程目录")).granted,
+    ).toBe(true);
+    expect(prompts).toBe(0);
+
+    // 外部未信任模板即使被主控委派也绝不继承 always
+    delegatedBy.set("ext-bot", "master-bot");
+    expect(consent.permissionMode("ext-bot")).toBe("ask");
+
+    // 委派结束、切回 iOS功能架构师 自己的独立会话后，恢复其自身 auto 模式
+    delegatedBy.clear();
+    activeOwner = "ios-arch";
+    expect(consent.permissionMode("ios-arch")).toBe("auto");
+  });
+
+  test("智能顶层工程根推导：新建多级子目录或 Monorepo 子包统一收敛到顶层项目根，不再拆成 4 个碎片子目录连弹", () => {
+    // 1. 多项目总目录（/Volumes/<Disk>/projects/<Project>/...）下的任意深层子目录统一锁定 <Project>
+    const p1 = "/Volumes/zjySD/projects/RunSheet/Packages/RunSheetCore/Sources/RunSheetCore";
+    const p2 = "/Volumes/zjySD/projects/RunSheet/Packages/RunSheetCore/Tests/RunSheetCoreTests";
+    const p3 = "/Volumes/zjySD/projects/RunSheet/RunSheetApp/App";
+    const p4 = "/Volumes/zjySD/projects/RunSheet/RunSheetUITests";
+    for (const p of [p1, p2, p3, p4]) {
+      expect(inferSmartProjectWriteRoot(p)).toMatch(/\/projects\/RunSheet$/);
+    }
+
+    // 2. 在任意普通已存在父目录下一次性新建深层不存在的多级目录，取首层新建项目根
+    const base = mkdtempSync(join(tmpdir(), "harness-smart-root-"));
+    const deepNew = join(base, "BrandNewApp", "Packages", "Core", "Sources", "Core");
+    expect(inferSmartProjectWriteRoot(deepNew)).toBe(join(base, "BrandNewApp"));
+
+    // 3. 已存在顶层 .git / project.yml 仓库时，即使子包有深层目录也收敛到最外层仓库根
+    const repo = join(base, "ExistingMono");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(join(repo, "Packages", "SubPkg", "Sources"), { recursive: true });
+    writeFileSync(join(repo, "Packages", "SubPkg", "Package.swift"), "// swift-tools-version: 6.0\n");
+    const realRepo = inferSmartProjectWriteRoot(join(repo, "Packages", "SubPkg", "Sources", "Foo.swift"));
+    expect(realRepo.endsWith("/ExistingMono")).toBe(true);
   });
 });

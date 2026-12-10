@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   attachExistingBotMatches,
+  auditVariantBoundaries,
+  buildVariantFromExistingWorkspace,
   compileMemberSystemPrompt,
   detectScenarioArchitectIntent,
   extractBalancedJsonObject,
+  hardenVariantBoundaries,
   normalizeAiArchitectPayload,
   normalizeAiVariant,
   type OrgBlueprintVariant,
@@ -305,5 +308,99 @@ describe("orgArchitect (AI-Only Scenario Department & Guardrail Engine)", () => 
     ).toBe(true);
     expect(detectScenarioArchitectIntent("今天北京天气怎么样？").matched).toBe(false);
     expect(detectScenarioArchitectIntent("/org 组建研发部").matched).toBe(false);
+  });
+
+  test("auditVariantBoundaries detects over-privileged reviewers & missing red-lines, and hardenVariantBoundaries fixes them", () => {
+    const res = normalizeAiArchitectPayload(sampleAiPayload(), {
+      scenario: "工程审查",
+      providerId: "p1",
+      providerName: "Claude",
+      modelLabel: "claude-sonnet",
+    })!;
+    const bal = structuredClone(res.variants.find((v) => v.tier === "balanced")!);
+    const reviewer = bal.members.find((m) => m.name === "Diff 审阅官")!;
+    // 故意制造越权配置：审阅官开了 host 终端 + always 自动放行，且清空红线
+    reviewer.boundary.computer = "host";
+    reviewer.boundary.consentMode = "always";
+    reviewer.boundary.forbidden = [];
+    reviewer.boundary.humanGates = [];
+
+    const before = auditVariantBoundaries(bal, []);
+    expect(before.riskCount).toBeGreaterThanOrEqual(1);
+    expect(before.score).toBeLessThan(80);
+    expect(before.items.some((i) => i.id.startsWith("overpriv-rev-") && Boolean(i.fixable))).toBe(true);
+
+    const { variant: hardened, fixes } = hardenVariantBoundaries(bal);
+    expect(fixes.length).toBeGreaterThanOrEqual(2);
+    const fixedReviewer = hardened.members.find((m) => m.name === "Diff 审阅官")!;
+    expect(fixedReviewer.boundary.computer).toBe("off");
+    expect(fixedReviewer.boundary.consentMode).toBe("ask");
+    expect(fixedReviewer.boundary.disabledMcpServers).toContain("computer");
+    expect(fixedReviewer.boundary.forbidden.length).toBeGreaterThanOrEqual(1);
+    expect(fixedReviewer.boundary.humanGates.length).toBeGreaterThanOrEqual(1);
+
+    const after = auditVariantBoundaries(hardened, []);
+    expect(after.riskCount).toBe(0);
+    expect(after.score).toBeGreaterThan(before.score);
+  });
+
+  test("buildVariantFromExistingWorkspace round-trips live workspace bots, structured prompts, groups, and routines", () => {
+    const built = buildVariantFromExistingWorkspace({
+      bots: [
+        {
+          id: "bot-1",
+          name: "主控总监",
+          role: "项目总负责人",
+          persona: "沉稳统筹",
+          section: "指挥中心",
+          isMaster: true,
+          managedSections: ["研发部"],
+          computer: "off",
+          reasoning: "auto",
+          consentMode: "ask",
+          allowBrowser: false,
+          systemPrompt: [
+            "统筹全局进度。",
+            "【核心职责边界】",
+            "- 拆解需求并分配子任务",
+            "【严禁越界红线】",
+            "- 严禁越过人工审批直接发布上线",
+            "【人工拍板与审批门禁】",
+            "- 上线前由用户最终拍板",
+          ].join("\n"),
+        },
+        {
+          id: "bot-2",
+          name: "核心研发",
+          role: "iOS 工程师",
+          persona: "注重细节",
+          section: "研发部",
+          chiefOfStaff: true,
+          computer: "host",
+          agentCli: "codex",
+          agentCwd: "/Volumes/zjySD/ios-app",
+          consentMode: "auto",
+          allowBrowser: true,
+          disabledSkills: ["legacy-skill"],
+        },
+      ],
+      groups: [
+        { id: "g-1", name: "iOS 攻坚群", members: ["bot-1", "bot-2"], settings: { goal: "协同开发与验收", maxTurns: 8 } },
+      ],
+      routines: [
+        { id: "r-1", name: "每日晨报", botId: "bot-1", cron: "0 9 * * 1-5", prompt: "汇总进展", enabled: true },
+      ],
+    });
+
+    expect(built.departments.length).toBe(2);
+    expect(built.members.length).toBe(2);
+    expect(built.members[0]!.mergeStrategy).toBe("reuse_align");
+    expect(built.members[0]!.boundary.forbidden).toContain("严禁越过人工审批直接发布上线");
+    expect(built.members[0]!.boundary.humanGates).toContain("上线前由用户最终拍板");
+    expect(built.members[1]!.boundary.agentCwd).toBe("/Volumes/zjySD/ios-app");
+    expect(built.members[1]!.boundary.allowBrowser).toBe(true);
+    expect(built.members[1]!.boundary.disabledSkills).toEqual(["legacy-skill"]);
+    expect(built.groups[0]!.memberNames).toEqual(["主控总监", "核心研发"]);
+    expect(built.routines[0]!.botName).toBe("主控总监");
   });
 });

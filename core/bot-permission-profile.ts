@@ -1,3 +1,6 @@
+import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, normalize, resolve as pathResolve } from "node:path";
 import {
   capLabel,
   type Cap,
@@ -588,4 +591,214 @@ export function isBotPermissionFactoryBlank(
   if ((bot.disabledPlugins?.length ?? 0) > 0) return false;
   if ((bot.disabledMcpServers?.length ?? 0) > 0) return false;
   return true;
+}
+
+const MODE_RANK: Record<PermissionMode, number> = {
+  ask: 0,
+  auto: 1,
+  always: 2,
+};
+
+/**
+ * 解析当前执行线程下的有效权限档（解决「主控已设全自动信任 Always，委派子成员却仍弹窗」的问题）：
+ * 1. 外部未信任模板（untrustedTemplate）永不通过委派或会话继承提权；
+ * 2. 若当前会话显式设置了线程级 permissionMode 覆盖，优先采用；
+ * 3. 若当前子 Bot 正处于上游主控 / 调用方的 bot.ask 委派链中（支持多跳追溯），
+ *    或挂载在另一位宿主 Bot 的 1v1 会话中执行任务，则自动继承上游更高的信任级别（如 Always）。
+ */
+export function resolveDelegatedThreadMode(opts: {
+  botId: string;
+  isUntrustedTemplate?: boolean;
+  sessionPermissionMode?: PermissionMode | null;
+  sessionOwnerBotId?: string | null;
+  isGroupSession?: boolean;
+  delegatedBy?: ReadonlyMap<string, string>;
+  getBotMode: (id: string) => PermissionMode;
+}): PermissionMode | null {
+  if (opts.isUntrustedTemplate) return null;
+  if (opts.sessionPermissionMode) return opts.sessionPermissionMode;
+
+  const ownMode = opts.getBotMode(opts.botId);
+  let bestMode: PermissionMode = ownMode;
+
+  if (opts.delegatedBy) {
+    const seen = new Set<string>([opts.botId]);
+    let cur = opts.delegatedBy.get(opts.botId);
+    for (let depth = 0; cur && depth < 8 && !seen.has(cur); depth++) {
+      seen.add(cur);
+      const callerMode = opts.getBotMode(cur);
+      if (MODE_RANK[callerMode] > MODE_RANK[bestMode]) {
+        bestMode = callerMode;
+      }
+      cur = opts.delegatedBy.get(cur);
+    }
+  }
+
+  if (
+    !opts.isGroupSession &&
+    opts.sessionOwnerBotId &&
+    opts.sessionOwnerBotId !== opts.botId
+  ) {
+    const hostMode = opts.getBotMode(opts.sessionOwnerBotId);
+    if (MODE_RANK[hostMode] > MODE_RANK[bestMode]) {
+      bestMode = hostMode;
+    }
+  }
+
+  return MODE_RANK[bestMode] > MODE_RANK[ownMode] ? bestMode : null;
+}
+
+const MULTI_PROJECT_HUB_NAMES = new Set([
+  "projects",
+  "project",
+  "repos",
+  "repositories",
+  "workspaces",
+  "workspace",
+  "code",
+  "developer",
+  "dev",
+  "src-repos",
+]);
+
+const TOP_REPO_MARKERS = [
+  ".git",
+  ".xcworkspace",
+  "project.yml",
+  "pnpm-workspace.yaml",
+  "turbo.json",
+  "nx.json",
+  "Cargo.toml",
+  "go.mod",
+  "pyproject.toml",
+  "package.json",
+];
+
+function realpathOrNorm(p: string): string {
+  const norm = normalize(pathResolve(p));
+  try {
+    return existsSync(norm) ? realpathSync(norm) : norm;
+  } catch {
+    return norm;
+  }
+}
+
+function isMountOrHomeRoot(dir: string): boolean {
+  const home = realpathOrNorm(homedir());
+  const tmp = realpathOrNorm(tmpdir());
+  if (
+    dir === "/" ||
+    dir === "/Users" ||
+    dir === "/Volumes" ||
+    dir === "/private" ||
+    dir === "/var" ||
+    dir === "/tmp" ||
+    dir === "/private/tmp" ||
+    dir === "/System" ||
+    dir === "/Library" ||
+    dir === home ||
+    dir === tmp
+  ) {
+    return true;
+  }
+  if (/^\/Volumes\/[^/]+$/.test(dir)) return true;
+  return false;
+}
+
+function isMultiProjectHubDir(dir: string): boolean {
+  if (isMountOrHomeRoot(dir)) return false;
+  const base = basename(dir).toLowerCase();
+  if (!MULTI_PROJECT_HUB_NAMES.has(base)) return false;
+  const parent = dirname(dir);
+  return isMountOrHomeRoot(parent);
+}
+
+function isBroadContainerDir(dir: string): boolean {
+  return isMountOrHomeRoot(dir) || isMultiProjectHubDir(dir);
+}
+
+function hasTopRepoMarker(dir: string): boolean {
+  try {
+    if (!existsSync(dir)) return false;
+    for (const m of TOP_REPO_MARKERS) {
+      if (existsSync(join(dir, m))) return true;
+    }
+    const entries = readdirSync(dir);
+    return entries.some((e) => e.endsWith(".xcodeproj") || e.endsWith(".xcworkspace"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 智能推导外部写文件 / 新建多级目录时的「工程根」（避免创建 A/Packages/Core/Sources 与 Tests 时拆成多个碎片子目录连弹多次审批）：
+ * 1. 已落在候选工程目录 / 已信任前缀内 → 直接命中该根；
+ * 2. 位于 ~/projects/<Project> 或 /Volumes/<Disk>/projects/<Project> 等多项目总目录下 → 锁定 <Project> 顶层工程根；
+ * 3. 祖先目录存在 .git / project.yml / .xcodeproj / package.json 等顶层仓库标记 → 取最外层仓库根；
+ * 4. 一次性新建多级不存在的目录（如 ~/MyApp/Packages/Core/Sources）→ 取已存在父目录下的首层新工程目录（~/MyApp）。
+ */
+export function inferSmartProjectWriteRoot(absInput: string, candidates: string[] = []): string {
+  const abs = normalize(pathResolve(absInput));
+  let real = abs;
+  try {
+    if (existsSync(abs)) real = realpathSync(abs);
+  } catch {
+    /* 新路径按规范化处理 */
+  }
+
+  const normCandidates = candidates
+    .map((d) => String(d || "").trim())
+    .filter(Boolean)
+    .map((d) => realpathOrNorm(d.startsWith("~/") ? join(homedir(), d.slice(2)) : d));
+
+  for (const root of normCandidates) {
+    if (real === root || real.startsWith(root.endsWith("/") ? root : `${root}/`)) return root;
+    if (abs === root || abs.startsWith(root.endsWith("/") ? root : `${root}/`)) return root;
+  }
+
+  // 构建从根到目标父目录的祖先链（不含文件/叶节点本身，若是新建目录则从 dirname(abs) 往上）
+  const targetParent = existsSync(abs) ? dirname(real) : dirname(abs);
+  const chain: string[] = [];
+  let cur = targetParent;
+  while (true) {
+    chain.unshift(cur);
+    const up = dirname(cur);
+    if (up === cur) break;
+    cur = up;
+  }
+
+  // 规则 A：若某层祖先是 ~/projects 或 /Volumes/<Disk>/projects 等多项目容器，其直接子目录即为该工程根
+  for (let i = 0; i < chain.length - 1; i++) {
+    if (isMultiProjectHubDir(chain[i]!)) {
+      const projectDir = chain[i + 1]!;
+      if (!isBroadContainerDir(projectDir)) {
+        return realpathOrNorm(projectDir);
+      }
+    }
+  }
+
+  // 规则 B：从外向内查找最外层仓库标记（防止落入 Monorepo/Swift Package 子包目录）
+  for (const anc of chain) {
+    if (isBroadContainerDir(anc)) continue;
+    if (hasTopRepoMarker(anc)) return realpathOrNorm(anc);
+  }
+
+  // 规则 C：新建多级目录时（targetParent 尚不存在），取最深已存在祖先下的第一层新建工程目录
+  if (!existsSync(targetParent)) {
+    let existingIdx = -1;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      if (existsSync(chain[i]!)) {
+        existingIdx = i;
+        break;
+      }
+    }
+    if (existingIdx >= 0 && existingIdx + 1 < chain.length) {
+      const firstNewDir = chain[existingIdx + 1]!;
+      if (!isBroadContainerDir(firstNewDir)) {
+        return firstNewDir;
+      }
+    }
+  }
+
+  return targetParent;
 }

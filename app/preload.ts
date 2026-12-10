@@ -465,6 +465,7 @@ const api = {
   },
   orgArchitect: {
     environment: () => ipcRenderer.invoke("orgArchitect:environment") as Promise<any>,
+    exportCurrent: () => ipcRenderer.invoke("orgArchitect:exportCurrent") as Promise<any>,
     generate: (
       scenario: string,
       opts?: {
@@ -1012,7 +1013,7 @@ const api = {
     journalInterrupted: () => ipcRenderer.invoke("extreme:journalInterrupted") as Promise<Array<{ runId: string; kind: string; botId: string; sessionId: string; issueId?: string; prompt: string; updatedAt: number; steps: Array<{ at: number; phase: string; tool?: string }> }>>,
     journalDismiss: (runId: string) => ipcRenderer.invoke("extreme:journalDismiss", runId),
     journalResume: (runId: string) => ipcRenderer.invoke("extreme:journalResume", runId) as Promise<{ ok: boolean; sessionId?: string; error?: string }>,
-    governorGet: () => ipcRenderer.invoke("extreme:governorGet") as Promise<{ maxDailyTokens: number; maxSessionTurns: number; airGapMode: boolean; dryRunMode: boolean; requireTouchIdHighRisk: boolean; autoRouteFastModel: boolean; seatbeltSandbox: boolean; autoSnapshotBeforeShell: boolean }>,
+    governorGet: () => ipcRenderer.invoke("extreme:governorGet") as Promise<{ maxDailyTokens: number; maxSessionTurns: number; airGapMode: boolean; dryRunMode: boolean; requireTouchIdHighRisk: boolean; autoRouteFastModel: boolean; seatbeltSandbox: boolean; autoSnapshotBeforeShell: boolean; delegationIdleTimeoutSec?: number; delegationMaxTimeoutMin?: number }>,
     governorSet: (patch: Record<string, unknown>) => ipcRenderer.invoke("extreme:governorSet", patch),
     snapshotCapture: (workspaceDir: string, label?: string) => ipcRenderer.invoke("extreme:snapshotCapture", workspaceDir, label),
     snapshotList: () => ipcRenderer.invoke("extreme:snapshotList") as Promise<Array<{ id: string; label: string; workspaceDir: string; cow: boolean; fileCount: number; createdAt: number }>>,

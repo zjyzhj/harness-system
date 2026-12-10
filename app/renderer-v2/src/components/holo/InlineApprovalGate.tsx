@@ -52,7 +52,9 @@ export function InlineApprovalGate({ consent, takeover, takeoverReason, botId }:
         {takeover ? <Hand className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
         <div className="min-w-0 flex-1">
           <div className="break-words font-semibold">
-            {takeover ? "浏览器等待人工接管" : `请求权限 · ${consent?.cap}`}
+            {takeover
+              ? "浏览器等待人工接管"
+              : `请求权限${consent?.botName ? ` · @${consent.botName}` : ""} · ${consent?.capLabel || consent?.cap}`}
           </div>
           <p className="mt-0.5 line-clamp-2 break-words text-[10.5px] opacity-90">
             {takeover ? takeoverReason || "需要完成登录或验证码校验" : consent?.description}

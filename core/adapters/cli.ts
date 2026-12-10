@@ -91,7 +91,7 @@ export async function completeCli(
     const env = mergeCliEnv(cli, p);
     const { agentBin } = await import("../coding-agents");
     const cmd = agentBin(cli) ?? resolveCliBin(CLI_BIN[cli] ?? cli);
-    const r = await runQuiet(cmd, args, { timeoutMs: 180_000, env, signal });
+    const r = await runQuiet(cmd, args, { timeoutMs: 300_000, env, signal });
     if (signal?.aborted) {
       throw new Error(`${cli} CLI 调用已超时或取消`);
     }
@@ -244,9 +244,30 @@ async function streamCli(
       return;
     }
     let buf = "", acc = "", err = "", result: string | undefined, failure: string | undefined;
-    let sawResult = false, sawTool = false, timedOut = false;
-    const to = setTimeout(() => { timedOut = true; proc.kill(); }, 180_000);
-    signal?.addEventListener("abort", () => proc.kill(), { once: true });
+    let sawResult = false, sawTool = false, timedOut = false, timeoutKind: "idle" | "max" = "idle";
+    // 双时钟心跳超时：连续 180s 无任何输出才判定卡死；有流式输出自动续期，最高 30 分钟总上限
+    const STREAM_IDLE_MS = 180_000;
+    const STREAM_MAX_MS = 30 * 60_000;
+    let idleTo: ReturnType<typeof setTimeout> | null = null;
+    const clearAllTimers = () => {
+      if (idleTo) { clearTimeout(idleTo); idleTo = null; }
+      clearTimeout(maxTo);
+    };
+    const bumpIdle = () => {
+      if (idleTo) clearTimeout(idleTo);
+      idleTo = setTimeout(() => {
+        timedOut = true;
+        timeoutKind = "idle";
+        proc.kill();
+      }, STREAM_IDLE_MS);
+    };
+    const maxTo = setTimeout(() => {
+      timedOut = true;
+      timeoutKind = "max";
+      proc.kill();
+    }, STREAM_MAX_MS);
+    bumpIdle();
+    signal?.addEventListener("abort", () => { clearAllTimers(); proc.kill(); }, { once: true });
     const handle = (line: string) => {
       if (!line.trim()) return;
       const r = parseStreamLine(cli, line, acc);
@@ -257,14 +278,18 @@ async function streamCli(
       if (r.error) failure = r.error;
     };
     proc.stdout!.on("data", (d) => {
+      bumpIdle();
       buf += d.toString();
       let i: number;
       while ((i = buf.indexOf("\n")) >= 0) { handle(buf.slice(0, i)); buf = buf.slice(i + 1); }
     });
-    proc.stderr!.on("data", (d) => (err += d.toString()));
-    proc.on("error", (e) => { clearTimeout(to); reject(new Error(`${cli} CLI 启动失败: ${e.message}`)); });
+    proc.stderr!.on("data", (d) => {
+      bumpIdle();
+      err += d.toString();
+    });
+    proc.on("error", (e) => { clearAllTimers(); reject(new Error(`${cli} CLI 启动失败: ${e.message}`)); });
     proc.on("close", (code) => {
-      clearTimeout(to);
+      clearAllTimers();
       handle(buf);
       // cursor 的 result 往往是干净全文；若流式快照拼坏了，以 result 为准并补上缺口
       const final = (result || acc || "").trim();
@@ -276,7 +301,9 @@ async function streamCli(
       // 超时或只写了开头就去调工具：半段不能当成写完的回复
       if (timedOut || (!sawResult && sawTool)) {
         reject(new Error(timedOut
-          ? `${cli} 回复没有写完就被截断了，半段不会当成完整回复。`
+          ? timeoutKind === "max"
+            ? `${cli} 单轮运行已达 30 分钟上限，已安全中止。`
+            : `${cli} 连续 3 分钟无新输出（疑似卡死或连接中断），半段不会当成完整回复。`
           : `${cli} 只写了开头就去调工具，正文没有写完。`));
         return;
       }

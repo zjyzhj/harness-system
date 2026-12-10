@@ -9,6 +9,7 @@
 import { ipcMain } from "electron";
 import {
   attachExistingBotMatches,
+  buildVariantFromExistingWorkspace,
   extractBalancedJsonObject,
   normalizeAiArchitectPayload,
   normalizeAiVariant,
@@ -20,9 +21,12 @@ import {
 } from "../../core/org-architect";
 import { probeCodingAgents } from "../../core/coding-agents";
 import type { BudgetGovernor } from "../../core/budget-governor";
+import type { ConsentCenter } from "../../core/consent-center";
+import type { GroupRegistry } from "../../core/group-registry";
 import type { McpServerConfig } from "../../core/mcp-client";
 import type { PluginKernel } from "../../core/plugin-kernel";
 import type { ProviderCenter } from "../../core/provider-center";
+import type { Scheduler } from "../../core/scheduler";
 import type { SkillRegistry } from "../../core/skill-registry";
 import type { Store } from "../../core/store";
 import type { Provider } from "../../core/types";
@@ -32,6 +36,9 @@ export interface OrgArchitectIpcDeps {
   store: Store;
   providers: ProviderCenter;
   skills: SkillRegistry;
+  consent?: ConsentCenter;
+  groups?: GroupRegistry;
+  scheduler?: Scheduler;
   pluginKernel?: PluginKernel;
   allMcpServers: () => McpServerConfig[];
   governor?: BudgetGovernor;
@@ -58,7 +65,7 @@ function formatProviderModelLabel(p: Provider): string {
 }
 
 export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
-  const { workspace, store, providers, skills, pluginKernel, allMcpServers, governor, sendUi } = deps;
+  const { workspace, store, providers, skills, consent, groups, scheduler, pluginKernel, allMcpServers, governor, sendUi } = deps;
 
   let activeAbort: AbortController | null = null;
   let canceledByUser = false;
@@ -82,7 +89,8 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
     let thinkingChars = 0;
     let outputChars = 0;
     let lastEmit = 0;
-    let timedOut = false;
+    let timedOutKind: "idle" | "max" | null = null;
+    const maxTimeoutMs = Math.max(timeoutMs, 10 * 60_000);
 
     const emitProgress = (phase: "connecting" | "thinking" | "generating", force = false) => {
       const now = Date.now();
@@ -99,10 +107,19 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
     };
 
     emitProgress("connecting", true);
-    const timer = setTimeout(() => {
-      timedOut = true;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const bumpIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOutKind = "idle";
+        try { ctrl.abort(); } catch { /* ignore */ }
+      }, timeoutMs);
+    };
+    const maxTimer = setTimeout(() => {
+      timedOutKind = "max";
       try { ctrl.abort(); } catch { /* ignore */ }
-    }, timeoutMs);
+    }, maxTimeoutMs);
+    bumpIdle();
 
     try {
       const completion = await providers.streamComplete(llmProv, {
@@ -110,6 +127,7 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
         user,
         signal: ctrl.signal,
         _onChunk: (chunk) => {
+          bumpIdle();
           if (chunk.type === "thinking" && chunk.text) {
             thinkingChars += chunk.text.length;
             emitProgress("thinking");
@@ -122,9 +140,11 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
       if (canceledByUser) {
         throw new Error("已取消本次 AI 生成。");
       }
-      if (timedOut) {
+      if (timedOutKind) {
         throw new Error(
-          `AI 模型（${formatProviderModelLabel(llmProv)}）响应超过 ${Math.round(timeoutMs / 1000)} 秒超时，请重试或切换更快的模型。`,
+          timedOutKind === "max"
+            ? `AI 模型（${formatProviderModelLabel(llmProv)}）总生成时长超过 ${Math.round(maxTimeoutMs / 60_000)} 分钟上限，请重试或精简场景。`
+            : `AI 模型（${formatProviderModelLabel(llmProv)}）连续 ${Math.round(timeoutMs / 1000)} 秒无新输出，请重试或切换其他模型。`,
         );
       }
       return completion.text || "";
@@ -132,14 +152,17 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
       if (canceledByUser) {
         throw new Error("已取消本次 AI 生成。");
       }
-      if (timedOut) {
+      if (timedOutKind) {
         throw new Error(
-          `AI 模型（${formatProviderModelLabel(llmProv)}）响应超过 ${Math.round(timeoutMs / 1000)} 秒超时，请重试或切换更快的模型。`,
+          timedOutKind === "max"
+            ? `AI 模型（${formatProviderModelLabel(llmProv)}）总生成时长超过 ${Math.round(maxTimeoutMs / 60_000)} 分钟上限，请重试或精简场景。`
+            : `AI 模型（${formatProviderModelLabel(llmProv)}）连续 ${Math.round(timeoutMs / 1000)} 秒无新输出，请重试或切换其他模型。`,
         );
       }
       throw err;
     } finally {
-      clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
+      clearTimeout(maxTimer);
       if (activeAbort === ctrl) activeAbort = null;
     }
   };
@@ -260,6 +283,38 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
       defaultWorkspace: workspace,
       airGapMode: Boolean(governor?.get().airGapMode),
     };
+  });
+
+  ipcMain.handle("orgArchitect:exportCurrent", () => {
+    const liveBots = store.listBots().map((b) => ({
+      id: b.id,
+      name: b.name,
+      role: b.role,
+      persona: b.persona,
+      section: b.section,
+      systemPrompt: b.systemPrompt,
+      isMaster: b.isMaster,
+      chiefOfStaff: b.chiefOfStaff,
+      managedSections: b.managedSections,
+      providerId: b.providerId,
+      model: b.model,
+      reasoning: b.reasoning,
+      computer: b.computer,
+      agentCli: b.agentCli,
+      agentCwd: b.agentCwd,
+      disabledSkills: b.disabledSkills,
+      disabledPlugins: b.disabledPlugins,
+      disabledMcpServers: b.disabledMcpServers,
+      consentMode: consent?.permissionMode(b.id) ?? "ask",
+      allowBrowser: consent?.has(b.id, "browser:open") ?? false,
+    }));
+    const liveGroups = groups?.list() ?? [];
+    const liveRoutines = scheduler?.list() ?? [];
+    return buildVariantFromExistingWorkspace({
+      bots: liveBots,
+      groups: liveGroups,
+      routines: liveRoutines,
+    });
   });
 
   ipcMain.handle(

@@ -36,11 +36,14 @@ export interface IpcEventMap {
   "consent:request": {
     id: string;
     botId: string;
+    botName?: string;
     sessionId?: string;
     cap: string;
+    capLabel?: string;
     description: string;
     requiresStrongConsent?: boolean;
     onceOnly?: boolean;
+    rememberPath?: string;
     reasons?: string[];
     suggestAllowRule?: string;
   };

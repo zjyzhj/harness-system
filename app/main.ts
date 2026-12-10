@@ -46,6 +46,7 @@ import { AgentRegistry, buildSystemPrompt, inferArchetypeColor, ruleParse } from
 import {
   applyBotPermissionProfile,
   isBotPermissionFactoryBlank,
+  resolveDelegatedThreadMode,
   type PermissionEnvContext,
 } from "../core/bot-permission-profile";
 import { seedBotWelcome } from "../core/bot-onboard";
@@ -1299,11 +1300,22 @@ function groupHooks(sessionId: string, ctrl: AbortController): GroupSessionHooks
 
 /** 这个 bot 当前在哪个会话里干活（授权卡片显示到那个会话） */
 const activeSession = new Map<string, string>();
-/** G12 J：同意卡读当前注视线程的权限档（不改 bot 默认） */
+/** bot.ask 委派调用方映射（childBotId → callerBotId），使主控设为 Always 时子成员在委派期内继承免弹窗信任 */
+const delegatedBy = new Map<string, string>();
+/** G12 J：同意卡读当前注视线程的权限档与上游主控委派信任档（不改子 bot 持久化默认） */
 consent.threadMode = (botId) => {
+  const bot = store.getBot(botId);
   const sid = activeSession.get(botId);
-  if (!sid) return null;
-  return store.getSession(sid)?.permissionMode ?? null;
+  const session = sid ? store.getSession(sid) : null;
+  return resolveDelegatedThreadMode({
+    botId,
+    isUntrustedTemplate: Boolean(bot?.untrustedTemplate),
+    sessionPermissionMode: session?.permissionMode ?? null,
+    sessionOwnerBotId: session?.botId ?? null,
+    isGroupSession: Boolean(sid?.startsWith("group-")),
+    delegatedBy,
+    getBotMode: (id) => consent.botPermissionMode(id),
+  });
 };
 const pendingConsent = new Map<string, (d: ConsentDecision) => void>();
 const pendingConsentRisk = new Map<string, { strong: boolean; capLabel: string }>();
@@ -1635,6 +1647,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
     statuses.set(to.id, { botId: to.id, state: "running", lastRunAt: Date.now(), currentTask: `${from.name} 的提问` });
     const parentActive = parentSessionId ?? activeSession.get(from.id);
     if (parentActive) activeSession.set(to.id, parentActive);
+    delegatedBy.set(to.id, from.id);
     trail(sentNote, "sent");
     // 多宠桌面具身协同：主控派活给子 Bot 时，若双方都可见则真的小跑过去交接再走回原位
     const fromPetWin = isPetShown(from.id) ? petWins.get(from.id) : null;
@@ -1712,7 +1725,11 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       }
     }
     const t0 = Date.now();
-    // M4 非破坏性委派隔离：子 Bot 持有独立 AbortController，父会话纠偏/软停绝不误杀进行中的子任务
+    // M4 非破坏性委派隔离 + 双时钟心跳超时（可由安全治理面板配置）：
+    // 流式活跃 / 人工审批等待 / 浏览器接管 / Coding CLI 运行 / 嵌套下级委派（A→B→C）期间自动豁免续期
+    const govCfg = budgetGovernor.get();
+    const idleTimeoutMs = Math.max(60, govCfg.delegationIdleTimeoutSec || 180) * 1000;
+    const maxTimeoutMs = Math.max(5, govCfg.delegationMaxTimeoutMin || 30) * 60_000;
     const childIso = delegationHub.register({
       runId: trailRunId,
       parentSessionId: parentActive,
@@ -1720,7 +1737,25 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       toBotId: to.id,
       toBotName: to.name,
       preview: message,
-      timeoutMs: 120_000,
+      idleTimeoutMs,
+      maxTimeoutMs,
+      isPaused: () => {
+        if (delegationHub.hasActiveFrom(to.id)) return true;
+        if (statuses.get(to.id)?.state === "waiting") return true;
+        for (const c of pendingConsentMeta.values()) {
+          if (c.botId === to.id || c.sessionId === sid) return true;
+        }
+        if (browserPresence.snapshot(to.id)?.takeover) return true;
+        const liveCoding = codingPresence.groundingSnapshot(to.id);
+        if (
+          liveCoding &&
+          (liveCoding.phase === "starting" || liveCoding.phase === "busy") &&
+          Date.now() - liveCoding.lastActiveAt < idleTimeoutMs
+        ) {
+          return true;
+        }
+        return false;
+      },
     });
     try {
       const r = await runtime.handleStream(
@@ -1731,6 +1766,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
           extraSystem: instructionsFor(parentActive),
           signal: childIso.signal,
           onBlock: (block) => {
+            childIso.touch();
             if (parentSessionId && mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("chat:b2b", { parentSessionId, botId: to.id, block });
           },
         },
@@ -1743,11 +1779,23 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
         return `${to.name} 回复：（已取消）`;
       }
       if (childIso.signal.aborted) {
-        trail(`${to.name} 超时未返回`, "failed");
+        const why = childIso.abortReason();
+        const reasonLabel =
+          why === "max_timeout"
+            ? `已达 ${Math.round(maxTimeoutMs / 60_000)} 分钟运行上限`
+            : `连续 ${Math.round(idleTimeoutMs / 1000)} 秒无新输出（疑似卡死）`;
+        const partial = r.text.trim();
+        trail(
+          partial ? `${to.name} ${reasonLabel}（已保留 ${partial.length} 字半成品）` : `${to.name} ${reasonLabel}`,
+          "failed",
+        );
         if (trailSid && !inflight.has(trailSid)) {
           sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId });
         }
-        return `❌ 询问 ${to.name} 超时（>120s），请拆小任务或稍后重试`;
+        if (partial) {
+          return `❌ 询问 ${to.name} 中止（${reasonLabel}）。以下为中止前已产出的部分内容（可直接续接后半段，无需重做）：\n\n${partial.slice(0, 1800)}`;
+        }
+        return `❌ 询问 ${to.name} 中止（${reasonLabel}），可拆小任务或重试`;
       }
       const ms = Date.now() - t0;
       const durText = ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
@@ -1779,6 +1827,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       throw e;
     } finally {
       childIso.cleanup();
+      if (delegatedBy.get(to.id) === from.id) delegatedBy.delete(to.id);
       if (parentActive && activeSession.get(to.id) === parentActive) activeSession.delete(to.id);
       statuses.set(to.id, { botId: to.id, state: "idle", lastRunAt: Date.now() });
     }
@@ -4071,7 +4120,8 @@ app.whenReady().then(() => {
       });
       sendUi("consent:request", {
         id, botId: req.botId, botName: name, cap: req.cap, capLabel, description: req.description,
-        danger: !!req.requiresStrongConsent, command: req.command, onceOnly: !!req.onceOnly,
+        danger: !!req.requiresStrongConsent, requiresStrongConsent: !!req.requiresStrongConsent,
+        command: req.command, onceOnly: !!req.onceOnly,
         rememberPath: req.rememberPath, reasons: req.reasons ?? [], suggestAllowRule: req.suggestAllowRule,
         sessionId,
       });
@@ -7168,6 +7218,9 @@ registerOrgArchitectIpc({
   store,
   providers,
   skills,
+  consent,
+  groups,
+  scheduler,
   pluginKernel,
   allMcpServers,
   governor: budgetGovernor,

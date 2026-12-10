@@ -1,6 +1,6 @@
 import React, { useMemo } from "react";
 import { ShieldAlert, ShieldCheck, Globe, FileCode2, Check, X, AlertOctagon } from "lucide-react";
-import type { ConsentPrompt } from "../store/appStore";
+import { useAppStore, type ConsentPrompt } from "../store/appStore";
 import { analyzeBlastRadius } from "../lib/blastRadius";
 
 interface ExplainableTrustCardProps {
@@ -41,6 +41,11 @@ export function ExplainableTrustCard({
   allowAlwaysLabel = "始终允许",
   onDeny,
 }: ExplainableTrustCardProps) {
+  const bots = useAppStore((s) => s.bots);
+  const resolvedBotName = useMemo(() => {
+    if (consent.botName?.trim()) return consent.botName.trim();
+    return bots.find((b) => b.id === consent.botId)?.name || "";
+  }, [consent.botName, consent.botId, bots]);
   const report = useMemo(
     () => analyzeBlastRadius(consent.cap, consent.description, consent.reasons),
     [consent.cap, consent.description, consent.reasons],
@@ -49,15 +54,17 @@ export function ExplainableTrustCard({
 
   return (
     <div className={`anim-enter rounded-2xl border p-3.5 shadow-xs ${style.border} ${style.bg}`}>
-      {/* 风险等级头 + 能力名 */}
+      {/* 风险等级头 + 实际发起成员 + 能力名 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {report.risk === "critical" ? (
             <AlertOctagon className="h-4 w-4 text-rose-500" />
           ) : (
             <ShieldAlert className="h-4 w-4 text-amber-500" />
           )}
-          <span className="text-xs font-semibold text-[var(--fg-primary)]">权限审批 · {consent.cap}</span>
+          <span className="text-xs font-semibold text-[var(--fg-primary)]">
+            权限审批{resolvedBotName ? ` · @${resolvedBotName}` : ""} · {consent.capLabel || consent.cap}
+          </span>
         </div>
         <span className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${style.badge}`}>
           {report.riskLabel}

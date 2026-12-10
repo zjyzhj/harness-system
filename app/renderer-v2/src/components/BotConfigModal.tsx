@@ -74,6 +74,7 @@ export function BotConfigModal() {
   const [skins, setSkins] = useState<Array<{ id: string; name: string; desc?: string }>>([]);
   const [saving, setSaving] = useState(false);
   const [applyingSmartPerm, setApplyingSmartPerm] = useState(false);
+  const [syncPermToTeam, setSyncPermToTeam] = useState(false);
   const [diagnosis, setDiagnosis] = useState<ProfileDiagnosisState | null>(null);
   const [diagNonce, setDiagNonce] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -95,6 +96,7 @@ export function BotConfigModal() {
     setDisabledPlugins(Array.isArray(bot.disabledPlugins) ? [...bot.disabledPlugins] : []);
     setDisabledMcpServers(Array.isArray(bot.disabledMcpServers) ? [...bot.disabledMcpServers] : []);
     setPermMode("ask");
+    setSyncPermToTeam(false);
     setDiagnosis(null);
     setConfirmDelete(false);
 
@@ -225,6 +227,13 @@ export function BotConfigModal() {
         disabledMcpServers,
       });
       await api.consent.setMode(bot.id, permMode);
+      if (isMaster && syncPermToTeam) {
+        for (const peer of bots) {
+          if (peer.id !== bot.id) {
+            await api.consent.setMode(peer.id, permMode);
+          }
+        }
+      }
       if (Boolean(bot.petEnabled) !== petEnabled) {
         await api.bots.setPet(bot.id, petEnabled);
       }
@@ -510,6 +519,25 @@ export function BotConfigModal() {
                 );
               })}
             </div>
+
+            {isMaster && bots.length > 1 && (
+              <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2 text-[11px] text-[var(--fg-secondary)]">
+                {permMode === "always" && (
+                  <div className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
+                    ✓ 主控对话内由其委派（bot.ask）的子成员将自动继承「全自动信任」，无需逐个弹窗
+                  </div>
+                )}
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={syncPermToTeam}
+                    onChange={(e) => setSyncPermToTeam(e.target.checked)}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>保存时将此权限级别同步至全队其余 {bots.length - 1} 位成员（含群聊接力与独立对话）</span>
+                </label>
+              </div>
+            )}
           </div>
 
           <div>

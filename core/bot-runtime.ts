@@ -10,7 +10,7 @@ import { supportsNativeTools, type CompletionResult, type WireTurn } from "./ada
 import { looksSecret, normalizeEnvKey } from "./env-store";
 import { defaultAvatar } from "./avatar";
 import { ruleParse, buildSystemPrompt, inferArchetypeColor } from "./agent-registry";
-import { applyBotPermissionProfile } from "./bot-permission-profile";
+import { applyBotPermissionProfile, inferSmartProjectWriteRoot } from "./bot-permission-profile";
 import { seedBotWelcome } from "./bot-onboard";
 import { seedGroupWelcome } from "./group-onboard";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
@@ -753,7 +753,7 @@ export class BotRuntime {
         model: baseModel,
         system: `${bot.systemPrompt || `${bot.name}（${bot.role}）`}\n\n这次任务的工具调用轮数已经用完，不能再调用任何工具。你仍然负责把这件事说清楚。根据下面已经拿到的结果直接给用户最终回复：先写已经做成的部分，再写还差什么、卡在哪。不要叫用户回复「继续」来把后半段接走。不要输出工具块。`,
         user: transcript + termNote,
-        signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(90_000)]) : AbortSignal.timeout(90_000),
+        signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(240_000)]) : AbortSignal.timeout(240_000),
       }), opts.signal);
       meterAdd(r);
       wrap = stripToolBlocks(r.text).trim();
@@ -914,7 +914,7 @@ export class BotRuntime {
         system,
         user: `${this.prompt.stateNote(bot, [], this.prompt.volatileContext(bot, text, opts))}\n\n${text}`,
         stream: true,
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(90_000)]) : AbortSignal.timeout(90_000),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(240_000)]) : AbortSignal.timeout(240_000),
         _onChunk: (b: ContentBlock) => { if ((b.type === "thinking" || b.type === "text") && b.text) onDelta?.(b.text); },
       }), signal);
       onUsage?.(r);
@@ -1836,22 +1836,22 @@ export class BotRuntime {
   }
 
   /**
-   * 写仓根：优先落在 PROJECT_ROOT / codingDirs 下的那一个；
-   * 否则用文件所在目录（新建文件时用父目录）。
+   * 写仓根：优先落在 PROJECT_ROOT / codingDirs / 已信任目录前缀下的那一个；
+   * 否则智能回溯到顶层工程根（支持 Monorepo / Swift Packages / 新建多级工程目录一次锁定顶层，不再拆碎连弹）。
    */
   private writeRootFor(bot: Bot, abs: string): string {
     const projectRoot = this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim();
-    const candidates = [...codingDirList(bot), ...(projectRoot ? [projectRoot] : [])]
-      .map((d) => {
-        try { return realpathSync(normalize(pathResolve(d.startsWith("~/") ? join(homedir(), d.slice(2)) : d))); }
-        catch { return normalize(pathResolve(d)); }
-      });
-    let real = abs;
-    try { real = realpathSync(abs); } catch { /* 新文件 */ }
-    for (const root of candidates) {
-      if (real === root || real.startsWith(root.endsWith("/") ? root : root + "/")) return root;
-    }
-    return existsSync(abs) ? dirname(real) : dirname(abs);
+    const trustedPrefixes = this.deps.consent
+      ? [
+          ...this.deps.consent.listCliAgentPaths(bot.id).map((p) => p.prefix),
+          ...this.deps.consent.listTermOpenPaths(bot.id).map((p) => p.prefix),
+        ]
+      : [];
+    return inferSmartProjectWriteRoot(abs, [
+      ...codingDirList(bot),
+      ...(projectRoot ? [projectRoot] : []),
+      ...trustedPrefixes,
+    ]);
   }
 
   /** G15/G16：工作区免确认；工程根走目录信任 / requestFsWrite（Auto 仍问第一次） */

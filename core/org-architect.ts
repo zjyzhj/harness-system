@@ -838,3 +838,376 @@ export function extractBalancedJsonObject(rawText: string): Record<string, unkno
     return null;
   }
 }
+
+export interface OrgBoundaryAuditItem {
+  id: string;
+  level: "ok" | "warn" | "risk";
+  title: string;
+  detail: string;
+  memberId?: string;
+  fixable?: "tighten_overpriv" | "add_guardrails";
+}
+
+export interface OrgBoundaryAuditReport {
+  score: number;
+  grade: "excellent" | "good" | "warn";
+  riskCount: number;
+  warnCount: number;
+  passCount: number;
+  items: OrgBoundaryAuditItem[];
+}
+
+const AUDIT_REVIEWER_RE = /审阅|审查|风控|合规|审计|质检|证伪|安全|review|audit|qa|critic/i;
+const AUDIT_EXECUTOR_RE = /代码|工程|开发|全栈|主程|执行|前端|后端|ios|android|脚本|运维|devops|coder|dev|eng/i;
+
+/**
+ * 实时边界健康体检与越权风险雷达：
+ * 对任意组织草案（AI 新生成、手动调整、或从现有工作台载入）做分权制衡、权限过宽与红线完整度审计。
+ */
+export function auditVariantBoundaries(
+  variant: OrgBlueprintVariant,
+  existingBots: OrgExistingBotSummary[] = [],
+): OrgBoundaryAuditReport {
+  const active = variant.members.filter((m) => m.enabled);
+  const items: OrgBoundaryAuditItem[] = [];
+  let score = 100;
+
+  if (active.length === 0) {
+    return {
+      score: 0,
+      grade: "warn",
+      riskCount: 1,
+      warnCount: 0,
+      passCount: 0,
+      items: [{ id: "no-member", level: "risk", title: "尚未启用任何岗位", detail: "请至少勾选 1 位成员后再部署。" }],
+    };
+  }
+
+  // 1. 审阅/合规/风控岗越权检查（不应开 host 终端或 always 全自动）
+  for (const m of active) {
+    const isRev = AUDIT_REVIEWER_RE.test(`${m.name} ${m.role}`) && !/qa|自动化测试|测试工程/i.test(`${m.name} ${m.role}`);
+    if (isRev && (m.boundary.computer !== "off" || m.boundary.consentMode === "always")) {
+      score -= 18;
+      items.push({
+        id: `overpriv-rev-${m.id}`,
+        level: "risk",
+        title: `独立审阅/合规岗「${m.name}」权限过宽`,
+        detail: `建议设为只读隔离（computer=off）与每次询问（ask），防止审阅岗直接改写业务文件。`,
+        memberId: m.id,
+        fixable: "tighten_overpriv",
+      });
+    } else if (m.boundary.consentMode === "always") {
+      score -= 10;
+      items.push({
+        id: `always-mode-${m.id}`,
+        level: "warn",
+        title: `岗位「${m.name}」开启了全自动信任 (always)`,
+        detail: "建议改为「安全自动 (auto)」或「每次询问 (ask)」以保留关键写入审批防线。",
+        memberId: m.id,
+        fixable: "tighten_overpriv",
+      });
+    }
+  }
+
+  // 2. 执行与审阅分权制衡检查
+  const executors = active.filter((m) => AUDIT_EXECUTOR_RE.test(`${m.name} ${m.role}`) || m.boundary.computer === "host");
+  const reviewers = active.filter((m) => AUDIT_REVIEWER_RE.test(`${m.name} ${m.role}`));
+  if (active.length >= 2) {
+    if (reviewers.length === 0) {
+      score -= 12;
+      items.push({
+        id: "no-reviewer",
+        level: "warn",
+        title: "缺少独立审阅 / 质检 / 风控岗位",
+        detail: "建议增加 1 位只读审阅或合规把关岗，形成「执行 + 独立复核」制衡闭环。",
+      });
+    } else {
+      const separated =
+        executors.length === 0 ||
+        reviewers.some((r) => executors.every((e) => e.id === r.id || e.section !== r.section));
+      items.push({
+        id: "separation-ok",
+        level: separated ? "ok" : "warn",
+        title: separated ? "执行与审阅已实现跨部门分权" : "执行与审阅仍在同一部门",
+        detail: separated
+          ? `已配置 ${reviewers.length} 位独立把关岗，汇报线与执行部门隔离。`
+          : "精简编制可接受；若属高敏或长周期项目，建议将审阅/合规岗拆分至独立部门。",
+      });
+      if (!separated && active.length >= 4) score -= 5;
+    }
+  }
+
+  // 3. 红线禁区与人工拍板门禁完整性
+  const missingGuard = active.filter((m) => m.boundary.forbidden.length === 0 || m.boundary.humanGates.length === 0);
+  if (missingGuard.length > 0) {
+    score -= Math.min(18, missingGuard.length * 6);
+    items.push({
+      id: "missing-guardrails",
+      level: "warn",
+      title: `${missingGuard.length} 位岗位缺少红线禁区或人工拍板节点`,
+      detail: `涉及：${missingGuard.map((m) => m.name).join("、")}，建议补齐以防模型越界执行不可逆操作。`,
+      memberId: missingGuard[0]?.id,
+      fixable: "add_guardrails",
+    });
+  } else {
+    items.push({
+      id: "guardrails-complete",
+      level: "ok",
+      title: "全员职责红线与人工拍板门禁完备",
+      detail: `${active.length} 位启用成员均已配置明确的禁区红线与审批门禁。`,
+    });
+  }
+
+  // 4. 主控接替影响提示
+  const existingMaster = existingBots.find((b) => b.isMaster);
+  const incomingMaster = active.find((m) => m.isMaster && m.matchedExistingBotId !== existingMaster?.id);
+  if (existingMaster && incomingMaster) {
+    items.push({
+      id: "master-override",
+      level: "warn",
+      title: `部署后将由「${incomingMaster.name}」接替现有主控「${existingMaster.name}」`,
+      detail: "若不希望更换全局主控，请取消勾选该岗的「设为全局总主控」。",
+      memberId: incomingMaster.id,
+    });
+  }
+
+  // 5. 启用群聊有效性检查
+  const activeNames = new Set(active.map((m) => m.name));
+  const brokenGroups = variant.groups.filter(
+    (g) => g.enabled && g.memberNames.filter((n) => activeNames.has(n)).length < 2,
+  );
+  if (brokenGroups.length > 0) {
+    score -= 6;
+    items.push({
+      id: "group-too-small",
+      level: "warn",
+      title: `${brokenGroups.length} 个已勾选协同群不足 2 位启用成员`,
+      detail: `「${brokenGroups.map((g) => g.name).join("、")}」部署时将被跳过，请在搭配页补全群成员。`,
+    });
+  }
+
+  score = Math.max(0, Math.min(100, score));
+  const riskCount = items.filter((i) => i.level === "risk").length;
+  const warnCount = items.filter((i) => i.level === "warn").length;
+  const passCount = items.filter((i) => i.level === "ok").length;
+  const grade: OrgBoundaryAuditReport["grade"] =
+    riskCount === 0 && score >= 88 ? "excellent" : riskCount === 0 && score >= 70 ? "good" : "warn";
+
+  return { score, grade, riskCount, warnCount, passCount, items };
+}
+
+/** 一键收紧草案中的越权风险并补齐缺失的安全红线 */
+export function hardenVariantBoundaries(variant: OrgBlueprintVariant): {
+  variant: OrgBlueprintVariant;
+  fixes: string[];
+} {
+  const next = structuredClone(variant);
+  const fixes: string[] = [];
+  next.members = next.members.map((m) => {
+    if (!m.enabled) return m;
+    const isRev = AUDIT_REVIEWER_RE.test(`${m.name} ${m.role}`) && !/qa|自动化测试|测试工程/i.test(`${m.name} ${m.role}`);
+    const nextComputer: OrgComputerMode = isRev ? "off" : m.boundary.computer;
+    const nextConsent: OrgConsentMode = isRev
+      ? "ask"
+      : m.boundary.consentMode === "always"
+        ? "auto"
+        : m.boundary.consentMode;
+    const nextDisabledMcps = uniqueStrings([
+      ...m.boundary.disabledMcpServers,
+      ...(nextComputer === "off" ? ["computer"] : []),
+    ]);
+
+    if (nextComputer !== m.boundary.computer || nextConsent !== m.boundary.consentMode) {
+      fixes.push(
+        isRev
+          ? `已收紧审阅/合规岗「${m.name}」为只读隔离 (computer=off) 与每次询问 (ask)`
+          : `已将「${m.name}」审批模式从全自动放行收紧为安全自动 (auto)`,
+      );
+    }
+    const addedForbid = m.boundary.forbidden.length === 0;
+    const addedGate = m.boundary.humanGates.length === 0;
+    if (addedForbid || addedGate) {
+      fixes.push(`已为「${m.name}」补齐缺失的${addedForbid ? "红线禁区" : ""}${addedForbid && addedGate ? "与" : ""}${addedGate ? "人工拍板门禁" : ""}`);
+    }
+
+    return {
+      ...m,
+      boundary: {
+        ...m.boundary,
+        computer: nextComputer,
+        consentMode: nextConsent,
+        disabledMcpServers: nextDisabledMcps,
+        forbidden:
+          m.boundary.forbidden.length > 0
+            ? m.boundary.forbidden
+            : [isRev ? "严禁直接修改业务源码或原件，保持独立审查" : "严禁越出授权目录执行不可逆外部操作或外发敏感数据"],
+        humanGates:
+          m.boundary.humanGates.length > 0
+            ? m.boundary.humanGates
+            : ["涉及对外发布、删除覆盖、扣费或关键方向决策前必须请用户拍板"],
+      },
+    };
+  });
+  return { variant: next, fixes };
+}
+
+/** 从一段现有 systemPrompt 中反解结构化护栏段落（便于载入现有工作台组织后继续可视化编辑） */
+function extractPromptSections(prompt?: string): {
+  basePrompt: string;
+  responsibilities: string[];
+  forbidden: string[];
+  humanGates: string[];
+} {
+  const raw = String(prompt || "").trim();
+  if (!raw) return { basePrompt: "", responsibilities: [], forbidden: [], humanGates: [] };
+
+  const respMatch = raw.match(/【核心职责边界】([\s\S]*?)(?=\n【|$)/);
+  const forbidMatch = raw.match(/【严禁越界红线】([\s\S]*?)(?=\n【|$)/);
+  const gateMatch = raw.match(/【人工拍板与审批门禁】([\s\S]*?)(?=\n【|$)/);
+
+  const parseBullets = (block?: string) =>
+    (block || "")
+      .split("\n")
+      .map((l) => l.replace(/^\s*(?:[-•*]|\d+\.)\s*/, "").replace(/^(?:严禁：|遇到以下节点必须暂停并请用户确认：)/, "").trim())
+      .filter(Boolean)
+      .slice(0, 8);
+
+  const baseCut = raw.split(/\n【(?:核心职责边界|严禁越界红线|人工拍板与审批门禁|跨岗协作与交接契约)】/)[0]?.trim() || raw;
+  return {
+    basePrompt: baseCut.slice(0, 1200),
+    responsibilities: parseBullets(respMatch?.[1]),
+    forbidden: parseBullets(forbidMatch?.[1]),
+    humanGates: parseBullets(gateMatch?.[1]),
+  };
+}
+
+/**
+ * 将当前工作台已有的部门、智能体、群聊与例行任务装入 OrgBlueprintVariant，
+ * 让用户可以直接在架构师中可视化体检边界，或让 AI 增量重组优化现有组织！
+ */
+export function buildVariantFromExistingWorkspace(input: {
+  bots: Array<{
+    id: string;
+    name: string;
+    role: string;
+    persona: string;
+    section?: string;
+    systemPrompt?: string;
+    isMaster?: boolean;
+    chiefOfStaff?: boolean;
+    managedSections?: string[];
+    providerId?: string;
+    model?: string;
+    reasoning?: OrgReasoningMode;
+    computer?: OrgComputerMode;
+    agentCli?: string;
+    agentCwd?: string;
+    disabledSkills?: string[];
+    disabledPlugins?: string[];
+    disabledMcpServers?: string[];
+    consentMode?: OrgConsentMode;
+    allowBrowser?: boolean;
+  }>;
+  groups?: Array<{ id: string; name: string; members: string[]; settings?: { goal?: string; maxTurns?: number } }>;
+  routines?: Array<{ id: string; name: string; botId: string; cron?: string; prompt?: string; enabled?: boolean }>;
+}): OrgBlueprintVariant {
+  const botById = new Map(input.bots.map((b) => [b.id, b]));
+  const deptMap = new Map<string, OrgDepartmentSpec>();
+
+  const members: OrgMemberDraft[] = input.bots.map((b, idx) => {
+    const sec = (b.section || "").trim() || (b.isMaster ? "指挥中枢" : "未分组协作池");
+    if (!deptMap.has(sec)) {
+      deptMap.set(sec, {
+        id: slugifyId("dept", sec, deptMap.size + 1),
+        name: sec,
+        mission: `当前工作台已有部门「${sec}」`,
+        boundaryNote: "已从现有工作台载入，可直接可视化编辑边界或让 AI 重组优化",
+        color: DEPT_PALETTE[deptMap.size % DEPT_PALETTE.length]!,
+      });
+    }
+    const parsedPrompt = extractPromptSections(b.systemPrompt);
+    const computer: OrgComputerMode = b.computer || "off";
+    return {
+      id: `live-${b.id}`,
+      enabled: true,
+      name: b.name,
+      role: b.role || "通用助手",
+      persona: b.persona || "专业可靠",
+      section: sec,
+      isMaster: Boolean(b.isMaster),
+      chiefOfStaff: Boolean(b.chiefOfStaff),
+      managedSections: b.managedSections ? [...b.managedSections] : undefined,
+      providerId: b.providerId,
+      modelHint: b.model,
+      reasoning: b.reasoning || "auto",
+      basePrompt: parsedPrompt.basePrompt || `在「${sec}」履行「${b.role || b.name}」职责。`,
+      matchedExistingBotId: b.id,
+      matchedExistingBotName: b.name,
+      matchedReason: "exact_name",
+      mergeStrategy: "reuse_align",
+      boundary: {
+        responsibilities:
+          parsedPrompt.responsibilities.length > 0
+            ? parsedPrompt.responsibilities
+            : [`负责「${b.role || b.name}」专业任务与交付`],
+        forbidden: parsedPrompt.forbidden,
+        humanGates: parsedPrompt.humanGates,
+        handoffTo: [],
+        consentMode: b.consentMode || "ask",
+        computer,
+        allowBrowser: Boolean(b.allowBrowser),
+        agentCli: b.agentCli,
+        agentCwd: b.agentCwd,
+        disabledSkills: [...(b.disabledSkills ?? [])],
+        disabledPlugins: [...(b.disabledPlugins ?? [])],
+        disabledMcpServers: [...(b.disabledMcpServers ?? [])],
+      },
+    };
+  });
+
+  const groups: OrgGroupDraft[] = (input.groups ?? [])
+    .map((g, idx) => {
+      const names = g.members.map((id) => botById.get(id)?.name).filter((n): n is string => Boolean(n));
+      if (names.length < 2) return null;
+      return {
+        id: `live-grp-${g.id || idx}`,
+        enabled: true,
+        name: g.name,
+        goal: g.settings?.goal || "协同执行与质量验收",
+        memberNames: names,
+        maxTurns: g.settings?.maxTurns || 6,
+      };
+    })
+    .filter((x): x is OrgGroupDraft => Boolean(x));
+
+  const routines: OrgRoutineDraft[] = (input.routines ?? [])
+    .map((r, idx) => {
+      const owner = botById.get(r.botId)?.name;
+      if (!owner || !r.cron || !r.prompt) return null;
+      return {
+        id: `live-rtn-${r.id || idx}`,
+        enabled: true,
+        name: r.name,
+        botName: owner,
+        cron: r.cron,
+        prompt: r.prompt,
+        activateImmediately: Boolean(r.enabled),
+      };
+    })
+    .filter((x): x is OrgRoutineDraft => Boolean(x));
+
+  return {
+    id: `var-workspace-${Date.now().toString(36)}`,
+    tier: "balanced",
+    title: "当前工作台现有组织（可诊断与 AI 重组）",
+    badge: `${deptMap.size} 部门 · ${members.length} 成员 · 现网快照`,
+    summary: "已完整载入你当前工作台的部门编制、权限档位、工具隔离与协同群；可直接体检边界或在下方让 AI 诊断重组。",
+    accent: "#2563eb",
+    departments: Array.from(deptMap.values()),
+    members,
+    groups,
+    routines,
+    pipelines: [],
+    recommendedPlugins: [],
+  };
+}

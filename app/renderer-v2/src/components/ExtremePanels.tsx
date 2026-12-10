@@ -26,6 +26,8 @@ interface GovernorState {
   autoRouteFastModel: boolean;
   seatbeltSandbox: boolean;
   autoSnapshotBeforeShell: boolean;
+  delegationIdleTimeoutSec?: number;
+  delegationMaxTimeoutMin?: number;
 }
 
 interface WsSnap {
@@ -46,6 +48,8 @@ export function ExtremeGovernancePanel() {
   const [snaps, setSnaps] = useState<WsSnap[]>([]);
   const [dailyInput, setDailyInput] = useState("0");
   const [turnsInput, setTurnsInput] = useState("0");
+  const [idleSecInput, setIdleSecInput] = useState("180");
+  const [maxMinInput, setMaxMinInput] = useState("30");
   const [todayTokens, setTodayTokens] = useState<number | null>(null);
   const [busySnap, setBusySnap] = useState(false);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
@@ -66,6 +70,8 @@ export function ExtremeGovernancePanel() {
       setGov(g as GovernorState);
       setDailyInput(String(g.maxDailyTokens || 0));
       setTurnsInput(String(g.maxSessionTurns || 0));
+      setIdleSecInput(String(g.delegationIdleTimeoutSec ?? 180));
+      setMaxMinInput(String(g.delegationMaxTimeoutMin ?? 30));
     }
     setTouchIdAvail(!!tid?.available);
     setSeatbeltAvail(!!sb?.available);
@@ -277,12 +283,18 @@ export function ExtremeGovernancePanel() {
           id="sec-budget"
           onSubmit={async (e) => {
             e.preventDefault();
+            const clampedIdle = Math.min(900, Math.max(60, Number.parseInt(idleSecInput, 10) || 180));
+            const clampedMaxMin = Math.min(120, Math.max(5, Number.parseInt(maxMinInput, 10) || 30));
+            setIdleSecInput(String(clampedIdle));
+            setMaxMinInput(String(clampedMaxMin));
             await updateGov(
               {
                 maxDailyTokens: Math.max(0, Number.parseInt(dailyInput, 10) || 0),
                 maxSessionTurns: Math.max(0, Number.parseInt(turnsInput, 10) || 0),
+                delegationIdleTimeoutSec: clampedIdle,
+                delegationMaxTimeoutMin: clampedMaxMin,
               },
-              "已保存防超支熔断上限",
+              "已保存熔断上限与协作委派心跳超时策略",
             );
           }}
           className="scroll-mt-4 space-y-2.5 border-t border-[var(--border-subtle)] pt-3"
@@ -342,27 +354,89 @@ export function ExtremeGovernancePanel() {
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
               />
             </div>
-            <button type="submit" className="cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 py-1.5 font-medium text-white hover:bg-[var(--accent-hover)]">
-              保存上限
-            </button>
-            <button
-              type="button"
-              title="将当前的智能体、记忆、技能和设置立刻打包备份到本地备份目录"
-              onClick={async () => {
-                const b = await getBridge()?.extreme.createBackup("manual");
-                if (b?.ok) {
-                  pushToast({
-                    tone: "success",
-                    title: `已热备 ${b.files.length} 个核心数据文件`,
-                    detail: b.backupDir,
-                    action: { label: "打开备份目录", onClick: () => { void getBridge()?.system.openPath(b.backupDir); } },
-                  });
-                }
-              }}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 hover:bg-[var(--bg-elevated)]"
-            >
-              <HardDrive className="h-3.5 w-3.5" /> 备份软件配置
-            </button>
+          </div>
+
+          <div className="space-y-2 border-t border-[var(--border-subtle)]/70 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-[var(--fg-primary)]">多智能体协作委派 · 双时钟心跳超时（防误杀长任务）</div>
+                <div className="text-[11px] text-[var(--fg-muted)]">
+                  只要子智能体持续吐字、调用工具、等待人工审批、接管浏览器或级联委派下属，无输出心跳钟自动续命/暂停，仅真正僵死时才优雅中止并保留半成品。
+                </div>
+              </div>
+              <div className="flex items-center gap-1 text-[10.5px]">
+                <span className="text-[var(--fg-muted)]">推荐档位：</span>
+                {[
+                  { label: "标准 (3分 / 30分)", idle: "180", max: "30" },
+                  { label: "深度研发 (5分 / 60分)", idle: "300", max: "60" },
+                  { label: "严格巡检 (90秒 / 15分)", idle: "90", max: "15" },
+                ].map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => {
+                      setIdleSecInput(p.idle);
+                      setMaxMinInput(p.max);
+                    }}
+                    className="cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-end gap-2.5">
+              <div className="min-w-44 flex-1">
+                <label className="mb-1 block text-[11px] text-[var(--fg-muted)]">
+                  无心跳僵死阈值（秒，范围 60–900）
+                </label>
+                <input
+                  type="number"
+                  min={60}
+                  max={900}
+                  step={30}
+                  value={idleSecInput}
+                  onChange={(e) => setIdleSecInput(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div className="min-w-44 flex-1">
+                <label className="mb-1 block text-[11px] text-[var(--fg-muted)]">
+                  单次委派总时长硬上限（分钟，范围 5–120）
+                </label>
+                <input
+                  type="number"
+                  min={5}
+                  max={120}
+                  step={5}
+                  value={maxMinInput}
+                  onChange={(e) => setMaxMinInput(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <button type="submit" className="cursor-pointer rounded-lg bg-[var(--accent)] px-3.5 py-1.5 font-medium text-white hover:bg-[var(--accent-hover)]">
+                保存策略
+              </button>
+              <button
+                type="button"
+                title="将当前的智能体、记忆、技能和设置立刻打包备份到本地备份目录"
+                onClick={async () => {
+                  const b = await getBridge()?.extreme.createBackup("manual");
+                  if (b?.ok) {
+                    pushToast({
+                      tone: "success",
+                      title: `已热备 ${b.files.length} 个核心数据文件`,
+                      detail: b.backupDir,
+                      action: { label: "打开备份目录", onClick: () => { void getBridge()?.system.openPath(b.backupDir); } },
+                    });
+                  }
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 hover:bg-[var(--bg-elevated)]"
+              >
+                <HardDrive className="h-3.5 w-3.5" /> 备份软件配置
+              </button>
+            </div>
           </div>
         </form>
       </div>
