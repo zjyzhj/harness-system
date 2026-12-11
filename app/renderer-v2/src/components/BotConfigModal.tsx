@@ -57,7 +57,7 @@ export function BotConfigModal() {
   const [section, setSection] = useState("");
   const [chiefOfStaff, setChiefOfStaff] = useState(false);
   const [managedSections, setManagedSections] = useState<string[]>([]);
-  const [computerMode, setComputerMode] = useState<"default" | "off">("default");
+  const [readOnlyBoundary, setReadOnlyBoundary] = useState(false);
   const [persona, setPersona] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [providerId, setProviderId] = useState("");
@@ -105,7 +105,10 @@ export function BotConfigModal() {
     setSection(bot.section || "");
     setChiefOfStaff(Boolean(bot.chiefOfStaff));
     setManagedSections(Array.isArray(bot.managedSections) ? [...bot.managedSections] : []);
-    setComputerMode(bot.computer === "off" ? "off" : "default");
+    const inferredReviewer =
+      /审阅|审查|风控|合规|审计|红队|法务|证伪|review|reviewer|auditor|compliance/i.test(`${bot.name || ""} ${bot.role || ""}`) &&
+      !/qa|自动化测试|测试工程/i.test(`${bot.name || ""} ${bot.role || ""}`);
+    setReadOnlyBoundary(bot.readOnlyBoundary !== undefined ? Boolean(bot.readOnlyBoundary) : (bot.computer === "off" || inferredReviewer));
     setPersona(bot.persona || "");
     setSystemPrompt(bot.systemPrompt || "");
     setProviderId(bot.providerId || "");
@@ -244,7 +247,8 @@ export function BotConfigModal() {
         section: cleanSection || null,
         chiefOfStaff: Boolean(chiefOfStaff && cleanSection),
         managedSections: cleanManaged.length ? cleanManaged : null,
-        computer: computerMode === "off" ? "off" : bot.computer === "off" ? null : undefined,
+        readOnlyBoundary,
+        ...(readOnlyBoundary ? { computer: "off" as const } : {}),
         persona: persona.trim(),
         systemPrompt: systemPrompt.trim() || null,
         providerId: providerId || "",
@@ -264,7 +268,12 @@ export function BotConfigModal() {
         await api.sections.batchConfigure(cleanSection, { permissionMode: permMode });
       } else if (syncPermScope === "team") {
         for (const peer of bots) {
-          if (peer.id !== bot.id && peer.computer !== "off") {
+          const peerIsReadOnly =
+            peer.readOnlyBoundary === true ||
+            (peer.readOnlyBoundary !== false &&
+              /审阅|审查|风控|合规|审计|红队|法务|证伪|review|reviewer|auditor|compliance/i.test(`${peer.name || ""} ${peer.role || ""}`) &&
+              !/qa|自动化测试|测试工程/i.test(`${peer.name || ""} ${peer.role || ""}`));
+          if (peer.id !== bot.id && !peerIsReadOnly) {
             await api.consent.setMode(peer.id, permMode);
           }
         }
@@ -405,8 +414,8 @@ export function BotConfigModal() {
                 <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--fg-primary)]">
                   <input
                     type="checkbox"
-                    checked={computerMode === "off"}
-                    onChange={(e) => setComputerMode(e.target.checked ? "off" : "default")}
+                    checked={readOnlyBoundary}
+                    onChange={(e) => setReadOnlyBoundary(e.target.checked)}
                     className="accent-[var(--accent)]"
                   />
                   <span>独立只读审阅/合规岗（物理禁止改写外部业务源码）</span>

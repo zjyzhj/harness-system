@@ -7,7 +7,8 @@ import { formatNow } from "./turn-helpers";
 import { rulesWhereabouts } from "./rules-text";
 import { isDemoTopic } from "../demo-skill";
 import { diffNeeds, hasAnyGaps, onboardPromptSection } from "../bot-share-needs";
-import { formatCodingAgentsPromptLine } from "../coding-agents";
+import { codingAgentsSnapshot, formatCodingAgentsPromptLine } from "../coding-agents";
+import { isStrictReadOnlyBot } from "../bot-permission-profile";
 import { threadStub } from "../coding-thread";
 import { formatCodingDirLine, formatPresenceLine } from "../coding-presence";
 import { formatBrowserPresenceLine } from "../browser-presence";
@@ -159,6 +160,18 @@ export class PromptBuilder {
     if (presence) parts.push(presence);
     const browserLine = formatBrowserPresenceLine(this.deps.browserPresence?.snapshot(bot.id) ?? null);
     if (browserLine) parts.push(browserLine);
+    if (this.deps.todoLedger && opts?.sessionId) {
+      const todoBlock = this.deps.todoLedger.formatForPrompt(opts.sessionId);
+      if (todoBlock) parts.push(todoBlock);
+    }
+    if (
+      this.deps.smartRouter &&
+      (query.trim().length >= 6 || this.deps.todoLedger?.hasActiveSteps(opts?.sessionId)) &&
+      !opts?.readOnlySubagent
+    ) {
+      const routerHint = this.buildSmartRoutingVolatileHint(bot, query, opts);
+      if (routerHint) parts.push(routerHint);
+    }
     try {
       const watch = readBotWatch(this.deps.store.readConfig(), bot.id);
       if (watch.enabled && watch.apps.length) {
@@ -166,6 +179,53 @@ export class PromptBuilder {
       }
     } catch { /* ignore */ }
     return parts.join("\n\n");
+  }
+
+  /** 按当前请求动态生成智能路由、成熟 CLI 调度与部门分诊提示（纯内存零延迟计算，普通闲聊自动静默） */
+  private buildSmartRoutingVolatileHint(bot: Bot, query: string, opts?: RuntimeOptions): string {
+    const router = this.deps.smartRouter;
+    if (!router) return "";
+    const gov = this.deps.governor?.get();
+    const probed = codingAgentsSnapshot();
+    const sel = router.selectCodingCliFromProbed(probed, { preferred: bot.agentCli });
+    const projectRoot = this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim();
+    const hasProjectDir = Boolean(bot.agentCwd || projectRoot);
+    const allBots = this.deps.store.listBots();
+    const uniqueSections = new Set(allBots.map((b) => sectionOf(b)).filter(Boolean));
+    const cls = router.classifyEngineeringStrategy({
+      query,
+      hasProjectDir,
+      readyClis: sel.healthyClis.length ? sel.healthyClis : sel.readyClis,
+      preferMatureCli: gov?.preferMatureCliForCoding !== false && !isStrictReadOnlyBot(bot),
+      hasMultiDepartments: uniqueSections.size >= 2,
+      hasActiveEngineeringTodo: Boolean(this.deps.todoLedger?.hasActiveSteps(opts?.sessionId)),
+    });
+    if (cls.strategy === "chat_only") return "";
+
+    const lines = [`【智能路由与分身编排建议】\n- 任务判定：${cls.reason}`];
+    if (sel.cli && !isStrictReadOnlyBot(bot)) {
+      lines.push(
+        `- 优选成熟 CLI：${sel.cli}（健康就绪池：${(sel.healthyClis.length ? sel.healthyClis : sel.readyClis).join(" / ")}）`,
+      );
+    }
+    if ((bot.isMaster || bot.chiefOfStaff) && (opts?.depth ?? 0) < MAX_DELEGATION_DEPTH) {
+      const triage = router.triageDepartments(query, allBots, bot.id);
+      if (triage.length) {
+        const execHits = triage.filter((m) => !m.isReadOnlyReviewer).slice(0, 3);
+        const revHits = triage.filter((m) => m.isReadOnlyReviewer).slice(0, 2);
+        if (execHits.length) {
+          lines.push(
+            `- 推荐执行部门/岗位：${execHits.map((m) => `${m.section} → @${m.botName}${m.isChief ? "(主管)" : ""}`).join("；")}`,
+          );
+        }
+        if (revHits.length) {
+          lines.push(
+            `- 推荐独立审阅门禁：${revHits.map((m) => `${m.section} → @${m.botName}(只读审阅)`).join("；")}`,
+          );
+        }
+      }
+    }
+    return lines.join("\n");
   }
 
   /** 工具清单与交互约定：只随技能 / MCP / 工作区变化 */
@@ -211,11 +271,12 @@ export class PromptBuilder {
 - 对外或不可逆操作（外部推送、上传、发布、删除、改线上数据），非 Auto/Always 且用户未免问时先 ui.confirm；软件内群聊直接 group.send。
 - 严格基于工具真实结果作答：未调用工具成功则不宣称已完成；交付前区分「事实 / 假设 / 待批准」。
 - 密码/Token 用 ui.secret（账号级保险库，全员共用），普通配置用 env.set；已信任目录的终端自动注入环境变量与密钥（$NAME / {{secret:NAME}}）。
-- 本机电脑按路径选工具：
-  1) 查代码/文件：优先 fs.glob / fs.search / fs.read（带行号）/ fs.list，交付用 file.send；不要用 bash find/grep 或 MCP filesystem 扫仓。
-  2) 改仓/跑命令：fs.write / fs.edit（精确匹配替换）/ fs.mkdir / fs.delete 直接改工程；短命令用 bash.run（支持 cwd / timeoutMs）；长交互用 term.open；大改或用户点名 Cursor/Antigravity(agy)/Claude/Codex 时调 cli.agent。
-  3) 联网与网页：公开资料先 web.search + web.fetch（正文句末标 [1] 来源序号）；需登录/JS 交互/看画面用 browser.open / goto / snapshot / click / type / read / screenshot（验证码/SSO 用 browser.takeover）。本机 App 用 mcp:computer/*。
-  4) 意图含糊（如「搞一下这个项目」）→ ui.ask 选路；选 Coding CLI 且 ≥2 个就绪、未指定偏好时再问一次 CLI 卡。
+- 本机电脑与工程开发按极限效率选工具：
+  1) 查代码/防上下文爆破：少量文件（1~4 个）直接 fs.glob / fs.search / fs.read（带行号）/ fs.list；跨模块大范围搜仓（5+ 文件）优先派瞬态只读分身 subagent.spawn(mode:"explore") 或 subagent.parallel 并行探路，隔离原始代码噪音；疑难架构/死锁/合规会诊调 subagent.spawn(mode:"oracle")。交付产物用 file.send。
+  2) 改仓/跑项目（成熟 CLI 优先原则）：当本机存在已就绪的成熟 Coding CLI（Claude Code / Codex / Cursor / Agy 等）时，跨文件功能开发、重构、新工程脚手架与编译测试修复**直接驱动 cli.agent**（多模块同仓并发施工用 subagent.parallel(mode:"cli_worker", isolateWorktree:true) 自动切独立 Git Worktree 分支并行干活），无需手工逐行 fs.edit 硬啃大工程；fs.write / fs.edit 仅用于单处配置/文案微调或本机无就绪 CLI 时。独立编译与单测验收可用 subagent.spawn(mode:"verify") 或短命令 bash.run；长驻服务用 term.open。
+  3) 多步长项目账本：3 步以上的工程或跨部门协作任务，开局先调 todo.write 建立结构化进度账本（含最终编译/测试验证步），每完成一步及时核销，彻底杜绝中途遗忘步骤。
+  4) 联网与网页：公开资料先 web.search + web.fetch（正文句末标 [1] 来源序号）；需登录/JS 交互/看画面用 browser.open / goto / snapshot / click / type / read / screenshot（验证码/SSO 用 browser.takeover）。本机 App 用 mcp:computer/*。
+  5) 意图极度含糊（如仅说「搞一下这个项目」且无明确目标）→ ui.ask 选路；目标明确时直接由智能路由器优选健康旗舰 CLI 开干，不必多此一举连环弹窗问选哪款 CLI。
 - 长期规范 vs 一次性任务：一次性要求当场做；长期规范直接落地（对应技能用 skill.update，反复流程用 skill.save 含 Grok 六段，用户稳定事实用 memory.add kind:fact scope:all，本角色规范用 memory.add kind:rule，纠正用 memory.update/forget），附返回链接。
 - 软件对象写可点击引用：技能 [名](app:skill/<key>)、bot [名](app:bot/<名>)、群 [名](app:group/<名>)、文件 [名](app:file/<绝对路径>)、项目 [名](app:project/<名>)、例行 [名](app:task/<名>)、设置入口 [名](app:settings/<models|image|voice|skills|tasks|memory|mcp|webhooks|gateway|share|instructions|access|env>)。
 - Webhook：出站 POST 用 webhook.add / webhook.post；入站触发用 task.create + webhook:true；纯定时只传 cron。`);
@@ -376,7 +437,11 @@ export class PromptBuilder {
   }
 
   teamRoster(self: Bot): string {
-    return formatTeamDepartmentRoster(self, this.deps.store.listBots());
+    return formatTeamDepartmentRoster(
+      self,
+      this.deps.store.listBots(),
+      this.deps.store.listDepartments?.() ?? [],
+    );
   }
 }
 

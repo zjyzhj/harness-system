@@ -26,6 +26,7 @@ import {
   saveCustomPlaybook,
   type TeamPlaybookPackage,
 } from "../lib/teamPlaybooks";
+import { resolveProviderAndModelFromHint } from "@core/org-architect";
 import { useAppStore } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
 import { playSound } from "../lib/soundscape";
@@ -146,8 +147,15 @@ export function TeamPlaybooksStudio() {
           }
           if (m.chiefOfStaff) patch.chiefOfStaff = true;
           if (m.managedSections?.length) patch.managedSections = m.managedSections;
-          if (m.modelHint && (isNewlyCreated || !existingBot?.model)) patch.model = m.modelHint;
-          if (m.computer && (isNewlyCreated || !existingBot?.computer || existingBot.computer === "off")) {
+          if (typeof m.readOnlyBoundary === "boolean") patch.readOnlyBoundary = m.readOnlyBoundary;
+          if (m.modelHint && (isNewlyCreated || !existingBot?.model)) {
+            const resolvedHint = await api.orgArchitect?.resolveModelHint?.({ modelHint: m.modelHint }).catch(() => null);
+            const fallbackHint = resolvedHint ?? resolveProviderAndModelFromHint({ modelHint: m.modelHint }, []);
+            if (fallbackHint.providerId && isNewlyCreated) patch.providerId = fallbackHint.providerId;
+            if (fallbackHint.model) patch.model = fallbackHint.model;
+            if (fallbackHint.agentCli && isNewlyCreated) patch.agentCli = fallbackHint.agentCli;
+          }
+          if (m.computer && !m.readOnlyBoundary && (isNewlyCreated || !existingBot?.computer || existingBot.computer === "off")) {
             patch.computer = m.computer;
           }
           if (m.reasoning && (isNewlyCreated || !existingBot?.reasoning)) patch.reasoning = m.reasoning;
@@ -169,14 +177,14 @@ export function TeamPlaybooksStudio() {
       // 协同群：不存在则新建，已存在但缺成员则补全成员并保持接力开启
       const currentGroups = useAppStore.getState().groups;
       for (const g of pkg.groups) {
-        const targetIds = g.memberNames.map((n) => idByName.get(n)).filter((x): x is string => !!x);
+        const targetIds = g.memberNames.map((n) => idByName.get(n)).filter((x): x is string => !!x).slice(0, 16);
         if (targetIds.length < 2) continue;
         const existingGroup = currentGroups.find((x) => x.name === g.name);
         if (!existingGroup) {
           await api.groups.create(g.name, targetIds, { settings: { goal: g.goal, relay: true, maxTurns: 6 } });
           syncedGroups++;
         } else {
-          const mergedIds = Array.from(new Set([...existingGroup.members, ...targetIds]));
+          const mergedIds = Array.from(new Set([...existingGroup.members, ...targetIds])).slice(0, 16);
           const needsMemberSync = mergedIds.length !== existingGroup.members.length;
           const needsGoalSync = !existingGroup.settings?.goal && Boolean(g.goal);
           if (needsMemberSync || needsGoalSync) {

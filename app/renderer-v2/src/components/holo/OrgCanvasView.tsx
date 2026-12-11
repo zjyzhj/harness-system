@@ -110,6 +110,21 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
       localStorage.setItem("harness_empty_depts", JSON.stringify(customEmptyDepts));
     } catch { /* ignore */ }
   }, [customEmptyDepts]);
+
+  useEffect(() => {
+    const api = getBridge();
+    if (!api?.sections?.list) return;
+    void api.sections
+      .list()
+      .then((list) => {
+        if (!Array.isArray(list) || list.length === 0) return;
+        setCustomEmptyDepts((prev) => {
+          const merged = Array.from(new Set([...prev, ...list.map((d) => String(d.name || "").trim()).filter(Boolean)]));
+          return merged.length === prev.length ? prev : merged;
+        });
+      })
+      .catch(() => {});
+  }, [bots.length]);
   const [showMatrix, setShowMatrix] = useState(false);
   const [highlightBotIds, setHighlightBotIds] = useState<Set<string>>(new Set());
   const [hoveredBotId, setHoveredBotId] = useState<string | null>(null);

@@ -515,6 +515,81 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
       },
     }, ["steps"]),
   },
+  "todo.write": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      title: { type: "string", description: "可选：工程任务总标题" },
+      steps: {
+        type: "array",
+        description: "持久跨轮结构化进度账本（支持 1-16 步，每完成一步核销并确保包含最终编译/测试验证步骤）",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "可选步骤 ID" },
+            title: { type: "string", description: "步骤标题" },
+            status: { type: "string", enum: ["pending", "in_progress", "done", "skipped", "failed"] },
+            note: { type: "string", description: "可选进展备注或产物路径" },
+            engine: { type: "string", description: "可选执行器标记（如 cli:claude / subagent:explore / verify）" },
+          },
+          required: ["title", "status"],
+        },
+      },
+    }, ["steps"]),
+  },
+  "todo.read": {
+    native: true,
+    readOnly: true,
+    schema: obj({}),
+  },
+  "subagent.spawn": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      mode: {
+        type: "string",
+        enum: ["explore", "cli_worker", "verify", "oracle"],
+        description:
+          "分身模式：explore(极速只读扫仓，隔离数万字原始代码不污染主上下文) | cli_worker(驱动本机成熟 Coding CLI 独立施工) | verify(独立运行编译/单测并提炼报错) | oracle(路由顶级深度推理模型做架构/死锁/安全会诊)",
+      },
+      title: { type: "string", description: "简短子任务标题（用于界面进度卡片展示）" },
+      task: { type: "string", description: "明确自包含的子任务指令与期望返回内容" },
+      cwd: { type: "string", description: "可选工程根目录绝对路径（默认使用当前绑定工程目录）" },
+      cli: { type: "string", description: "cli_worker 模式下可选指定 CLI（省略则由智能路由器自动优选健康旗舰 CLI）" },
+      isolateWorktree: { type: "boolean", description: "cli_worker 模式下是否在独立 Git Worktree 分支中隔离施工（默认 false）" },
+      command: { type: "string", description: "verify 模式下可选指定验收命令（如 bun test / swift build，省略则自动推导）" },
+    }, ["mode", "task"]),
+  },
+  "subagent.parallel": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      tasks: {
+        type: "array",
+        description: "并发派生的 2~8 个瞬态分身任务（同 Git 仓库的多个 cli_worker 将自动启用独立 Git Worktree 分支并行施工，零冲突）",
+        items: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "子任务短标题" },
+            mode: { type: "string", enum: ["explore", "cli_worker", "verify", "oracle"] },
+            task: { type: "string", description: "明确自包含的子任务指令" },
+            cwd: { type: "string", description: "可选工程目录绝对路径" },
+            cli: { type: "string", description: "可选指定 Coding CLI" },
+            isolateWorktree: { type: "boolean", description: "是否强制独立 Git Worktree" },
+            command: { type: "string", description: "verify 模式可选自定义验收命令" },
+          },
+          required: ["mode", "task"],
+        },
+      },
+    }, ["tasks"]),
+  },
+  "router.status": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      query: { type: "string", description: "可选：传入任务描述以获取智能路由策略判定与部门分诊建议" },
+    }),
+  },
 
   // ---- G21 AI Creator Mode 插件内省与自编程工具 ----
   "plugin.list": {
@@ -607,11 +682,25 @@ export function summarizeToolCall(tool: string, args?: Record<string, unknown>):
     case "fs.glob": return `查找文件 ${clip(a.pattern, 32)}`;
     case "fs.search": return `搜索代码「${clip(a.query ?? a.q ?? a.pattern, 28)}」`;
     case "kb.search": return `检索知识库「${clip(a.query ?? a.q, 28)}」`;
-    case "plan.update": {
+    case "plan.update":
+    case "todo.write": {
       const steps = Array.isArray(a.steps) ? a.steps : [];
       const done = steps.filter((s: any) => s?.status === "done").length;
-      return `更新任务进度（${done}/${steps.length}）`;
+      return `更新任务账本${a.title ? `「${clip(a.title, 18)}」` : ""}（${done}/${steps.length}）`;
     }
+    case "todo.read":
+      return "读取当前会话结构化进度账本";
+    case "subagent.spawn": {
+      const m = String(a.mode || "explore");
+      const tag = m === "cli_worker" ? "CLI 施工分身" : m === "verify" ? "独立验收分身" : m === "oracle" ? "Oracle 会诊分身" : "Explore 探路分身";
+      return `派生${tag}：${clip(a.title ?? a.task, 30)}`;
+    }
+    case "subagent.parallel": {
+      const ts = Array.isArray(a.tasks) ? a.tasks : [];
+      return `并行派生 ${ts.length} 个瞬态分身（Map-Reduce）`;
+    }
+    case "router.status":
+      return a.query ? `智能路由分诊「${clip(a.query, 24)}」` : "查看三级认知路由与 CLI 健康矩阵";
     case "bot.broadcast": {
       const ts = Array.isArray(a.targets) ? a.targets.map(String).filter(Boolean) : [];
       return ts.length ? `并发咨询 ${ts.slice(0, 3).join("、")}${ts.length > 3 ? ` 等 ${ts.length} 位` : ""}` : "并发咨询团队专家";

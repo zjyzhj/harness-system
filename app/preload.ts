@@ -21,6 +21,7 @@ const api = {
       avatar?: { shape: string; color: string }; reasoning?: string; agentCwd?: string | null; dropAgentCwd?: string | null;
       agentCli?: string | null; agentResume?: "auto" | "always" | "once" | null;
       computer?: "off" | "host" | "desktop-local" | "desktop-cloud" | null;
+      readOnlyBoundary?: boolean | null;
       chiefOfStaff?: boolean; managedSections?: string[] | null; syncThreadModels?: boolean;
       applySmartPermissions?: boolean; permissionMode?: "ask" | "auto" | "always";
     }) => ipcRenderer.invoke("bots:update", id, patch),
@@ -460,10 +461,21 @@ const api = {
     status: () => ipcRenderer.invoke("pair:status"),
   },
   sections: {
+    list: () => ipcRenderer.invoke("sections:list") as Promise<Array<{ name: string; mission?: string; boundaryNote?: string; color?: string; defaultCwd?: string; updatedAt: number }>>,
+    upsert: (input: { name: string; mission?: string; boundaryNote?: string; color?: string; defaultCwd?: string }) =>
+      ipcRenderer.invoke("sections:upsert", input),
     rename: (from: string, to: string) => ipcRenderer.invoke("sections:rename", from, to),
     remove: (name: string) => ipcRenderer.invoke("sections:delete", name),
-    batchConfigure: (sectionName: string, patch: { agentCwd?: string | null; permissionMode?: "ask" | "auto" | "always" }) =>
-      ipcRenderer.invoke("sections:batchConfigure", sectionName, patch) as Promise<{ ok: boolean; count: number }>,
+    batchConfigure: (
+      sectionName: string,
+      patch: {
+        agentCwd?: string | null;
+        permissionMode?: "ask" | "auto" | "always";
+        mission?: string;
+        boundaryNote?: string;
+        color?: string;
+      },
+    ) => ipcRenderer.invoke("sections:batchConfigure", sectionName, patch) as Promise<{ ok: boolean; count: number }>,
   },
   orgArchitect: {
     environment: () => ipcRenderer.invoke("orgArchitect:environment") as Promise<any>,
@@ -485,6 +497,48 @@ const api = {
       providerId?: string;
     }) => ipcRenderer.invoke("orgArchitect:refine", input) as Promise<any>,
     cancel: () => ipcRenderer.invoke("orgArchitect:cancel") as Promise<{ ok: boolean }>,
+    resolveModelHint: (input: { providerId?: string; modelHint?: string; agentCli?: string }) =>
+      ipcRenderer.invoke("orgArchitect:resolveModelHint", input) as Promise<{
+        providerId?: string;
+        model?: string;
+        agentCli?: string;
+      }>,
+    syncDepartments: (
+      items: Array<{
+        name: string;
+        mission?: string;
+        boundaryNote?: string;
+        color?: string;
+        defaultCwd?: string;
+      }>,
+    ) => ipcRenderer.invoke("orgArchitect:syncDepartments", items) as Promise<{ ok: boolean; count: number }>,
+    listSnapshots: () =>
+      ipcRenderer.invoke("orgArchitect:listSnapshots") as Promise<
+        Array<{
+          id: string;
+          label: string;
+          createdAt: number;
+          botCount: number;
+          departmentCount: number;
+          groupCount: number;
+        }>
+      >,
+    createSnapshot: (label?: string) =>
+      ipcRenderer.invoke("orgArchitect:createSnapshot", label) as Promise<{
+        ok: boolean;
+        id: string;
+        label: string;
+        createdAt: number;
+        botCount: number;
+      }>,
+    restoreSnapshot: (snapshotId: string) =>
+      ipcRenderer.invoke("orgArchitect:restoreSnapshot", snapshotId) as Promise<{
+        ok: boolean;
+        restoredBots: number;
+        restoredDepartments: number;
+        restoredGroups: number;
+        label: string;
+      }>,
   },
   chief: {
     faults: (chiefId: string) => ipcRenderer.invoke("chief:faults", chiefId),
@@ -1016,8 +1070,21 @@ const api = {
     journalInterrupted: () => ipcRenderer.invoke("extreme:journalInterrupted") as Promise<Array<{ runId: string; kind: string; botId: string; sessionId: string; issueId?: string; prompt: string; updatedAt: number; steps: Array<{ at: number; phase: string; tool?: string }> }>>,
     journalDismiss: (runId: string) => ipcRenderer.invoke("extreme:journalDismiss", runId),
     journalResume: (runId: string) => ipcRenderer.invoke("extreme:journalResume", runId) as Promise<{ ok: boolean; sessionId?: string; error?: string }>,
-    governorGet: () => ipcRenderer.invoke("extreme:governorGet") as Promise<{ maxDailyTokens: number; maxSessionTurns: number; maxToolRoundsPerTurn?: number; airGapMode: boolean; dryRunMode: boolean; requireTouchIdHighRisk: boolean; autoRouteFastModel: boolean; seatbeltSandbox: boolean; autoSnapshotBeforeShell: boolean; delegationIdleTimeoutSec?: number; delegationMaxTimeoutMin?: number }>,
+    governorGet: () => ipcRenderer.invoke("extreme:governorGet") as Promise<{ maxDailyTokens: number; maxSessionTurns: number; maxToolRoundsPerTurn?: number; airGapMode: boolean; dryRunMode: boolean; requireTouchIdHighRisk: boolean; autoRouteFastModel: boolean; seatbeltSandbox: boolean; autoSnapshotBeforeShell: boolean; delegationIdleTimeoutSec?: number; delegationMaxTimeoutMin?: number; preferMatureCliForCoding?: boolean; enableSmartTierRouting?: boolean; maxParallelSubagents?: number }>,
     governorSet: (patch: Record<string, unknown>) => ipcRenderer.invoke("extreme:governorSet", patch),
+    routerStatus: () => ipcRenderer.invoke("extreme:routerStatus") as Promise<{
+      preferMatureCliForCoding: boolean;
+      enableSmartTierRouting: boolean;
+      maxParallelSubagents: number;
+      tiers: {
+        fast: { providerId: string; name: string; model?: string; reason: string } | null;
+        coding: { providerId: string; name: string; model?: string; reason: string } | null;
+        oracle: { providerId: string; name: string; model?: string; reason: string } | null;
+      };
+      readyClis: Array<{ id: string; label: string; healthy: boolean; cooldownSecLeft: number; lastError?: string; rankScore: number }>;
+      providerCircuits: Array<{ id: string; healthy: boolean; cooldownSecLeft: number; lastError?: string }>;
+    }>,
+    routerResetHealth: () => ipcRenderer.invoke("extreme:routerResetHealth") as Promise<{ ok: boolean }>,
     snapshotCapture: (workspaceDir: string, label?: string) => ipcRenderer.invoke("extreme:snapshotCapture", workspaceDir, label),
     snapshotList: () => ipcRenderer.invoke("extreme:snapshotList") as Promise<Array<{ id: string; label: string; workspaceDir: string; cow: boolean; fileCount: number; createdAt: number }>>,
     snapshotRestore: (snapshotId: string) => ipcRenderer.invoke("extreme:snapshotRestore", snapshotId) as Promise<{ ok: boolean; restoredDir?: string; error?: string }>,

@@ -152,12 +152,22 @@ export function resolveDepartmentTarget<T extends RosterBot>(
   return { sectionName: fuzzy, members, chief };
 }
 
+export type RosterDepartmentMeta = {
+  name: string;
+  mission?: string;
+  boundaryNote?: string;
+};
+
 /**
  * 生成注入运行时系统提示的团队与部门层级名册：
  * - 若团队尚无任何部门划分，退化为简洁扁平列表；
- * - 若存在部门（section）或主管（chiefOfStaff / managedSections），按部门树输出汇报层级、主管标识与分管范围。
+ * - 若存在部门（section）或主管（chiefOfStaff / managedSections），按部门树输出汇报层级、主管标识、部门使命与权限边界。
  */
-export function formatTeamDepartmentRoster(self: RosterBot, allBots: RosterBot[]): string {
+export function formatTeamDepartmentRoster(
+  self: RosterBot,
+  allBots: RosterBot[],
+  departments?: RosterDepartmentMeta[],
+): string {
   const peers = allBots.filter((b) => b.id !== self.id && !b.hidden);
   if (!peers.length) return "";
 
@@ -198,11 +208,23 @@ export function formatTeamDepartmentRoster(self: RosterBot, allBots: RosterBot[]
     lines.push(`（你的组织席位：${identityBits.join(" · ")}）`);
   }
 
+  const deptMetaByName = new Map<string, RosterDepartmentMeta>();
+  for (const d of departments ?? []) {
+    const key = (d?.name || "").trim();
+    if (key) deptMetaByName.set(key, d);
+  }
+
   for (const [deptName, members] of byDept.entries()) {
     const chief = members.find((m) => m.chiefOfStaff);
     const selfIsChiefHere = self.chiefOfStaff && sectionLabel(ownSec) === deptName;
     const chiefTag = chief ? ` · 主管: ${chief.name}` : selfIsChiefHere ? ` · 主管: ${self.name}（你）` : "";
-    lines.push(`▸ 部门【${deptName}】（${members.length} 人${chiefTag}）`);
+    const meta = deptMetaByName.get(deptName);
+    const metaParts = [
+      meta?.mission ? `使命: ${meta.mission.slice(0, 60)}` : "",
+      meta?.boundaryNote ? `边界: ${meta.boundaryNote.slice(0, 60)}` : "",
+    ].filter(Boolean);
+    const metaSuffix = metaParts.length ? ` — ${metaParts.join("｜")}` : "";
+    lines.push(`▸ 部门【${deptName}】（${members.length} 人${chiefTag}）${metaSuffix}`);
     for (const m of members) {
       lines.push(formatMemberLine(m, "  "));
     }

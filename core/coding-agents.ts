@@ -849,10 +849,10 @@ export function formatCodingAgentsPromptLine(items?: CodingAgentStatus[]): strin
   });
   const ready = list.filter((x) => x.ready).map((x) => x.id);
   return [
-    `- 可选外包 Coding CLI（cli.agent）：已探测 ${list.length} 款适配引擎（已装 ${installed.length} 款，其余 ${notInstalledCount} 款未安装）。日常改仓用 fs.*；大改或用户点名再外包。`,
+    `- 成熟 Coding CLI 引擎矩阵（cli.agent / subagent.parallel）：已探测 ${list.length} 款适配引擎（已装 ${installed.length} 款，其余 ${notInstalledCount} 款未安装）。当本机存在可外包的成熟 CLI 时，多文件开发、重构、新工程搭建与编译修复优先驱动 cli.agent 或 subagent.spawn(mode:"cli_worker")，无需手工逐行 fs.edit 硬啃。`,
     ...lines,
     ready.length
-      ? `  可外包：${ready.join(" / ")}。参数 cli 可省略（按 bot 偏好→全局默认→探测顺序）；未就绪的偏好会自动换。`
+      ? `  可外包（主力施工就绪）：${ready.join(" / ")}。参数 cli 可省略（由智能路由器按偏好与实时健康度优选，遇限流自动跨 CLI 容灾切换）。`
       : `  当前没有可外包的 Coding CLI——用 fs.write / fs.edit / bash.run 继续干活即可。`,
   ].join("\n");
 }
@@ -866,5 +866,5 @@ export function cliAgentToolDescription(items?: CodingAgentStatus[]): string {
         .filter((b) => b.agent)
         .map((b) => b.id)
         .join("|");
-  return `可选外包：派本机 Coding CLI 改工程。多数改仓优先用 fs.write / fs.edit / bash.run；大改或用户点名 Cursor/Antigravity(agy)/Claude/Codex/Gemini/OpenCode/Qwen/Aider/Copilot 等时才用本工具。cli.agent 会在该目录把后台终端切到 Coding CLI 并打进 task。参数: task, cwd?（或 PROJECT_ROOT / bot.agentCwd）, cli?（${names}；省略则自动选已就绪项）, timeoutMin?。该目录第一次要确认；点过「总是允许此目录」后，写文件、开终端、打字和派工都不再问。用户拒绝后不要换 CLI 绕过。无就绪 CLI 时不要空口说已改仓——改用 fs.*。`;
+  return `成熟工程主力：驱动本机已就绪的成熟 Coding CLI（Codex/Claude/Cursor/Agy 等）闭环完成多文件开发、重构、脚手架搭建与编译测试自愈（遇限流自动跨 CLI 容灾切换，并自动附加真实 Git Diff 改动核验）。仅单处轻量配置/文案微调或本机无就绪 CLI 时才用手工 fs.edit / fs.write；多模块并行改同一仓库请用 subagent.parallel(mode:"cli_worker", isolateWorktree:true)。参数: task, cwd?（或 PROJECT_ROOT / bot.agentCwd）, cli?（${names}；省略则由智能路由器优选健康项）, timeoutMin?。首次访问目录需用户确认；用户拒绝后不要换 CLI 绕过。`;
 }

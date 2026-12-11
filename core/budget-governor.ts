@@ -29,6 +29,12 @@ export interface GovernorConfig {
   delegationMaxTimeoutMin: number;
   /** 主模型/CLI 连续重试仍失败（空返回/限流/5xx）时，自动降级切换至已配置的可用备用供应商 */
   autoFallbackProvider: boolean;
+  /** 编码与工程任务优先驱动本机已就绪的成熟 Coding CLI（Codex/Claude/Cursor/Agy 等），无需手工逐行 fs.edit */
+  preferMatureCliForCoding: boolean;
+  /** 开启三级认知分层智能路由（Explore→极速模型 / Coding→主力编码模型或CLI / Oracle→顶级深度推理模型） */
+  enableSmartTierRouting: boolean;
+  /** 单批次并行瞬态 Subagent（subagent.parallel）最大并发数（1~8，默认 4） */
+  maxParallelSubagents: number;
 }
 
 export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
@@ -44,6 +50,9 @@ export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
   delegationIdleTimeoutSec: 180,
   delegationMaxTimeoutMin: 60,
   autoFallbackProvider: true,
+  preferMatureCliForCoding: true,
+  enableSmartTierRouting: true,
+  maxParallelSubagents: 4,
 };
 
 export interface BudgetCheckResult {
@@ -107,6 +116,12 @@ export class BudgetGovernor {
       delegationIdleTimeoutSec: Math.min(1800, Math.max(60, Math.floor(Number.isFinite(rawIdle) ? rawIdle : 180))),
       delegationMaxTimeoutMin: Math.min(480, Math.max(5, Math.floor(Number.isFinite(rawMax) ? rawMax : 60))),
       autoFallbackProvider: patch.autoFallbackProvider ?? cur.autoFallbackProvider ?? true,
+      preferMatureCliForCoding: patch.preferMatureCliForCoding ?? cur.preferMatureCliForCoding ?? true,
+      enableSmartTierRouting: patch.enableSmartTierRouting ?? cur.enableSmartTierRouting ?? true,
+      maxParallelSubagents: Math.min(
+        8,
+        Math.max(1, Math.floor(Number(patch.maxParallelSubagents ?? cur.maxParallelSubagents ?? 4) || 4)),
+      ),
     };
     writeJsonAtomic(this.file, next);
     return next;
@@ -131,9 +146,9 @@ export class BudgetGovernor {
     return { allowed: true };
   }
 
-  /** 分层路由：飞行模式仅放行本机供应商；轻量任务优先路由本机/极速模型 */
+  /** 分层路由：飞行模式仅放行本机供应商；支持轻量极速层（fast）、主力编码层（coding）与高阶推理层（oracle） */
   routeProvider<T extends RouteCandidate>(
-    taskKind: "title" | "summary" | "selfcheck" | "coding" | "chat",
+    taskKind: "title" | "summary" | "selfcheck" | "explore" | "coding" | "oracle" | "chat",
     candidates: T[],
     preferredId?: string,
   ): { provider: T | null; reason: string } {
@@ -146,13 +161,32 @@ export class BudgetGovernor {
       };
     }
 
-    const isLight = taskKind === "title" || taskKind === "summary" || taskKind === "selfcheck";
-    if (isLight && cfg.autoRouteFastModel) {
-      const usablePool = pool.filter(isConfiguredCandidate);
+    const usablePool = pool.filter(isConfiguredCandidate);
+    const isLight = taskKind === "title" || taskKind === "summary" || taskKind === "selfcheck" || taskKind === "explore";
+    if (isLight && (cfg.autoRouteFastModel || (taskKind === "explore" && cfg.enableSmartTierRouting))) {
       const fastLocal = usablePool.find((p) => isLocalProvider(p) && isFastCheapModel(p));
-      if (fastLocal) return { provider: fastLocal, reason: "轻量任务自动路由至本机快速模型" };
+      if (fastLocal) return { provider: fastLocal, reason: "轻量/探索任务自动路由至本机极速模型" };
       const fastAny = usablePool.find(isFastCheapModel);
-      if (fastAny) return { provider: fastAny, reason: "轻量任务自动路由至低成本快速模型" };
+      if (fastAny) return { provider: fastAny, reason: "轻量/探索任务自动路由至高吞吐极速模型" };
+    }
+
+    if (cfg.enableSmartTierRouting && usablePool.length > 0) {
+      if (taskKind === "oracle") {
+        const oracleHit = usablePool.find((p) =>
+          /o3|o4|opus|gpt-5|claude-4|sonnet-4|3-7-sonnet|gemini-2\.5-pro|gemini-3|deepseek-r1|reasoner|thinking|qwq/i.test(
+            `${p.name} ${p.model ?? ""} ${p.cliName ?? ""}`,
+          ),
+        );
+        if (oracleHit) return { provider: oracleHit, reason: "高阶架构/疑难会诊自动路由至顶级深度推理模型 (Oracle)" };
+      }
+      if (taskKind === "coding" && !preferredId) {
+        const codingHit = usablePool.find((p) =>
+          /codex|claude|sonnet|opus|gpt-5|gpt-4\.1|deepseek-coder|deepseek-v3|qwen.*coder|gemini-2\.5-pro|gemini-3|cursor|agy/i.test(
+            `${p.name} ${p.model ?? ""} ${p.cliName ?? ""}`,
+          ),
+        );
+        if (codingHit) return { provider: codingHit, reason: "工程编码任务自动路由至高遵循度编码模型" };
+      }
     }
 
     const preferred = preferredId ? pool.find((p) => p.id === preferredId) : undefined;

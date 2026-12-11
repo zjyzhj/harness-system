@@ -250,6 +250,22 @@ export function registerExtremeIpc(deps: ExtremeIpcDeps) {
     sendUi("app:changed", "governor");
     return next;
   });
+  ipcMain.handle("extreme:routerStatus", async () => {
+    const cfg = governor.get();
+    const rt = getRuntime();
+    return rt.getSmartRouter().snapshot({
+      providers: store.listProviders(),
+      preferMatureCliForCoding: cfg.preferMatureCliForCoding !== false,
+      enableSmartTierRouting: cfg.enableSmartTierRouting !== false,
+      maxParallelSubagents: cfg.maxParallelSubagents ?? 4,
+      airGapMode: !!cfg.airGapMode,
+    });
+  });
+  ipcMain.handle("extreme:routerResetHealth", () => {
+    getRuntime().getSmartRouter().resetHealth();
+    sendUi("app:changed", "governor");
+    return { ok: true };
+  });
 
   // ---- Wave 3: APFS Workspace Snapshot + Seatbelt + DLP + Touch ID + Tear-off Window ----
   ipcMain.handle("extreme:snapshotCapture", (_e, workspaceDir: string, label?: string) =>

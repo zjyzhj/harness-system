@@ -34,7 +34,13 @@ export interface OrgRoleBoundarySpec {
   handoffTo: string[];
   /** 运行时权限审批级别 */
   consentMode: OrgConsentMode;
-  /** 本机终端与文件系统挂载边界 */
+  /**
+   * 物理只读审阅/风控/合规边界（与桌面 GUI 操控 computer 解耦）：
+   * true = 物理禁止改写外部源码、禁写仓 CLI、终端挂载内核只读沙箱，且不继承主控 Always 写提权；
+   * false = 允许工程与终端读写（受审批档保护）。
+   */
+  readOnlyBoundary?: boolean;
+  /** 宿主机/容器桌面 GUI 键鼠操控后端（off = 关闭屏幕键鼠操控；host = 挂载本机 GUI） */
   computer: OrgComputerMode;
   /** 是否启用专属活体浏览器 */
   allowBrowser: boolean;
@@ -74,6 +80,8 @@ export interface OrgMemberDraft {
   matchedReason?: "exact_name" | "similar_role";
   /** 与现有智能体的冲突/合并策略 */
   mergeStrategy: OrgMemberMergeStrategy;
+  /** 从现网导出时原本未分配任何部门（部署时若仍停留在占位未分组池则保持 section=null，不污染现网字段） */
+  unassignedSection?: boolean;
 }
 
 export interface OrgGroupDraft {
@@ -87,6 +95,8 @@ export interface OrgGroupDraft {
 
 export interface OrgRoutineDraft {
   id: string;
+  /** 从现网导出的已有定时例行 ID（部署时幂等更新或跳过） */
+  existingRoutineId?: string;
   enabled: boolean;
   name: string;
   botName: string;
@@ -113,6 +123,8 @@ export interface OrgPipelineTriggerDraft {
 
 export interface OrgPipelineDraft {
   id: string;
+  /** 从现网导出的已有事件流水线 ID（部署时原地更新而非重复新建） */
+  existingPipelineId?: string;
   enabled: boolean;
   name: string;
   description: string;
@@ -207,6 +219,144 @@ function slugifyId(prefix: string, seed: string, idx = 0): string {
   return `${prefix}-${clean || "item"}-${idx}`;
 }
 
+export const UNASSIGNED_SECTION_PLACEHOLDER = "未分组";
+
+const CLI_ENGINE_IDS = new Set([
+  "claude",
+  "claude-code",
+  "codex",
+  "cursor",
+  "agy",
+  "antigravity",
+  "gemini",
+  "opencode",
+  "qwen",
+  "aider",
+  "copilot",
+  "amp",
+  "cline",
+  "kiro",
+  "goose",
+  "auggie",
+  "droid",
+]);
+
+const GENERIC_MODEL_HINTS = new Set([
+  "local",
+  "ollama",
+  "lmstudio",
+  "auto",
+  "default",
+  "fast",
+  "reasoning",
+  "think",
+  "cli",
+  "api",
+]);
+
+/** 判断岗位是否属于纯独立审阅/合规/风控角色（排除需要跑测试脚本的 QA/自动化测试工程岗） */
+export function isPureReviewerRole(name: string, role: string): boolean {
+  const text = `${name || ""} ${role || ""}`;
+  return (
+    /审阅|审查|风控|合规|审计|红队|法务|证伪|review|reviewer|auditor|compliance|critic/i.test(text) &&
+    !/qa|自动化测试|测试工程|安全研发|安全开发/i.test(text)
+  );
+}
+
+/**
+ * 智能解析草案中的 providerId / modelHint 与本机真实已配置供应商：
+ * - 若 modelHint 是 CLI 引擎名（如 codex / claude / agy）或泛化词（如 local / auto），自动路由到匹配的 Provider 或 agentCli，
+ *   绝不将 "codex" / "local" 等非模型 ID 脏写进 API 供应商的 bot.model（防止运行时 404 model_not_found）。
+ */
+export function resolveProviderAndModelFromHint(
+  input: { providerId?: string; modelHint?: string; agentCli?: string },
+  providers: Array<{
+    id: string;
+    name: string;
+    kind?: string;
+    model?: string;
+    cliName?: string;
+    isDefault?: boolean;
+  }> = [],
+): { providerId?: string; model?: string; agentCli?: string } {
+  const explicitProv = input.providerId
+    ? providers.find((p) => p.id === input.providerId)
+    : undefined;
+  const rawHint = String(input.modelHint ?? "").trim();
+  const lowerHint = rawHint.toLowerCase();
+  const normalizedCliHint =
+    lowerHint === "claude-code" ? "claude" : lowerHint === "antigravity" ? "agy" : lowerHint;
+  const isCliWord = CLI_ENGINE_IDS.has(lowerHint);
+  const isGenericWord = GENERIC_MODEL_HINTS.has(lowerHint);
+
+  let matchedProv = explicitProv;
+  if (!matchedProv && rawHint) {
+    matchedProv =
+      providers.find((p) => p.id.toLowerCase() === lowerHint) ??
+      providers.find((p) => p.cliName && p.cliName.toLowerCase() === normalizedCliHint) ??
+      (lowerHint === "local" || lowerHint === "ollama" || lowerHint === "lmstudio"
+        ? providers.find((p) => /ollama|lmstudio|local|本地|127\.0\.0\.1|localhost/i.test(`${p.name} ${p.model || ""}`))
+        : undefined) ??
+      providers.find(
+        (p) =>
+          p.name.toLowerCase().includes(lowerHint) ||
+          (p.model && p.model.toLowerCase() === lowerHint),
+      );
+  }
+
+  const resolvedCli =
+    input.agentCli?.trim() ||
+    (isCliWord ? normalizedCliHint : undefined);
+
+  if (!rawHint || isCliWord || isGenericWord) {
+    return {
+      providerId: matchedProv?.id ?? explicitProv?.id,
+      model: undefined,
+      agentCli: resolvedCli,
+    };
+  }
+
+  const targetProv = matchedProv ?? providers.find((p) => p.isDefault) ?? providers[0];
+  if (targetProv?.kind === "cli") {
+    return {
+      providerId: matchedProv?.id ?? explicitProv?.id,
+      model: undefined,
+      agentCli: resolvedCli,
+    };
+  }
+
+  // 若 hint 只是供应商品牌词（如 "deepseek" / "openai" / "anthropic"）而非具体模型号，只绑定 providerId 不覆盖 model
+  if (/^(?:deepseek|openai|anthropic|openrouter|moonshot|kimi|glm|zhipu|siliconflow|doubao)$/i.test(rawHint)) {
+    return {
+      providerId: matchedProv?.id ?? explicitProv?.id,
+      model: undefined,
+      agentCli: resolvedCli,
+    };
+  }
+
+  return {
+    providerId: matchedProv?.id ?? explicitProv?.id,
+    model: rawHint,
+    agentCli: resolvedCli,
+  };
+}
+
+/** 剥离由 compileMemberSystemPrompt 自动生成的前置身份头（支持多层历史叠头幂等剥离） */
+export function stripCompiledPromptHeader(rawBase: string): string {
+  let cur = String(rawBase || "").trim();
+  for (let i = 0; i < 6; i++) {
+    const before = cur;
+    cur = cur
+      .replace(/^你是「[^」\n]+」（[^）\n]+）。人设与工作风格：[^\n]*\n*/u, "")
+      .replace(
+        /^(?:你是全局总主控，统筹跨部门任务拆解、派工与最终质量把关。|你是「[^」\n]*」部门主管（Chief），统筹本部门分工与异常复核。|你隶属「[^」\n]*」部门，专注在授权边界内交付高质量成果。)\n*/u,
+        "",
+      )
+      .trim();
+    if (cur === before) break;
+  }
+  return cur;
+}
 function uniqueStrings(items: Array<string | undefined | null>, max = 12): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -263,8 +413,9 @@ export function compileMemberSystemPrompt(
     leadBadge,
   ];
 
-  if (member.basePrompt.trim()) {
-    lines.push("", member.basePrompt.trim());
+  const cleanBase = stripCompiledPromptHeader(member.basePrompt);
+  if (cleanBase) {
+    lines.push("", cleanBase);
   }
 
   if (member.boundary.responsibilities.length > 0) {
@@ -462,7 +613,7 @@ export function normalizeAiVariant(
 
       const section = String(rm.section ?? "核心协作部").trim().slice(0, 24) || "核心协作部";
       const rb = (rm.boundary && typeof rm.boundary === "object" ? rm.boundary : {}) as Record<string, unknown>;
-      const isReviewer = /审阅|风控|审计|合规|质检|证伪|review|audit|qa/i.test(`${name} ${role}`);
+      const isReviewer = isPureReviewerRole(name, role);
 
       const consentRaw = String(rb.consentMode ?? rm.consentMode ?? (strict || isReviewer ? "ask" : "auto"));
       const consentMode: OrgConsentMode = strict
@@ -479,11 +630,18 @@ export function normalizeAiVariant(
             : compRaw
           : "off";
 
+      const readOnlyBoundary: boolean =
+        typeof rb.readOnlyBoundary === "boolean"
+          ? rb.readOnlyBoundary
+          : typeof rm.readOnlyBoundary === "boolean"
+            ? rm.readOnlyBoundary
+            : isReviewer && computer === "off";
+
       const reasoningRaw = String(rm.reasoning ?? (rm.isMaster || isReviewer ? "always" : "auto"));
       const reasoning: OrgReasoningMode =
         reasoningRaw === "always" || reasoningRaw === "off" || reasoningRaw === "auto" ? reasoningRaw : "auto";
 
-      const iso = inferDefaultIsolations(isReviewer, computer, env);
+      const iso = inferDefaultIsolations(isReviewer || readOnlyBoundary, readOnlyBoundary ? "off" : computer, env);
 
       return {
         id: slugifyId("mem", name, idx + 1),
@@ -518,7 +676,8 @@ export function normalizeAiVariant(
               : ["涉及对外发布、删除覆盖或关键方向决策时必须请用户确认"],
           handoffTo: Array.isArray(rb.handoffTo) ? uniqueStrings(rb.handoffTo.map((x) => String(x)), 8) : [],
           consentMode,
-          computer,
+          readOnlyBoundary,
+          computer: readOnlyBoundary && strict ? "off" : computer,
           allowBrowser: Boolean(rb.allowBrowser ?? rm.allowBrowser),
           agentCli: rb.agentCli ? String(rb.agentCli).trim() : undefined,
           agentCwd: rb.agentCwd ? String(rb.agentCwd).trim() : env?.preferredCwd,
@@ -583,7 +742,7 @@ export function normalizeAiVariant(
         name,
         goal: String(rg.goal ?? "跨岗接力协同与质量把关").trim().slice(0, 160),
         memberNames: names,
-        maxTurns: Math.max(2, Math.min(10, Number(rg.maxTurns ?? 6) || 6)),
+        maxTurns: Math.max(2, Math.min(30, Number(rg.maxTurns ?? 6) || 6)),
       };
     })
     .filter((x): x is OrgGroupDraft => !!x);
@@ -631,16 +790,19 @@ export function normalizeAiVariant(
             .filter((x): x is OrgPipelineStepDraft => !!x);
           if (!name || steps.length === 0) return null;
           const trigObj = (rp.trigger && typeof rp.trigger === "object" ? rp.trigger : {}) as Record<string, unknown>;
-          const tKindRaw = String(trigObj.kind ?? "manual");
+          const tKindRaw = String(trigObj.kind ?? "manual").trim();
+          const normalizedKind =
+            tKindRaw === "fs_watch" || tKindRaw === "file_watch" ? "folder_watch" : tKindRaw;
           const kind: OrgPipelineTriggerDraft["kind"] =
-            tKindRaw === "folder_watch" ||
-            tKindRaw === "git_change" ||
-            tKindRaw === "webhook_inbound" ||
-            tKindRaw === "schedule"
-              ? tKindRaw
+            normalizedKind === "folder_watch" ||
+            normalizedKind === "git_change" ||
+            normalizedKind === "webhook_inbound" ||
+            normalizedKind === "schedule"
+              ? normalizedKind
               : "manual";
           return {
             id: slugifyId("pipe", name, idx + 1),
+            existingPipelineId: rp.existingPipelineId ? String(rp.existingPipelineId) : undefined,
             enabled: rp.enabled !== false,
             name,
             description: String(rp.description ?? "多智能体事件触发自动化协同").trim().slice(0, 140),
@@ -785,58 +947,73 @@ export function detectScenarioArchitectIntent(text: string): {
   return { matched: false };
 }
 
+function scanBalancedJsonFrom(source: string, searchFrom = 0): Record<string, unknown> | null {
+  let cursor = searchFrom;
+  while (cursor < source.length) {
+    const start = source.indexOf("{", cursor);
+    if (start < 0) return null;
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let closedIdx = -1;
+
+    for (let i = start; i < source.length; i++) {
+      const ch = source[i]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          closedIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (closedIdx > start) {
+      try {
+        const parsed = JSON.parse(source.slice(start, closedIdx + 1));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        /* 前言中可能出现 {用户} 等非 JSON 花括号，继续向后寻找真正的 JSON 对象起点 */
+      }
+    }
+    cursor = start + 1;
+  }
+  return null;
+}
+
 /**
- * 从可能包含推理前后缀、```json 围栏或尾部 {{trigger.path}} 提示文本的模型输出中，
- * 安全平衡扫描并解析顶层 JSON 对象
+ * 从可能包含推理前后缀、```json 围栏、JSON 字符串内嵌套 ``` 代码块或尾部 {{trigger.path}} 提示文本的模型输出中，
+ * 安全平衡扫描并解析顶层 JSON 对象（绝不被字符串内部的 ``` 围栏提前截断）
  */
 export function extractBalancedJsonObject(rawText: string): Record<string, unknown> | null {
   const str = String(rawText || "").trim();
   if (!str) return null;
 
-  const fenced = str.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced?.[1]?.trim() || str;
-
-  const start = candidate.indexOf("{");
-  if (start < 0) return null;
-
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < candidate.length; i++) {
-    const ch = candidate[i]!;
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === "{") {
-      depth++;
-    } else if (ch === "}") {
-      depth--;
-      if (depth === 0) {
-        try {
-          return JSON.parse(candidate.slice(start, i + 1)) as Record<string, unknown>;
-        } catch {
-          break;
-        }
-      }
-    }
+  // 优先从首个 ```json / ``` 开围栏之后扫描（不做非贪婪 ``` 截断，避免被内部 prompt 的代码块截断）
+  const openFence = /```(?:json)?\s*/i.exec(str);
+  if (openFence) {
+    const fromFence = scanBalancedJsonFrom(str, openFence.index + openFence[0].length);
+    if (fromFence) return fromFence;
   }
 
-  const lastEnd = candidate.lastIndexOf("}");
-  if (lastEnd <= start) return null;
-  try {
-    return JSON.parse(candidate.slice(start, lastEnd + 1)) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+  return scanBalancedJsonFrom(str, 0);
 }
 
 export interface OrgBoundaryAuditItem {
@@ -883,29 +1060,42 @@ export function auditVariantBoundaries(
     };
   }
 
-  // 1. 审阅/合规/风控岗越权检查（不应开 host 终端或 always 全自动）
+  // 1. 审阅/合规/风控岗越权检查 & 主控 Always 信任对齐
   for (const m of active) {
-    const isRev = AUDIT_REVIEWER_RE.test(`${m.name} ${m.role}`) && !/qa|自动化测试|测试工程/i.test(`${m.name} ${m.role}`);
-    if (isRev && (m.boundary.computer !== "off" || m.boundary.consentMode === "always")) {
+    const isRev = isPureReviewerRole(m.name, m.role);
+    if (
+      isRev &&
+      (m.boundary.readOnlyBoundary === false || m.boundary.computer !== "off" || m.boundary.consentMode === "always")
+    ) {
       score -= 18;
       items.push({
         id: `overpriv-rev-${m.id}`,
         level: "risk",
         title: `独立审阅/合规岗「${m.name}」权限过宽`,
-        detail: `建议设为只读隔离（computer=off）与每次询问（ask），防止审阅岗直接改写业务文件。`,
+        detail: `建议设为物理只读隔离（readOnlyBoundary=true, computer=off）与每次询问（ask），防止审阅岗改写业务源码。`,
         memberId: m.id,
         fixable: "tighten_overpriv",
       });
     } else if (m.boundary.consentMode === "always") {
-      score -= 10;
-      items.push({
-        id: `always-mode-${m.id}`,
-        level: "warn",
-        title: `岗位「${m.name}」开启了全自动信任 (always)`,
-        detail: "建议改为「安全自动 (auto)」或「每次询问 (ask)」以保留关键写入审批防线。",
-        memberId: m.id,
-        fixable: "tighten_overpriv",
-      });
+      if (m.isMaster) {
+        items.push({
+          id: `master-always-${m.id}`,
+          level: "ok",
+          title: `总主控「${m.name}」已启用全自动信任协同`,
+          detail: "主控会话与主持群聊内委派的子执行岗可免弹窗顺畅推进；独立只读审阅岗仍受物理边界隔离保护。",
+          memberId: m.id,
+        });
+      } else {
+        score -= 10;
+        items.push({
+          id: `always-mode-${m.id}`,
+          level: "warn",
+          title: `子岗位「${m.name}」单独开启了全自动信任 (always)`,
+          detail: "子执行岗通常只需「安全自动 (auto)」（主控 Always 委派时会自动继承免弹窗），可收紧以保留独立直聊防线。",
+          memberId: m.id,
+          fixable: "tighten_overpriv",
+        });
+      }
     }
   }
 
@@ -1005,23 +1195,28 @@ export function hardenVariantBoundaries(variant: OrgBlueprintVariant): {
   const fixes: string[] = [];
   next.members = next.members.map((m) => {
     if (!m.enabled) return m;
-    const isRev = AUDIT_REVIEWER_RE.test(`${m.name} ${m.role}`) && !/qa|自动化测试|测试工程/i.test(`${m.name} ${m.role}`);
+    const isRev = isPureReviewerRole(m.name, m.role);
+    const nextReadOnly = isRev ? true : m.boundary.readOnlyBoundary;
     const nextComputer: OrgComputerMode = isRev ? "off" : m.boundary.computer;
     const nextConsent: OrgConsentMode = isRev
       ? "ask"
-      : m.boundary.consentMode === "always"
+      : m.boundary.consentMode === "always" && !m.isMaster
         ? "auto"
         : m.boundary.consentMode;
     const nextDisabledMcps = uniqueStrings([
       ...m.boundary.disabledMcpServers,
-      ...(nextComputer === "off" ? ["computer"] : []),
+      ...(nextComputer === "off" || nextReadOnly ? ["computer"] : []),
     ]);
 
-    if (nextComputer !== m.boundary.computer || nextConsent !== m.boundary.consentMode) {
+    if (
+      nextReadOnly !== m.boundary.readOnlyBoundary ||
+      nextComputer !== m.boundary.computer ||
+      nextConsent !== m.boundary.consentMode
+    ) {
       fixes.push(
         isRev
-          ? `已收紧审阅/合规岗「${m.name}」为只读隔离 (computer=off) 与每次询问 (ask)`
-          : `已将「${m.name}」审批模式从全自动放行收紧为安全自动 (auto)`,
+          ? `已收紧审阅/合规岗「${m.name}」为物理只读隔离与每次询问 (ask)`
+          : `已将子岗位「${m.name}」审批模式从全自动放行收紧为安全自动 (auto)`,
       );
     }
     const addedForbid = m.boundary.forbidden.length === 0;
@@ -1034,6 +1229,7 @@ export function hardenVariantBoundaries(variant: OrgBlueprintVariant): {
       ...m,
       boundary: {
         ...m.boundary,
+        readOnlyBoundary: nextReadOnly,
         computer: nextComputer,
         consentMode: nextConsent,
         disabledMcpServers: nextDisabledMcps,
@@ -1051,19 +1247,21 @@ export function hardenVariantBoundaries(variant: OrgBlueprintVariant): {
   return { variant: next, fixes };
 }
 
-/** 从一段现有 systemPrompt 中反解结构化护栏段落（便于载入现有工作台组织后继续可视化编辑） */
-function extractPromptSections(prompt?: string): {
+/** 从一段现有 systemPrompt 中无损反解结构化护栏段落（幂等剥离自动生成身份头 + 还原上下游交接契约 handoffTo） */
+export function extractPromptSections(prompt?: string): {
   basePrompt: string;
   responsibilities: string[];
   forbidden: string[];
   humanGates: string[];
+  handoffTo: string[];
 } {
   const raw = String(prompt || "").trim();
-  if (!raw) return { basePrompt: "", responsibilities: [], forbidden: [], humanGates: [] };
+  if (!raw) return { basePrompt: "", responsibilities: [], forbidden: [], humanGates: [], handoffTo: [] };
 
   const respMatch = raw.match(/【核心职责边界】([\s\S]*?)(?=\n【|$)/);
   const forbidMatch = raw.match(/【严禁越界红线】([\s\S]*?)(?=\n【|$)/);
   const gateMatch = raw.match(/【人工拍板与审批门禁】([\s\S]*?)(?=\n【|$)/);
+  const handoffBlockMatch = raw.match(/【跨岗协作与交接契约】([\s\S]*?)(?=\n【|$)/);
 
   const parseBullets = (block?: string) =>
     (block || "")
@@ -1072,17 +1270,33 @@ function extractPromptSections(prompt?: string): {
       .filter(Boolean)
       .slice(0, 8);
 
-  const baseCut = raw.split(/\n【(?:核心职责边界|严禁越界红线|人工拍板与审批门禁|跨岗协作与交接契约)】/)[0]?.trim() || raw;
+  let handoffTo: string[] = [];
+  if (handoffBlockMatch?.[1]) {
+    const lineMatch = handoffBlockMatch[1].match(/上下游标准交接对象：\s*([^\n（(]+)/);
+    if (lineMatch?.[1]) {
+      handoffTo = uniqueStrings(
+        lineMatch[1]
+          .split(/[、,，/]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        8,
+      );
+    }
+  }
+
+  const rawHead = raw.split(/\n【(?:核心职责边界|严禁越界红线|人工拍板与审批门禁|跨岗协作与交接契约|强制安全边界补充)】/)[0]?.trim() || "";
+  const baseCut = stripCompiledPromptHeader(rawHead);
   return {
     basePrompt: baseCut.slice(0, 1200),
     responsibilities: parseBullets(respMatch?.[1]),
     forbidden: parseBullets(forbidMatch?.[1]),
     humanGates: parseBullets(gateMatch?.[1]),
+    handoffTo,
   };
 }
 
 /**
- * 将当前工作台已有的部门、智能体、群聊与例行任务装入 OrgBlueprintVariant，
+ * 将当前工作台已有的部门（含持久化使命/边界/配色）、智能体、群聊、例行任务与事件流水线无损装入 OrgBlueprintVariant，
  * 让用户可以直接在架构师中可视化体检边界，或让 AI 增量重组优化现有组织！
  */
 export function buildVariantFromExistingWorkspace(input: {
@@ -1092,6 +1306,7 @@ export function buildVariantFromExistingWorkspace(input: {
     role: string;
     persona: string;
     section?: string;
+    hidden?: boolean;
     systemPrompt?: string;
     isMaster?: boolean;
     chiefOfStaff?: boolean;
@@ -1100,6 +1315,7 @@ export function buildVariantFromExistingWorkspace(input: {
     model?: string;
     reasoning?: OrgReasoningMode;
     computer?: OrgComputerMode;
+    readOnlyBoundary?: boolean;
     agentCli?: string;
     agentCwd?: string;
     disabledSkills?: string[];
@@ -1108,25 +1324,79 @@ export function buildVariantFromExistingWorkspace(input: {
     consentMode?: OrgConsentMode;
     allowBrowser?: boolean;
   }>;
+  departments?: Array<{
+    name: string;
+    mission?: string;
+    boundaryNote?: string;
+    color?: string;
+  }>;
   groups?: Array<{ id: string; name: string; members: string[]; settings?: { goal?: string; maxTurns?: number } }>;
   routines?: Array<{ id: string; name: string; botId: string; cron?: string; prompt?: string; enabled?: boolean }>;
+  pipelines?: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    enabled?: boolean;
+    trigger: {
+      kind: string;
+      cron?: string;
+      watchPath?: string;
+      extensions?: string;
+      debounceMs?: number;
+    };
+    steps: Array<{ id?: string; title: string; botId: string; promptTemplate: string }>;
+    createIssueOnFinish?: boolean;
+  }>;
 }): OrgBlueprintVariant {
-  const botById = new Map(input.bots.map((b) => [b.id, b]));
+  const visibleBots = input.bots.filter((b) => !b.hidden);
+  const botById = new Map(visibleBots.map((b) => [b.id, b]));
   const deptMap = new Map<string, OrgDepartmentSpec>();
+  const savedDeptByName = new Map(
+    (input.departments ?? [])
+      .filter((d) => String(d?.name || "").trim())
+      .map((d) => [d.name.trim(), d]),
+  );
 
-  const members: OrgMemberDraft[] = input.bots.map((b, idx) => {
-    const sec = (b.section || "").trim() || (b.isMaster ? "指挥中枢" : "未分组协作池");
+  // 先挂载已持久化的一等公民部门（含暂时无人的空部门壳）
+  for (const [secName, meta] of savedDeptByName.entries()) {
+    deptMap.set(secName, {
+      id: slugifyId("dept", secName, deptMap.size + 1),
+      name: secName,
+      mission: meta.mission?.trim() || `承担「${secName}」专业职能与协同履约`,
+      boundaryNote: meta.boundaryNote?.trim() || "遵循岗位最小权限与跨部门交接门禁",
+      color: meta.color?.trim() || DEPT_PALETTE[deptMap.size % DEPT_PALETTE.length]!,
+    });
+  }
+
+  const members: OrgMemberDraft[] = visibleBots.map((b) => {
+    const rawSec = (b.section || "").trim();
+    const unassignedSection = rawSec.length === 0;
+    const sec = rawSec || UNASSIGNED_SECTION_PLACEHOLDER;
     if (!deptMap.has(sec)) {
+      const savedMeta = savedDeptByName.get(sec);
       deptMap.set(sec, {
         id: slugifyId("dept", sec, deptMap.size + 1),
         name: sec,
-        mission: `当前工作台已有部门「${sec}」`,
-        boundaryNote: "已从现有工作台载入，可直接可视化编辑边界或让 AI 重组优化",
-        color: DEPT_PALETTE[deptMap.size % DEPT_PALETTE.length]!,
+        mission:
+          savedMeta?.mission?.trim() ||
+          (unassignedSection ? "当前尚未归入特定部门的独立智能体（保持原未分组态或拖拽分配部门）" : `当前工作台已有部门「${sec}」`),
+        boundaryNote:
+          savedMeta?.boundaryNote?.trim() ||
+          (unassignedSection ? "未手动改部门前，落盘将保持原未分组状态，不污染现网部门字段" : "已从现有工作台载入，可直接可视化编辑边界或让 AI 重组优化"),
+        color: savedMeta?.color?.trim() || (unassignedSection ? "#64748b" : DEPT_PALETTE[deptMap.size % DEPT_PALETTE.length]!),
       });
     }
     const parsedPrompt = extractPromptSections(b.systemPrompt);
-    const computer: OrgComputerMode = b.computer || "off";
+    const computer: OrgComputerMode =
+      b.computer === "host" || b.computer === "desktop-local" || b.computer === "desktop-cloud"
+        ? b.computer
+        : "off";
+    const inferredPureRev = isPureReviewerRole(b.name, b.role);
+    const readOnlyBoundary =
+      typeof b.readOnlyBoundary === "boolean"
+        ? b.readOnlyBoundary
+        : computer === "off" && inferredPureRev;
+
     return {
       id: `live-${b.id}`,
       enabled: true,
@@ -1134,13 +1404,14 @@ export function buildVariantFromExistingWorkspace(input: {
       role: b.role || "通用助手",
       persona: b.persona || "专业可靠",
       section: sec,
+      unassignedSection,
       isMaster: Boolean(b.isMaster),
       chiefOfStaff: Boolean(b.chiefOfStaff),
       managedSections: b.managedSections ? [...b.managedSections] : undefined,
       providerId: b.providerId,
       modelHint: b.model,
       reasoning: b.reasoning || "auto",
-      basePrompt: parsedPrompt.basePrompt || `在「${sec}」履行「${b.role || b.name}」职责。`,
+      basePrompt: parsedPrompt.basePrompt || `围绕当前工作职责履行「${b.role || b.name}」专业任务。`,
       matchedExistingBotId: b.id,
       matchedExistingBotName: b.name,
       matchedReason: "exact_name",
@@ -1152,8 +1423,9 @@ export function buildVariantFromExistingWorkspace(input: {
             : [`负责「${b.role || b.name}」专业任务与交付`],
         forbidden: parsedPrompt.forbidden,
         humanGates: parsedPrompt.humanGates,
-        handoffTo: [],
+        handoffTo: parsedPrompt.handoffTo,
         consentMode: b.consentMode || "ask",
+        readOnlyBoundary,
         computer,
         allowBrowser: Boolean(b.allowBrowser),
         agentCli: b.agentCli,
@@ -1165,6 +1437,11 @@ export function buildVariantFromExistingWorkspace(input: {
     };
   });
 
+  const validMemberNames = new Set(members.map((m) => m.name));
+  for (const m of members) {
+    m.boundary.handoffTo = m.boundary.handoffTo.filter((n) => validMemberNames.has(n) && n !== m.name);
+  }
+
   const groups: OrgGroupDraft[] = (input.groups ?? [])
     .map((g, idx) => {
       const names = g.members.map((id) => botById.get(id)?.name).filter((n): n is string => Boolean(n));
@@ -1175,17 +1452,18 @@ export function buildVariantFromExistingWorkspace(input: {
         name: g.name,
         goal: g.settings?.goal || "协同执行与质量验收",
         memberNames: names,
-        maxTurns: g.settings?.maxTurns || 6,
+        maxTurns: Math.max(2, Math.min(30, g.settings?.maxTurns || 6)),
       };
     })
     .filter((x): x is OrgGroupDraft => Boolean(x));
 
   const routines: OrgRoutineDraft[] = (input.routines ?? [])
-    .map((r, idx) => {
+    .map((r, idx): OrgRoutineDraft | null => {
       const owner = botById.get(r.botId)?.name;
       if (!owner || !r.cron || !r.prompt) return null;
       return {
         id: `live-rtn-${r.id || idx}`,
+        ...(r.id ? { existingRoutineId: r.id } : {}),
         enabled: true,
         name: r.name,
         botName: owner,
@@ -1196,18 +1474,494 @@ export function buildVariantFromExistingWorkspace(input: {
     })
     .filter((x): x is OrgRoutineDraft => Boolean(x));
 
+  const pipelines: OrgPipelineDraft[] = (input.pipelines ?? [])
+    .map((p, idx): OrgPipelineDraft | null => {
+      const steps: OrgPipelineStepDraft[] = (p.steps ?? [])
+        .map((st, sIdx): OrgPipelineStepDraft | null => {
+          const owner = botById.get(st.botId)?.name ?? members[0]?.name;
+          if (!owner || !st.title || !st.promptTemplate) return null;
+          return {
+            id: st.id || `st-${sIdx + 1}`,
+            title: st.title,
+            botName: owner,
+            promptTemplate: st.promptTemplate,
+          };
+        })
+        .filter((x): x is OrgPipelineStepDraft => Boolean(x));
+      if (!p.name || steps.length === 0) return null;
+      const tk = p.trigger?.kind === "fs_watch" ? "folder_watch" : p.trigger?.kind;
+      const kind: OrgPipelineTriggerDraft["kind"] =
+        tk === "folder_watch" || tk === "git_change" || tk === "webhook_inbound" || tk === "schedule"
+          ? tk
+          : "manual";
+      return {
+        id: `live-pipe-${p.id || idx}`,
+        existingPipelineId: p.id || undefined,
+        enabled: true,
+        name: p.name,
+        description: p.description || "现网事件驱动自动化流水线",
+        trigger: {
+          kind,
+          cron: p.trigger?.cron,
+          watchPath: p.trigger?.watchPath,
+          extensions: p.trigger?.extensions,
+          debounceMs: p.trigger?.debounceMs || 3000,
+        },
+        steps,
+        createIssueOnFinish: Boolean(p.createIssueOnFinish),
+        activateImmediately: Boolean(p.enabled),
+      };
+    })
+    .filter((x): x is OrgPipelineDraft => Boolean(x));
+
   return {
     id: `var-workspace-${Date.now().toString(36)}`,
     tier: "balanced",
     title: "当前工作台现有组织（可诊断与 AI 重组）",
     badge: `${deptMap.size} 部门 · ${members.length} 成员 · 现网快照`,
-    summary: "已完整载入你当前工作台的部门编制、权限档位、工具隔离与协同群；可直接体检边界或在下方让 AI 诊断重组。",
+    summary: "已完整载入你当前工作台的部门编制、权限档位、工具隔离、协同群与流水线；可直接体检边界或在下方让 AI 增量重组。",
     accent: "#2563eb",
     departments: Array.from(deptMap.values()),
     members,
     groups,
     routines,
-    pipelines: [],
+    pipelines,
     recommendedPlugins: [],
   };
+}
+
+const DESTRUCTIVE_REORG_INTENT_RE =
+  /删|移除|去掉|裁撤|裁减|精简|缩减|合并掉|只留|只保留|保留\s*\d+\s*[位人个]|双人|两人|2\s*人/i;
+
+/**
+ * 面向 10+ / 17+ 大规模智能体工作台的增量 Patch 与全量双模融合引擎：
+ * 1. 若 AI 返回 `patch`（增量操作指令）：只对指定新增/修改/停用的部门、成员、群聊、例行与流水线做原子合并，
+ *    其余未触碰的现役智能体 100% 原样保留（速度提升 3~5 倍且零丢人）；
+ * 2. 若 AI 返回传统完整 `variant`：执行标准归一化，并在用户未要求裁撤/精简成员时自动救援被长输出截断漏掉的现役成员。
+ */
+export function applyAiRefinePayload(
+  current: OrgBlueprintVariant,
+  parsed: Record<string, unknown>,
+  opts: {
+    instruction?: string;
+    env?: OrgEnvironmentContext;
+  } = {},
+): OrgBlueprintVariant | null {
+  const instruction = String(opts.instruction ?? "").trim();
+  const env = opts.env;
+  const allowMemberDrop = DESTRUCTIVE_REORG_INTENT_RE.test(instruction);
+
+  const patchObj =
+    parsed.patch && typeof parsed.patch === "object" && !Array.isArray(parsed.patch)
+      ? (parsed.patch as Record<string, unknown>)
+      : parsed.operations && typeof parsed.operations === "object" && !Array.isArray(parsed.operations)
+        ? (parsed.operations as Record<string, unknown>)
+        : null;
+
+  if (patchObj) {
+    const next = structuredClone(current);
+    if (typeof patchObj.title === "string" && patchObj.title.trim()) {
+      next.title = patchObj.title.trim().slice(0, 44);
+    }
+    if (typeof patchObj.summary === "string" && patchObj.summary.trim()) {
+      next.summary = patchObj.summary.trim().slice(0, 200);
+    }
+
+    // 1. 部门增改与重命名
+    if (Array.isArray(patchObj.upsertDepartments)) {
+      for (const rawDept of patchObj.upsertDepartments as Array<Record<string, unknown>>) {
+        if (!rawDept || typeof rawDept !== "object") continue;
+        const name = String(rawDept.name ?? "").trim().slice(0, 24);
+        if (!name) continue;
+        const targetName = String(rawDept.targetName ?? name).trim();
+        const existingIdx = next.departments.findIndex(
+          (d) => d.name.toLowerCase() === targetName.toLowerCase() || d.name.toLowerCase() === name.toLowerCase(),
+        );
+        if (existingIdx >= 0) {
+          const prevDept = next.departments[existingIdx]!;
+          const oldName = prevDept.name;
+          next.departments[existingIdx] = {
+            ...prevDept,
+            name,
+            mission: typeof rawDept.mission === "string" && rawDept.mission.trim() ? rawDept.mission.trim().slice(0, 140) : prevDept.mission,
+            boundaryNote:
+              typeof rawDept.boundaryNote === "string" && rawDept.boundaryNote.trim()
+                ? rawDept.boundaryNote.trim().slice(0, 140)
+                : prevDept.boundaryNote,
+            color: typeof rawDept.color === "string" && rawDept.color.trim() ? rawDept.color.trim() : prevDept.color,
+          };
+          if (oldName !== name) {
+            next.members = next.members.map((m) => ({
+              ...m,
+              section: m.section === oldName ? name : m.section,
+              unassignedSection: m.section === oldName ? false : m.unassignedSection,
+              managedSections: m.managedSections?.map((s) => (s === oldName ? name : s)),
+            }));
+          }
+        } else {
+          next.departments.push({
+            id: slugifyId("dept", name, next.departments.length + 1),
+            name,
+            mission: String(rawDept.mission ?? `承担「${name}」专业职能履约`).trim().slice(0, 140),
+            boundaryNote: String(rawDept.boundaryNote ?? "遵循最小权限与跨部门交接门禁").trim().slice(0, 140),
+            color:
+              typeof rawDept.color === "string" && rawDept.color.trim()
+                ? rawDept.color.trim()
+                : DEPT_PALETTE[next.departments.length % DEPT_PALETTE.length]!,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(patchObj.removeDepartments)) {
+      const toRemove = new Set(
+        (patchObj.removeDepartments as unknown[]).map((x) => String(x || "").trim()).filter(Boolean),
+      );
+      if (toRemove.size > 0 && next.departments.length > toRemove.size) {
+        next.departments = next.departments.filter((d) => !toRemove.has(d.name));
+        const fallback = next.departments[0]?.name || "核心协作部";
+        next.members = next.members.map((m) => ({
+          ...m,
+          section: toRemove.has(m.section) ? fallback : m.section,
+          managedSections: m.managedSections?.filter((s) => !toRemove.has(s)),
+        }));
+      }
+    }
+
+    // 2. 批量边界收紧快捷指令（如“全员改为每次询问”）
+    if (patchObj.globalBoundaryOverride && typeof patchObj.globalBoundaryOverride === "object") {
+      const g = patchObj.globalBoundaryOverride as Record<string, unknown>;
+      next.members = next.members.map((m) => {
+        if (!m.enabled) return m;
+        const isRev = isPureReviewerRole(m.name, m.role);
+        const nb = { ...m.boundary };
+        if (g.consentMode === "ask" || g.consentMode === "auto" || g.consentMode === "always") {
+          nb.consentMode = isRev && g.consentMode === "always" ? "ask" : g.consentMode;
+        }
+        if (typeof g.readOnlyBoundary === "boolean") {
+          nb.readOnlyBoundary = isRev ? true : g.readOnlyBoundary;
+        }
+        if (g.computer === "off" || g.computer === "host") {
+          nb.computer = isRev || nb.readOnlyBoundary ? "off" : g.computer;
+        }
+        if (typeof g.allowBrowser === "boolean") {
+          nb.allowBrowser = g.allowBrowser;
+        }
+        if (Array.isArray(g.appendForbidden)) {
+          nb.forbidden = uniqueStrings([...nb.forbidden, ...g.appendForbidden.map((x) => String(x))], 8);
+        }
+        if (Array.isArray(g.appendHumanGates)) {
+          nb.humanGates = uniqueStrings([...nb.humanGates, ...g.appendHumanGates.map((x) => String(x))], 8);
+        }
+        return { ...m, boundary: nb };
+      });
+    }
+
+    // 3. 成员停用 / 移除
+    if (Array.isArray(patchObj.disableMembers)) {
+      const dis = new Set((patchObj.disableMembers as unknown[]).map((x) => String(x || "").trim().toLowerCase()));
+      next.members = next.members.map((m) => (dis.has(m.name.toLowerCase()) ? { ...m, enabled: false } : m));
+    }
+    if (Array.isArray(patchObj.removeMembers)) {
+      const rem = new Set((patchObj.removeMembers as unknown[]).map((x) => String(x || "").trim().toLowerCase()));
+      const remaining = next.members.filter((m) => !rem.has(m.name.toLowerCase()));
+      if (remaining.length > 0) {
+        next.members = remaining;
+      }
+    }
+
+    // 4. 成员增量新增或局部修改（精准保留原 ID / providerId / mergeStrategy / 未修改字段）
+    if (Array.isArray(patchObj.upsertMembers)) {
+      for (const rm of patchObj.upsertMembers as Array<Record<string, unknown>>) {
+        if (!rm || typeof rm !== "object") continue;
+        const targetKey = String(rm.targetName ?? rm.name ?? "").trim().toLowerCase();
+        const existingIdx = targetKey
+          ? next.members.findIndex((m) => m.name.trim().toLowerCase() === targetKey || m.id.toLowerCase() === targetKey)
+          : -1;
+
+        if (existingIdx >= 0) {
+          const prev = next.members[existingIdx]!;
+          const oldName = prev.name;
+          const nextName = typeof rm.name === "string" && rm.name.trim() ? rm.name.trim().slice(0, 28) : prev.name;
+          const nextRole = typeof rm.role === "string" && rm.role.trim() ? rm.role.trim().slice(0, 36) : prev.role;
+          const nextSec =
+            typeof rm.section === "string" && rm.section.trim() ? rm.section.trim().slice(0, 24) : prev.section;
+          const rb = (rm.boundary && typeof rm.boundary === "object" ? rm.boundary : {}) as Record<string, unknown>;
+          const nb: OrgRoleBoundarySpec = {
+            ...prev.boundary,
+            ...(Array.isArray(rb.responsibilities)
+              ? { responsibilities: uniqueStrings(rb.responsibilities.map((x) => String(x)), 8) }
+              : {}),
+            ...(Array.isArray(rb.forbidden)
+              ? { forbidden: uniqueStrings(rb.forbidden.map((x) => String(x)), 8) }
+              : {}),
+            ...(Array.isArray(rb.humanGates)
+              ? { humanGates: uniqueStrings(rb.humanGates.map((x) => String(x)), 8) }
+              : {}),
+            ...(Array.isArray(rb.handoffTo)
+              ? { handoffTo: uniqueStrings(rb.handoffTo.map((x) => String(x)), 8) }
+              : {}),
+            ...(rb.consentMode === "ask" || rb.consentMode === "auto" || rb.consentMode === "always"
+              ? { consentMode: env?.strictIsolation ? "ask" : rb.consentMode }
+              : {}),
+            ...(typeof rb.readOnlyBoundary === "boolean" ? { readOnlyBoundary: rb.readOnlyBoundary } : {}),
+            ...(rb.computer === "off" ||
+            rb.computer === "host" ||
+            rb.computer === "desktop-local" ||
+            rb.computer === "desktop-cloud"
+              ? { computer: rb.computer }
+              : {}),
+            ...(typeof rb.allowBrowser === "boolean" ? { allowBrowser: rb.allowBrowser } : {}),
+            ...(rb.agentCli !== undefined
+              ? { agentCli: rb.agentCli ? String(rb.agentCli).trim() : undefined }
+              : {}),
+            ...(rb.agentCwd !== undefined
+              ? { agentCwd: rb.agentCwd ? String(rb.agentCwd).trim() : undefined }
+              : {}),
+            ...(Array.isArray(rb.disabledSkills)
+              ? { disabledSkills: uniqueStrings(rb.disabledSkills.map((x) => String(x))) }
+              : {}),
+            ...(Array.isArray(rb.disabledPlugins)
+              ? { disabledPlugins: uniqueStrings(rb.disabledPlugins.map((x) => String(x))) }
+              : {}),
+            ...(Array.isArray(rb.disabledMcpServers)
+              ? { disabledMcpServers: uniqueStrings(rb.disabledMcpServers.map((x) => String(x))) }
+              : {}),
+          };
+
+          const nextIsMaster = typeof rm.isMaster === "boolean" ? rm.isMaster : prev.isMaster;
+          if (nextIsMaster) {
+            next.members = next.members.map((m, i) => (i === existingIdx ? m : { ...m, isMaster: false }));
+          }
+
+          next.members[existingIdx] = {
+            ...prev,
+            name: nextName,
+            role: nextRole,
+            persona:
+              typeof rm.persona === "string" && rm.persona.trim() ? rm.persona.trim().slice(0, 80) : prev.persona,
+            section: nextSec,
+            unassignedSection: nextSec !== prev.section ? false : prev.unassignedSection,
+            enabled: typeof rm.enabled === "boolean" ? rm.enabled : prev.enabled,
+            isMaster: nextIsMaster,
+            chiefOfStaff: typeof rm.chiefOfStaff === "boolean" ? rm.chiefOfStaff : prev.chiefOfStaff,
+            managedSections: Array.isArray(rm.managedSections)
+              ? uniqueStrings(rm.managedSections.map((x) => String(x)))
+              : prev.managedSections,
+            modelHint: typeof rm.modelHint === "string" ? rm.modelHint.trim() || undefined : prev.modelHint,
+            reasoning:
+              rm.reasoning === "auto" || rm.reasoning === "always" || rm.reasoning === "off"
+                ? rm.reasoning
+                : prev.reasoning,
+            basePrompt:
+              typeof rm.basePrompt === "string" && rm.basePrompt.trim()
+                ? stripCompiledPromptHeader(rm.basePrompt).slice(0, 1400)
+                : prev.basePrompt,
+            boundary: nb,
+          };
+
+          if (oldName !== nextName) {
+            next.members = next.members.map((m) => ({
+              ...m,
+              boundary: {
+                ...m.boundary,
+                handoffTo: m.boundary.handoffTo.map((n) => (n === oldName ? nextName : n)),
+              },
+            }));
+            next.groups = next.groups.map((g) => ({
+              ...g,
+              memberNames: g.memberNames.map((n) => (n === oldName ? nextName : n)),
+            }));
+            next.routines = next.routines.map((r) => (r.botName === oldName ? { ...r, botName: nextName } : r));
+            next.pipelines = next.pipelines.map((p) => ({
+              ...p,
+              steps: p.steps.map((st) => (st.botName === oldName ? { ...st, botName: nextName } : st)),
+            }));
+          }
+        } else {
+          // 新增成员：借用 normalizeAiVariant 单成员归一化保证最小权限护栏一致
+          const single = normalizeAiVariant(
+            { tier: next.tier, title: next.title, members: [rm] },
+            { defaultTier: next.tier, env },
+          );
+          const added = single?.members[0];
+          if (added) {
+            let uniqueName = added.name;
+            let suffix = 2;
+            while (next.members.some((m) => m.name.toLowerCase() === uniqueName.toLowerCase())) {
+              uniqueName = `${added.name} ${suffix++}`;
+            }
+            next.members.push({
+              ...added,
+              id: slugifyId("mem", uniqueName, next.members.length + 1),
+              name: uniqueName,
+            });
+          }
+        }
+      }
+    }
+
+    // 自动补齐新成员引用的未知部门
+    for (const m of next.members) {
+      if (!next.departments.some((d) => d.name === m.section)) {
+        next.departments.push({
+          id: slugifyId("dept", m.section, next.departments.length + 1),
+          name: m.section,
+          mission: `承担「${m.section}」核心职能与跨岗协同`,
+          boundaryNote: "严格遵守岗位红线禁区与人工拍板门禁",
+          color: DEPT_PALETTE[next.departments.length % DEPT_PALETTE.length]!,
+        });
+      }
+    }
+
+    const activeNames = new Set(next.members.map((m) => m.name));
+
+    // 5. 群聊 / 例行 / 流水线增量合并
+    if (patchObj.clearGroups === true) next.groups = [];
+    if (Array.isArray(patchObj.removeGroups)) {
+      const rg = new Set((patchObj.removeGroups as unknown[]).map((x) => String(x || "").trim().toLowerCase()));
+      next.groups = next.groups.filter((g) => !rg.has(g.name.toLowerCase()));
+    }
+    if (Array.isArray(patchObj.upsertGroups)) {
+      for (const rawG of patchObj.upsertGroups as Array<Record<string, unknown>>) {
+        const gName = String(rawG?.name ?? "").trim().slice(0, 36);
+        const mNames = Array.isArray(rawG?.memberNames)
+          ? uniqueStrings(rawG.memberNames.map((x) => String(x))).filter((n) => activeNames.has(n))
+          : [];
+        if (!gName || mNames.length < 2) continue;
+        const gIdx = next.groups.findIndex((g) => g.name.toLowerCase() === gName.toLowerCase());
+        const item: OrgGroupDraft = {
+          id: gIdx >= 0 ? next.groups[gIdx]!.id : slugifyId("grp", gName, next.groups.length + 1),
+          enabled: rawG.enabled !== false,
+          name: gName,
+          goal: String(rawG.goal ?? "跨岗接力协同与质量把关").trim().slice(0, 160),
+          memberNames: mNames,
+          maxTurns: Math.max(2, Math.min(30, Number(rawG.maxTurns ?? 6) || 6)),
+        };
+        if (gIdx >= 0) next.groups[gIdx] = item;
+        else next.groups.push(item);
+      }
+    }
+
+    if (patchObj.clearRoutines === true) next.routines = [];
+    if (Array.isArray(patchObj.removeRoutines)) {
+      const rr = new Set((patchObj.removeRoutines as unknown[]).map((x) => String(x || "").trim().toLowerCase()));
+      next.routines = next.routines.filter((r) => !rr.has(r.name.toLowerCase()));
+    }
+    if (Array.isArray(patchObj.upsertRoutines)) {
+      for (const rawR of patchObj.upsertRoutines as Array<Record<string, unknown>>) {
+        const rName = String(rawR?.name ?? "").trim().slice(0, 44);
+        const botName = String(rawR?.botName ?? next.members[0]?.name ?? "").trim();
+        const prompt = String(rawR?.prompt ?? "").trim().slice(0, 400);
+        if (!rName || !prompt || !activeNames.has(botName)) continue;
+        const rIdx = next.routines.findIndex((r) => r.name.toLowerCase() === rName.toLowerCase());
+        const item: OrgRoutineDraft = {
+          id: rIdx >= 0 ? next.routines[rIdx]!.id : slugifyId("rtn", rName, next.routines.length + 1),
+          existingRoutineId: rIdx >= 0 ? next.routines[rIdx]!.existingRoutineId : undefined,
+          enabled: rawR.enabled !== false,
+          name: rName,
+          botName,
+          cron: String(rawR.cron ?? "0 9 * * 1-5").trim(),
+          prompt,
+          activateImmediately: false,
+        };
+        if (rIdx >= 0) next.routines[rIdx] = item;
+        else next.routines.push(item);
+      }
+    }
+
+    if (patchObj.clearPipelines === true) next.pipelines = [];
+    if (Array.isArray(patchObj.removePipelines)) {
+      const rp = new Set((patchObj.removePipelines as unknown[]).map((x) => String(x || "").trim().toLowerCase()));
+      next.pipelines = next.pipelines.filter((p) => !rp.has(p.name.toLowerCase()));
+    }
+    if (Array.isArray(patchObj.upsertPipelines)) {
+      const singlePipeVar = normalizeAiVariant(
+        {
+          tier: next.tier,
+          title: next.title,
+          members: next.members,
+          pipelines: patchObj.upsertPipelines,
+        },
+        { defaultTier: next.tier, env },
+      );
+      for (const pipe of singlePipeVar?.pipelines ?? []) {
+        const pIdx = next.pipelines.findIndex((p) => p.name.toLowerCase() === pipe.name.toLowerCase());
+        if (pIdx >= 0) {
+          next.pipelines[pIdx] = {
+            ...pipe,
+            id: next.pipelines[pIdx]!.id,
+            existingPipelineId: next.pipelines[pIdx]!.existingPipelineId,
+          };
+        } else {
+          next.pipelines.push(pipe);
+        }
+      }
+    }
+
+    if (Array.isArray(patchObj.recommendedPlugins)) {
+      next.recommendedPlugins = uniqueStrings(
+        (patchObj.recommendedPlugins as unknown[]).map((x) => String(x)).filter((x) => x.startsWith("@harness/")),
+        6,
+      );
+    }
+
+    next.badge = `${next.departments.length} 部门 · ${next.members.filter((m) => m.enabled).length} 成员`;
+    return next.members.length > 0 ? next : null;
+  }
+
+  // 兼容完整 variant 返回模式（带大团队现役成员防截断丢失保护）
+  if (!parsed.variant || typeof parsed.variant !== "object") return null;
+  const normalized = normalizeAiVariant(parsed.variant as Record<string, unknown>, {
+    defaultTier: current.tier,
+    previousVariant: current,
+    env,
+    preserveUserChoices: true,
+  });
+  if (!normalized) return null;
+
+  const prevByName = new Map(current.members.map((m) => [m.name.toLowerCase(), m]));
+  normalized.members = normalized.members.map((m) => {
+    const prev = prevByName.get(m.name.toLowerCase());
+    if (!prev) return m;
+    return {
+      ...m,
+      id: prev.id,
+      providerId: prev.providerId,
+      mergeStrategy: prev.mergeStrategy,
+      unassignedSection: m.section === prev.section ? prev.unassignedSection : false,
+    };
+  });
+
+  // 防丢人护栏：当用户指令并未要求删除/精简成员时，自动补回模型因长 JSON 输出漏吐的现役成员
+  if (!allowMemberDrop && current.members.length > normalized.members.length) {
+    const presentNames = new Set(normalized.members.map((m) => m.name.toLowerCase()));
+    const presentExistingIds = new Set(
+      normalized.members.map((m) => m.matchedExistingBotId).filter((x): x is string => Boolean(x)),
+    );
+    for (const prev of current.members) {
+      const alreadyByName = presentNames.has(prev.name.toLowerCase());
+      const alreadyById = prev.matchedExistingBotId ? presentExistingIds.has(prev.matchedExistingBotId) : false;
+      if (!alreadyByName && !alreadyById) {
+        normalized.members.push(structuredClone(prev));
+        if (!normalized.departments.some((d) => d.name === prev.section)) {
+          const origDept = current.departments.find((d) => d.name === prev.section);
+          normalized.departments.push(
+            origDept
+              ? structuredClone(origDept)
+              : {
+                  id: slugifyId("dept", prev.section, normalized.departments.length + 1),
+                  name: prev.section,
+                  mission: `承担「${prev.section}」核心职能`,
+                  boundaryNote: "保持现有岗位边界",
+                  color: DEPT_PALETTE[normalized.departments.length % DEPT_PALETTE.length]!,
+                },
+          );
+        }
+      }
+    }
+    normalized.badge = `${normalized.departments.length} 部门 · ${normalized.members.filter((m) => m.enabled).length} 成员`;
+  }
+
+  return normalized;
 }

@@ -1,4 +1,4 @@
-import { contentText, type Bot, type ChatMessage, type ContentBlock, type PetState, type Provider, type SearchHit, type Session, type ThreadFolder } from "./types";
+import { contentText, type Bot, type ChatMessage, type ContentBlock, type DepartmentRecord, type OrgDeploymentSnapshot, type PetState, type Provider, type SearchHit, type Session, type ThreadFolder } from "./types";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, chmodSync, rmSync, openSync, readSync, statSync, closeSync } from "node:fs";
 import { appendLinesSafe, parseJsonl, readJsonSafe, writeFileAtomic, writeJsonAtomic } from "./atomic-fs";
@@ -67,6 +67,8 @@ export class Store {
   private messageCache = new Map<string, ChatMessage[]>();
   private pets: Record<string, PetState> = {};
   private threadFolders: Record<string, ThreadFolder> = {};
+  private departments: Record<string, DepartmentRecord> = {};
+  private orgSnapshots: OrgDeploymentSnapshot[] = [];
   private nextMsgId = 1;
   private keyCipher: KeyCipher | null = null;
   /** 解不开的密文原样保留，避免一次写盘就把 key 弄丢 */
@@ -81,6 +83,9 @@ export class Store {
     this.sessions = this.load("sessions.json", {});
     this.pets = this.load("pets.json", {});
     this.threadFolders = this.load("thread-folders.json", {});
+    this.departments = this.load("departments.json", {});
+    const rawSnaps = this.load<OrgDeploymentSnapshot[]>("org-snapshots.json", []);
+    this.orgSnapshots = Array.isArray(rawSnaps) ? rawSnaps : [];
     this.ensureConfig();
     // G1：旧格式升级到 jsonl（幂等：仅当 messages.json 存在且 sessions/ 为空）
     this.migrateMessagesToJsonl();
@@ -681,6 +686,115 @@ export class Store {
   deletePet(botId: string) {
     delete this.pets[botId];
     this.persist("pets.json", this.pets);
+  }
+
+  // ---- 一等公民部门（Departments） ----
+  listDepartments(): DepartmentRecord[] {
+    return Object.values(this.departments).sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+  }
+
+  getDepartment(name: string): DepartmentRecord | undefined {
+    const key = String(name || "").trim();
+    return key ? this.departments[key] : undefined;
+  }
+
+  upsertDepartment(
+    input: Omit<DepartmentRecord, "updatedAt"> & { updatedAt?: number },
+  ): DepartmentRecord | null {
+    const name = String(input.name || "").trim();
+    if (!name) return null;
+    const prev = this.departments[name];
+    const next: DepartmentRecord = {
+      name,
+      mission: input.mission !== undefined ? (input.mission?.trim() || undefined) : prev?.mission,
+      boundaryNote:
+        input.boundaryNote !== undefined ? (input.boundaryNote?.trim() || undefined) : prev?.boundaryNote,
+      color: input.color !== undefined ? (input.color?.trim() || undefined) : prev?.color,
+      defaultCwd: input.defaultCwd !== undefined ? (input.defaultCwd?.trim() || undefined) : prev?.defaultCwd,
+      updatedAt: input.updatedAt ?? Date.now(),
+    };
+    this.departments[name] = next;
+    this.persist("departments.json", this.departments);
+    return next;
+  }
+
+  renameDepartment(from: string, to: string): void {
+    const a = String(from || "").trim();
+    const b = String(to || "").trim();
+    if (!a || a === b) return;
+    const prev = this.departments[a];
+    if (!prev) return;
+    delete this.departments[a];
+    if (b) {
+      const target = this.departments[b];
+      this.departments[b] = {
+        ...prev,
+        ...target,
+        name: b,
+        updatedAt: Date.now(),
+      };
+    }
+    this.persist("departments.json", this.departments);
+  }
+
+  deleteDepartment(name: string): void {
+    const key = String(name || "").trim();
+    if (!key || !this.departments[key]) return;
+    delete this.departments[key];
+    this.persist("departments.json", this.departments);
+  }
+
+  replaceDepartments(list: DepartmentRecord[]): void {
+    const next: Record<string, DepartmentRecord> = {};
+    for (const item of list) {
+      const name = String(item?.name || "").trim();
+      if (!name) continue;
+      next[name] = {
+        name,
+        mission: item.mission?.trim() || undefined,
+        boundaryNote: item.boundaryNote?.trim() || undefined,
+        color: item.color?.trim() || undefined,
+        defaultCwd: item.defaultCwd?.trim() || undefined,
+        updatedAt: item.updatedAt || Date.now(),
+      };
+    }
+    this.departments = next;
+    this.persist("departments.json", this.departments);
+  }
+
+  // ---- 组织架构可逆快照（Org Deployment Snapshots） ----
+  listOrgSnapshots(): OrgDeploymentSnapshot[] {
+    return [...this.orgSnapshots].sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  getOrgSnapshot(id: string): OrgDeploymentSnapshot | undefined {
+    return this.orgSnapshots.find((s) => s.id === id);
+  }
+
+  saveOrgSnapshot(snap: OrgDeploymentSnapshot): void {
+    const rest = this.orgSnapshots.filter((s) => s.id !== snap.id);
+    this.orgSnapshots = [snap, ...rest]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 16);
+    this.persist("org-snapshots.json", this.orgSnapshots);
+  }
+
+  deleteOrgSnapshot(id: string): void {
+    const before = this.orgSnapshots.length;
+    this.orgSnapshots = this.orgSnapshots.filter((s) => s.id !== id);
+    if (this.orgSnapshots.length !== before) {
+      this.persist("org-snapshots.json", this.orgSnapshots);
+    }
+  }
+
+  /** 按给定 Bot 清单完整替换现网 Bot 集合（供组织快照一键无损回滚使用） */
+  replaceAllBots(nextBots: Bot[]): void {
+    const map: Record<string, Bot> = {};
+    for (const b of nextBots) {
+      if (b?.id) map[b.id] = { ...b };
+    }
+    this.bots = map;
+    this.persist("bots.json", this.bots);
   }
 
   close() {}

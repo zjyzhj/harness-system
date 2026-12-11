@@ -37,10 +37,12 @@ import {
   Minimize2,
 } from "lucide-react";
 import {
+  UNASSIGNED_SECTION_PLACEHOLDER,
   attachExistingBotMatches,
   auditVariantBoundaries,
   compileMemberSystemPrompt,
   hardenVariantBoundaries,
+  resolveProviderAndModelFromHint,
   type OrgArchitectResult,
   type OrgBlueprintVariant,
   type OrgBoundaryAuditReport,
@@ -136,6 +138,7 @@ function variantToCustomPlaybook(variant: OrgBlueprintVariant, scenario: string)
       chiefOfStaff: m.chiefOfStaff,
       managedSections: m.managedSections,
       modelHint: m.modelHint || m.boundary.agentCli,
+      readOnlyBoundary: m.boundary.readOnlyBoundary,
       computer: m.boundary.computer,
       reasoning: m.reasoning,
       permissionMode: m.boundary.consentMode,
@@ -595,17 +598,26 @@ function OrgBlueprintTopologySvg({
                   </text>
                 </g>
 
-                {m.boundary.computer === "host" && (
+                {m.boundary.readOnlyBoundary ? (
+                  <g transform={`translate(${nb.x + nb.w - 76}, ${nb.y + nb.h - 17})`}>
+                    <rect x={0} y={0} width={17} height={13} rx={4} fill="#f59e0b" fillOpacity={0.18} />
+                    <text x={8.5} y={9.5} textAnchor="middle" fontSize={8} fontWeight={700} fill="#f59e0b">
+                      只读
+                    </text>
+                  </g>
+                ) : m.boundary.computer !== "off" ? (
                   <g transform={`translate(${nb.x + nb.w - 76}, ${nb.y + nb.h - 17})`}>
                     <rect x={0} y={0} width={17} height={13} rx={4} fill="#10b981" fillOpacity={0.18} />
                     <text x={8.5} y={9.5} textAnchor="middle" fontSize={8} fontWeight={700} fill="#10b981">
-                      $&gt;
+                      GUI
                     </text>
                   </g>
-                )}
+                ) : null}
 
                 {m.boundary.allowBrowser && (
-                  <g transform={`translate(${nb.x + nb.w - (m.boundary.computer === "host" ? 96 : 76)}, ${nb.y + nb.h - 17})`}>
+                  <g
+                    transform={`translate(${nb.x + nb.w - (m.boundary.readOnlyBoundary || m.boundary.computer !== "off" ? 96 : 76)}, ${nb.y + nb.h - 17})`}
+                  >
                     <rect x={0} y={0} width={17} height={13} rx={4} fill="#0ea5e9" fillOpacity={0.18} />
                     <text x={8.5} y={9.5} textAnchor="middle" fontSize={8} fontWeight={700} fill="#0ea5e9">
                       🌐
@@ -619,7 +631,7 @@ function OrgBlueprintTopologySvg({
       </div>
       <div className="mt-1.5 flex items-center justify-between text-[10px] text-[var(--fg-muted)]">
         <span>点击图中任意岗位节点，立即在右侧检视并调整其职责红线、工作目录与沙箱权限</span>
-        <span>$&gt; = 本机终端挂载 · 🌐 = 专属活体浏览器</span>
+        <span>只读 = 物理只读内核沙箱 · GUI = 桌面屏幕操控 · 🌐 = 专属活体浏览器</span>
       </div>
     </div>
   );
@@ -678,6 +690,19 @@ export function ScenarioOrgArchitectModal() {
   const [renamingDeptId, setRenamingDeptId] = useState<string | null>(null);
   const [renamingDeptName, setRenamingDeptName] = useState("");
   const [showPromptPreview, setShowPromptPreview] = useState(false);
+  const [showDeployConfirm, setShowDeployConfirm] = useState(false);
+  const [showSnapshotsPanel, setShowSnapshotsPanel] = useState(false);
+  const [restoringSnapshotId, setRestoringSnapshotId] = useState<string | null>(null);
+  const [snapshots, setSnapshots] = useState<
+    Array<{
+      id: string;
+      label: string;
+      createdAt: number;
+      botCount: number;
+      departmentCount: number;
+      groupCount: number;
+    }>
+  >([]);
 
   // 防止关闭弹窗或快速重试时遗留孤儿 CLI 进程与竞态回写
   const mountedRef = useRef(true);
@@ -713,16 +738,23 @@ export function ScenarioOrgArchitectModal() {
 
   const existingSummaries = useMemo(
     () =>
-      bots.map((b) => ({
-        id: b.id,
-        name: b.name,
-        role: b.role,
-        persona: b.persona,
-        section: b.section,
-        isMaster: b.isMaster,
-      })),
+      bots
+        .filter((b) => !b.hidden)
+        .map((b) => ({
+          id: b.id,
+          name: b.name,
+          role: b.role,
+          persona: b.persona,
+          section: b.section,
+          isMaster: b.isMaster,
+        })),
     [bots],
   );
+
+  const refreshSnapshots = useCallback(async () => {
+    const list = await getBridge()?.orgArchitect?.listSnapshots?.().catch(() => []);
+    if (Array.isArray(list)) setSnapshots(list);
+  }, []);
 
   // 实时边界健康体检评分与问题清单
   const auditReport = useMemo<OrgBoundaryAuditReport | null>(
@@ -730,10 +762,12 @@ export function ScenarioOrgArchitectModal() {
     [draft, existingSummaries],
   );
 
-  // 打开时拉取本机真实环境（CLI、插件、MCP、技能）
+  // 打开时拉取本机真实环境（CLI、插件、MCP、技能）与可逆组织快照
   useEffect(() => {
     if (!open) return;
+    setShowDeployConfirm(false);
     const api = getBridge();
+    void refreshSnapshots();
     if (!api?.orgArchitect?.environment) return;
     void api.orgArchitect
       .environment()
@@ -852,8 +886,13 @@ export function ScenarioOrgArchitectModal() {
       setDraft(structuredClone(syncedVar));
       setSelectedMemberId(syncedVar.members[0]?.id ?? null);
       setHistoryStack([]);
+      setShowDeployConfirm(false);
+      const extraBits = [
+        exported.pipelineCount ? ` · ${exported.pipelineCount} 条流水线` : "",
+        exported.hiddenCount ? `（已自动跳过 ${exported.hiddenCount} 位隐藏智能体）` : "",
+      ].join("");
       setLatestChangeLog([
-        `已载入现网组织（${exported.botCount} 位成员 · ${exported.groupCount} 个协同群 · ${exported.routineCount} 条例行），可在上方体检条一键加固或下方让 AI 重组`,
+        `已无损载入现网组织（${exported.botCount} 位成员 · ${exported.departmentCount ?? syncedVar.departments.length} 个部门 · ${exported.groupCount} 个协同群 · ${exported.routineCount} 条例行${extraBits}），支持毫秒级 AI 增量 Patch 重组`,
       ]);
       if (!scenario.trim()) {
         setScenario("优化当前工作台的部门划分与角色安全边界，强化执行与审阅分权");
@@ -944,6 +983,7 @@ export function ScenarioOrgArchitectModal() {
       cur.members = cur.members.map((m) => ({
         ...m,
         section: m.section === oldName ? clean : m.section,
+        unassignedSection: m.section === oldName ? false : m.unassignedSection,
         managedSections: m.managedSections?.map((s) => (s === oldName ? clean : s)),
       }));
       return cur;
@@ -1011,6 +1051,9 @@ export function ScenarioOrgArchitectModal() {
           ...p,
           steps: p.steps.map((st) => (st.botName === oldName ? { ...st, botName: updated.name } : st)),
         }));
+      }
+      if (updated && updated.section.trim() && updated.section.trim() !== UNASSIGNED_SECTION_PLACEHOLDER) {
+        updated.unassignedSection = false;
       }
       // 若修改到了新部门名，自动补齐部门容器
       if (updated && updated.section.trim() && !cur.departments.some((d) => d.name === updated.section.trim())) {
@@ -1091,6 +1134,7 @@ export function ScenarioOrgArchitectModal() {
           humanGates: ["涉及关键决策或对外变更时请用户确认"],
           handoffTo: cur.members[0] ? [cur.members[0].name] : [],
           consentMode: "ask",
+          readOnlyBoundary: false,
           computer: "off",
           allowBrowser: false,
           agentCwd: preferredCwd.trim() || undefined,
@@ -1211,7 +1255,117 @@ export function ScenarioOrgArchitectModal() {
     });
   };
 
-  const handleDeploy = async () => {
+  const handleRestoreSnapshot = async (snap: { id: string; label: string }) => {
+    const api = getBridge();
+    if (!api?.orgArchitect?.restoreSnapshot || restoringSnapshotId) return;
+    setRestoringSnapshotId(snap.id);
+    try {
+      const res = await api.orgArchitect.restoreSnapshot(snap.id);
+      await Promise.all([refreshBots(), refreshGroups(), refreshSnapshots()]);
+      playSound("chime", soundEnabled);
+      pushToast({
+        tone: "success",
+        title: `已无损回滚至快照「${res.label}」`,
+        detail: `已恢复 ${res.restoredBots} 位成员、${res.restoredDepartments} 个部门与 ${res.restoredGroups} 个群聊`,
+      });
+      setShowSnapshotsPanel(false);
+      // 若当前正打开草案视图，自动同步刷新为回滚后的最新现网组织
+      if (draft) {
+        const exported = await api.orgArchitect.exportCurrent?.().catch(() => null);
+        if (exported?.variant && exported.botCount > 0) {
+          const latestBots = useAppStore
+            .getState()
+            .bots.filter((b) => !b.hidden)
+            .map((b) => ({
+              id: b.id,
+              name: b.name,
+              role: b.role,
+              persona: b.persona,
+              section: b.section,
+              isMaster: b.isMaster,
+            }));
+          const syncedVar = attachExistingBotMatches(exported.variant, latestBots, {
+            preserveUserChoices: true,
+          });
+          setDraft(structuredClone(syncedVar));
+          setSelectedMemberId(syncedVar.members[0]?.id ?? null);
+          setLatestChangeLog([`已回滚至快照「${res.label}」并同步刷新画布`]);
+        }
+      }
+    } catch (err) {
+      pushToast({ tone: "error", title: "回滚组织快照失败", detail: formatError(err) });
+    } finally {
+      setRestoringSnapshotId(null);
+    }
+  };
+
+  // 部署前精确 Diff 影响评估（新建 / 改动现役 Bot 字段明细 / 原样复用）
+  const deployDiffPlan = useMemo(() => {
+    if (!draft) return null;
+    const enabledMembers = draft.members.filter((m) => m.enabled);
+    const botById = new Map(bots.map((b) => [b.id, b]));
+
+    const toCreate: Array<{ name: string; role: string; section: string; readOnly: boolean }> = [];
+    const toAlign: Array<{ name: string; existingName: string; changes: string[] }> = [];
+    const toKeep: string[] = [];
+
+    for (const m of enabledMembers) {
+      const matched = m.matchedExistingBotId ? botById.get(m.matchedExistingBotId) : undefined;
+      if (!matched || m.mergeStrategy === "create_new") {
+        toCreate.push({
+          name: m.name,
+          role: m.role,
+          section: m.section,
+          readOnly: Boolean(m.boundary.readOnlyBoundary),
+        });
+        continue;
+      }
+      if (m.mergeStrategy === "reuse_keep") {
+        toKeep.push(matched.name);
+        continue;
+      }
+      const changes: string[] = [];
+      const effectiveNextSec =
+        (m.unassignedSection && m.section === UNASSIGNED_SECTION_PLACEHOLDER) ||
+        m.section === UNASSIGNED_SECTION_PLACEHOLDER ||
+        m.section === "未分组协作池"
+          ? ""
+          : m.section.trim();
+      const prevSec = (matched.section || "").trim();
+      if (effectiveNextSec !== prevSec) {
+        changes.push(`部门: ${prevSec || "未分组"} → ${effectiveNextSec || "未分组"}`);
+      }
+      if (m.role.trim() !== (matched.role || "").trim()) {
+        changes.push(`角色: ${m.role.trim()}`);
+      }
+      if (Boolean(m.boundary.readOnlyBoundary) !== Boolean(matched.readOnlyBoundary)) {
+        changes.push(m.boundary.readOnlyBoundary ? "开启物理只读隔离" : "开放工程读写");
+      }
+      if (Boolean(m.isMaster) && !matched.isMaster) {
+        changes.push("升任总主控");
+      }
+      if (Boolean(m.chiefOfStaff) !== Boolean(matched.chiefOfStaff)) {
+        changes.push(m.chiefOfStaff ? "设为部门主管" : "取消主管");
+      }
+      if ((m.boundary.agentCwd || "") !== (matched.agentCwd || "")) {
+        changes.push(m.boundary.agentCwd ? "更新工作目录" : "清除专属目录");
+      }
+      const nextPrompt = compileMemberSystemPrompt(m).trim();
+      if (nextPrompt !== (matched.systemPrompt || "").trim()) {
+        changes.push("更新护栏提示词");
+      }
+      changes.push(`审批: ${CONSENT_META[m.boundary.consentMode].label}`);
+      toAlign.push({
+        name: m.name,
+        existingName: matched.name,
+        changes,
+      });
+    }
+
+    return { toCreate, toAlign, toKeep };
+  }, [draft, bots]);
+
+  const executeDeploy = async () => {
     const api = getBridge();
     if (!api || !draft || deploying) return;
     const activeMembers = draft.members.filter((m) => m.enabled);
@@ -1221,10 +1375,30 @@ export function ScenarioOrgArchitectModal() {
     }
 
     setDeploying(true);
+    setShowDeployConfirm(false);
     try {
       const currentBots = useAppStore.getState().bots;
+
+      // 0. 若工作台已有现役智能体，落盘前自动拍摄一份完整可逆组织快照（支持随时一键无损回滚）
+      let createdSnapshotLabel = "";
+      if (currentBots.length > 0 && api.orgArchitect?.createSnapshot) {
+        const snapRes = await api.orgArchitect
+          .createSnapshot(`重组前自动快照 · ${draft.title}`)
+          .catch(() => null);
+        if (snapRes?.ok) {
+          createdSnapshotLabel = snapRes.label;
+        }
+      }
+
       // 仅记录本次草案已启用并实际落盘/复用的岗位，绝不将未勾选成员的同名存量 Bot 静默卷入群聊或流水线
       const deployedIdByName = new Map<string, string>();
+      // 记录草案岗位名 → 实际落盘后的真实 Bot 名称（解决 create_new 自动避重名变成 "XXX 2" 后 handoffTo 断链问题）
+      const actualNameByDraftName = new Map<string, string>();
+      const pass2Updates: Array<{
+        draftMember: OrgMemberDraft;
+        botId: string;
+        isNew: boolean;
+      }> = [];
 
       let createdBots = 0;
       let alignedBots = 0;
@@ -1248,7 +1422,7 @@ export function ScenarioOrgArchitectModal() {
 
       const computeEffectiveDisabledMcps = (m: OrgMemberDraft): string[] => {
         const set = new Set(m.boundary.disabledMcpServers);
-        if (m.boundary.computer === "off") {
+        if (m.boundary.computer === "off" || m.boundary.readOnlyBoundary) {
           set.add("computer");
         } else {
           set.delete("computer");
@@ -1256,45 +1430,27 @@ export function ScenarioOrgArchitectModal() {
         return Array.from(set);
       };
 
+      // 第一阶段（Pass 1）：完成全部启用成员的 ID 锁定与新建避重名分配，拿到每个岗位的真实最终名称
       for (const m of activeMembers) {
-        const compiledPrompt = compileMemberSystemPrompt(m);
         const matchedBot =
           m.matchedExistingBotId ? currentBots.find((b) => b.id === m.matchedExistingBotId) : undefined;
 
-        let targetBotId: string | undefined;
-
         if (matchedBot && m.mergeStrategy === "reuse_keep") {
-          targetBotId = matchedBot.id;
-          deployedIdByName.set(m.name, targetBotId);
+          deployedIdByName.set(m.name, matchedBot.id);
+          actualNameByDraftName.set(m.name, matchedBot.name);
           reusedKeptBots++;
           continue;
         }
 
-        const effectiveDisabledMcps = computeEffectiveDisabledMcps(m);
-
         if (matchedBot && m.mergeStrategy === "reuse_align") {
-          targetBotId = matchedBot.id;
-          await api.bots.update(targetBotId, {
-            role: m.role,
-            persona: m.persona,
-            systemPrompt: compiledPrompt,
-            section: m.section || null,
-            ...(m.isMaster ? { isMaster: true } : {}),
-            chiefOfStaff: Boolean(m.chiefOfStaff),
-            managedSections: m.managedSections?.length ? m.managedSections : null,
-            computer: m.boundary.computer,
-            reasoning: m.reasoning,
-            agentCli: m.boundary.agentCli ?? null,
-            agentCwd: m.boundary.agentCwd ?? null,
-            applySmartPermissions: true,
-            permissionMode: m.boundary.consentMode,
-            disabledSkills: m.boundary.disabledSkills,
-            disabledPlugins: m.boundary.disabledPlugins,
-            disabledMcpServers: effectiveDisabledMcps,
-          });
-          await api.consent?.setMode?.(targetBotId, m.boundary.consentMode).catch(() => {});
-          await syncBrowserCapability(targetBotId, m.boundary.allowBrowser);
-          deployedIdByName.set(m.name, targetBotId);
+          const canRename =
+            m.name.trim() &&
+            m.name.trim() !== matchedBot.name &&
+            !currentBots.some((b) => b.id !== matchedBot.id && b.name === m.name.trim());
+          const finalName = canRename ? m.name.trim() : matchedBot.name;
+          deployedIdByName.set(m.name, matchedBot.id);
+          actualNameByDraftName.set(m.name, finalName);
+          pass2Updates.push({ draftMember: m, botId: matchedBot.id, isNew: false });
           alignedBots++;
           continue;
         }
@@ -1304,43 +1460,109 @@ export function ScenarioOrgArchitectModal() {
           name: m.name,
           role: m.role,
           persona: m.persona,
-          systemPrompt: compiledPrompt,
           permissionMode: m.boundary.consentMode,
         });
-        targetBotId = created?.id;
-        if (targetBotId) {
-          await api.bots.update(targetBotId, {
-            section: m.section || null,
-            ...(m.isMaster ? { isMaster: true } : {}),
-            chiefOfStaff: Boolean(m.chiefOfStaff),
-            managedSections: m.managedSections?.length ? m.managedSections : null,
-            ...(m.providerId ? { providerId: m.providerId } : {}),
-            ...(m.modelHint ? { model: m.modelHint } : {}),
-            computer: m.boundary.computer,
-            reasoning: m.reasoning,
-            ...(m.boundary.agentCli ? { agentCli: m.boundary.agentCli } : {}),
-            ...(m.boundary.agentCwd ? { agentCwd: m.boundary.agentCwd } : {}),
-            applySmartPermissions: true,
-            permissionMode: m.boundary.consentMode,
-            disabledSkills: m.boundary.disabledSkills,
-            disabledPlugins: m.boundary.disabledPlugins,
-            disabledMcpServers: effectiveDisabledMcps,
-          });
-          await api.consent?.setMode?.(targetBotId, m.boundary.consentMode).catch(() => {});
-          await syncBrowserCapability(targetBotId, m.boundary.allowBrowser);
-          deployedIdByName.set(m.name, targetBotId);
+        if (created?.id) {
+          const realName = String(created.name || m.name).trim() || m.name;
+          deployedIdByName.set(m.name, created.id);
+          actualNameByDraftName.set(m.name, realName);
+          pass2Updates.push({ draftMember: m, botId: created.id, isNew: true });
           createdBots++;
         }
       }
 
-      // 把空部门也同步写入本地团队地图可见列表（若某部门成员被暂时关闭，部门壳也能保留）
+      // 第二阶段（Pass 2）：用真实最终名称编译交接契约 System Prompt，并写入解耦后的只读/GUI/模型与权限
+      const providerOptions = envCtx.providers ?? [];
+      for (const item of pass2Updates) {
+        const m = item.draftMember;
+        const targetBotId = item.botId;
+        const realSelfName = actualNameByDraftName.get(m.name) || m.name;
+        const rewrittenHandoffs = m.boundary.handoffTo.map((peer) => actualNameByDraftName.get(peer) || peer);
+        const isSyntheticUnassigned =
+          (m.unassignedSection && m.section === UNASSIGNED_SECTION_PLACEHOLDER) ||
+          m.section === UNASSIGNED_SECTION_PLACEHOLDER ||
+          m.section === "未分组协作池";
+        const effectiveSection = isSyntheticUnassigned ? null : m.section.trim() || null;
+
+        const compiledPrompt = compileMemberSystemPrompt({
+          ...m,
+          name: realSelfName,
+          section: effectiveSection || "",
+          boundary: {
+            ...m.boundary,
+            handoffTo: rewrittenHandoffs,
+          },
+        });
+
+        const resolvedHint = resolveProviderAndModelFromHint(
+          {
+            providerId: m.providerId,
+            modelHint: m.modelHint,
+            agentCli: m.boundary.agentCli,
+          },
+          providerOptions,
+        );
+        const effectiveReadOnly = Boolean(m.boundary.readOnlyBoundary);
+        const effectiveComputer: OrgComputerMode = effectiveReadOnly ? "off" : m.boundary.computer;
+        const effectiveDisabledMcps = computeEffectiveDisabledMcps(m);
+
+        await api.bots.update(targetBotId, {
+          ...(realSelfName ? { name: realSelfName } : {}),
+          role: m.role,
+          persona: m.persona,
+          systemPrompt: compiledPrompt,
+          section: effectiveSection,
+          ...(m.isMaster ? { isMaster: true } : {}),
+          chiefOfStaff: Boolean(m.chiefOfStaff && effectiveSection),
+          managedSections: m.managedSections?.length
+            ? m.managedSections.filter((s) => s !== UNASSIGNED_SECTION_PLACEHOLDER && s !== "未分组协作池")
+            : null,
+          ...(item.isNew && resolvedHint.providerId ? { providerId: resolvedHint.providerId } : {}),
+          ...(item.isNew && resolvedHint.model ? { model: resolvedHint.model } : {}),
+          readOnlyBoundary: effectiveReadOnly,
+          computer: effectiveComputer,
+          reasoning: m.reasoning,
+          agentCli: resolvedHint.agentCli ?? (item.isNew ? undefined : null),
+          agentCwd: m.boundary.agentCwd ?? (item.isNew ? undefined : null),
+          applySmartPermissions: true,
+          permissionMode: m.boundary.consentMode,
+          disabledSkills: m.boundary.disabledSkills,
+          disabledPlugins: m.boundary.disabledPlugins,
+          disabledMcpServers: effectiveDisabledMcps,
+        });
+        await api.consent?.setMode?.(targetBotId, m.boundary.consentMode).catch(() => {});
+        await syncBrowserCapability(targetBotId, m.boundary.allowBrowser);
+      }
+
+      // 3. 持久化一等公民部门元数据（使命 mission、边界准则 boundaryNote、配色 color、默认目录）
+      const realDepts = draft.departments.filter(
+        (d) =>
+          d.name.trim() &&
+          d.name.trim() !== UNASSIGNED_SECTION_PLACEHOLDER &&
+          d.name.trim() !== "未分组协作池",
+      );
+      if (realDepts.length > 0 && api.orgArchitect?.syncDepartments) {
+        await api.orgArchitect
+          .syncDepartments(
+            realDepts.map((d) => ({
+              name: d.name.trim(),
+              mission: d.mission,
+              boundaryNote: d.boundaryNote,
+              color: d.color,
+              defaultCwd: preferredCwd.trim() || undefined,
+            })),
+          )
+          .catch(() => {});
+      }
+
+      // 同步本地团队地图空部门壳列表
       try {
         const rawSaved = localStorage.getItem("harness_empty_depts");
         const parsed = rawSaved ? JSON.parse(rawSaved) : [];
         const mergedDepts = Array.from(
           new Set([
             ...(Array.isArray(parsed) ? parsed : []),
-            ...draft.departments.map((d) => d.name.trim()).filter(Boolean),
+            ...realDepts.map((d) => d.name.trim()),
           ]),
         );
         localStorage.setItem("harness_empty_depts", JSON.stringify(mergedDepts));
@@ -1348,30 +1570,31 @@ export function ScenarioOrgArchitectModal() {
         /* ignore */
       }
 
-      // 部署协同群聊
+      // 4. 部署协同群聊（严格限制单群上限 16 人，防止 17+ 智能体团队建群报错中断）
       let firstDeployedGroupId: string | null = null;
       const currentGroups = useAppStore.getState().groups;
       for (const g of draft.groups.filter((x) => x.enabled)) {
         const memberIds = Array.from(
           new Set(g.memberNames.map((n) => deployedIdByName.get(n)).filter((id): id is string => !!id)),
-        );
+        ).slice(0, 16);
         if (memberIds.length < 2) continue;
+        const safeMaxTurns = Math.max(2, Math.min(30, g.maxTurns || 6));
         const existingGroup = currentGroups.find((x) => x.name === g.name);
         if (!existingGroup) {
           const createdGrp = await api.groups.create(g.name, memberIds, {
-            settings: { goal: g.goal, relay: true, maxTurns: g.maxTurns || 6 },
+            settings: { goal: g.goal, relay: true, maxTurns: safeMaxTurns },
           });
           if (createdGrp?.id && !firstDeployedGroupId) firstDeployedGroupId = createdGrp.id;
           syncedGroups++;
         } else {
-          const merged = Array.from(new Set([...existingGroup.members, ...memberIds]));
+          const merged = Array.from(new Set([...existingGroup.members, ...memberIds])).slice(0, 16);
           await api.groups.update(existingGroup.id, {
             members: merged,
             settings: {
               ...existingGroup.settings,
               goal: g.goal || existingGroup.settings?.goal,
               relay: true,
-              maxTurns: g.maxTurns || existingGroup.settings?.maxTurns || 6,
+              maxTurns: safeMaxTurns,
             },
           });
           if (!firstDeployedGroupId) firstDeployedGroupId = existingGroup.id;
@@ -1379,16 +1602,23 @@ export function ScenarioOrgArchitectModal() {
         }
       }
 
-      // 部署可选定时例行（默认暂停态落盘，除非用户主动打开 activateImmediately）
+      // 5. 部署可选定时例行（幂等防重）
       if (api.tasks?.create) {
         const existingTasks = ((await api.tasks.list?.().catch(() => [])) ?? []) as Array<{
+          id?: string;
           name?: string;
           botId?: string;
         }>;
         for (const r of draft.routines.filter((x) => x.enabled)) {
           const botId = deployedIdByName.get(r.botName);
           if (!botId) continue;
-          if (existingTasks.some((t) => t.name === r.name && t.botId === botId)) continue;
+          const matchedTask = existingTasks.find(
+            (t) => (r.existingRoutineId && t.id === r.existingRoutineId) || (t.name === r.name && t.botId === botId),
+          );
+          if (matchedTask?.id) {
+            await api.tasks.setEnabled?.(matchedTask.id, Boolean(r.activateImmediately)).catch(() => {});
+            continue;
+          }
           try {
             const createdTask = await api.tasks.create({
               botId,
@@ -1407,8 +1637,12 @@ export function ScenarioOrgArchitectModal() {
         }
       }
 
-      // 部署可选事件驱动流水线草稿（默认暂停态落盘）
+      // 6. 部署事件驱动流水线（按 existingPipelineId 或同名流水线原地幂等更新，杜绝重复堆积）
       if (api.pipelines?.upsert) {
+        const existingPipes = ((await api.pipelines.list?.().catch(() => [])) ?? []) as Array<{
+          id?: string;
+          name?: string;
+        }>;
         for (const p of draft.pipelines.filter((x) => x.enabled)) {
           const resolvedSteps = p.steps
             .map((st, idx) => {
@@ -1423,8 +1657,12 @@ export function ScenarioOrgArchitectModal() {
             })
             .filter((x): x is NonNullable<typeof x> => !!x);
           if (resolvedSteps.length === 0) continue;
+          const matchedPipeId =
+            p.existingPipelineId ||
+            existingPipes.find((ep) => ep.name?.trim().toLowerCase() === p.name.trim().toLowerCase())?.id;
           try {
             await api.pipelines.upsert({
+              ...(matchedPipeId ? { id: matchedPipeId } : {}),
               name: p.name,
               description: p.description,
               enabled: Boolean(p.activateImmediately),
@@ -1439,7 +1677,7 @@ export function ScenarioOrgArchitectModal() {
         }
       }
 
-      // 安装勾选的推荐插件
+      // 7. 安装勾选的推荐插件
       if (draft.recommendedPlugins.length > 0 && api.plugins?.install) {
         for (const pid of draft.recommendedPlugins) {
           try {
@@ -1451,16 +1689,19 @@ export function ScenarioOrgArchitectModal() {
         }
       }
 
+      await refreshSnapshots();
       playSound("chime", soundEnabled);
 
       const parts = [
         createdBots > 0 ? `新建 ${createdBots} 位成员` : null,
-        alignedBots > 0 ? `对齐复用 ${alignedBots} 位` : null,
-        reusedKeptBots > 0 ? `原样复用 ${reusedKeptBots} 位` : null,
+        alignedBots > 0 ? `对齐更新 ${alignedBots} 位` : null,
+        reusedKeptBots > 0 ? `原样保留 ${reusedKeptBots} 位` : null,
+        realDepts.length > 0 ? `持久化 ${realDepts.length} 个部门` : null,
         syncedGroups > 0 ? `${syncedGroups} 个作战群` : null,
         createdRoutines > 0 ? `${createdRoutines} 条例行` : null,
         createdPipelines > 0 ? `${createdPipelines} 条流水线` : null,
         installedPlugins > 0 ? `配齐 ${installedPlugins} 款插件` : null,
+        createdSnapshotLabel ? "已存可回滚快照" : null,
       ].filter(Boolean);
 
       closeOrgArchitect();
@@ -1491,6 +1732,21 @@ export function ScenarioOrgArchitectModal() {
       await Promise.all([refreshBots(), refreshGroups()]).catch(() => {});
       setDeploying(false);
     }
+  };
+
+  const handleDeploy = async () => {
+    if (!draft || deploying) return;
+    const activeMembers = draft.members.filter((m) => m.enabled);
+    if (activeMembers.length === 0) {
+      pushToast({ tone: "warn", title: "请至少勾选 1 位要部署的部门成员" });
+      return;
+    }
+    // 若本次落盘会修改现役智能体配置（reuse_align > 0），先弹出变更影响 Diff 确认清单
+    if ((deployDiffPlan?.toAlign.length ?? 0) > 0 && !showDeployConfirm) {
+      setShowDeployConfirm(true);
+      return;
+    }
+    await executeDeploy();
   };
 
   // 部署前实时统计摘要
@@ -1557,15 +1813,83 @@ export function ScenarioOrgArchitectModal() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleSafeClose}
-            aria-label="关闭组织架构师"
-            className="cursor-pointer rounded-xl p-1.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            {snapshots.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowSnapshotsPanel((v) => !v)}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  showSnapshotsPanel
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                }`}
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>快照回滚 ({snapshots.length})</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleSafeClose}
+              aria-label="关闭组织架构师"
+              className="cursor-pointer rounded-xl p-1.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
+
+        {/* 可折叠历史组织快照一键回滚抽屉 */}
+        {showSnapshotsPanel && snapshots.length > 0 && (
+          <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-5 py-3 text-xs">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="font-semibold text-[var(--fg-primary)]">
+                现网组织备份快照（每次重组落盘前自动保存，点击可一键无损还原成员、权限、部门与群聊）
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowSnapshotsPanel(false)}
+                className="cursor-pointer text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+              >
+                收起
+              </button>
+            </div>
+            <div className="grid max-h-40 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+              {snapshots.slice(0, 6).map((snap) => (
+                <div
+                  key={snap.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-[11px] font-medium text-[var(--fg-primary)]">{snap.label}</div>
+                    <div className="mt-0.5 text-[10px] text-[var(--fg-muted)]">
+                      {new Date(snap.createdAt).toLocaleString("zh-CN", {
+                        month: "2-digit",
+                        day: "2-digit",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}{" "}
+                      · {snap.botCount} 成员 · {snap.departmentCount} 部门
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={Boolean(restoringSnapshotId)}
+                    onClick={() => void handleRestoreSnapshot(snap)}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-1 text-[10.5px] font-semibold text-[var(--accent)] hover:opacity-90 disabled:opacity-40"
+                  >
+                    {restoringSnapshotId === snap.id ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-3 w-3" />
+                    )}
+                    <span>回滚</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* 主体滚动区 */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
@@ -2212,8 +2536,19 @@ export function ScenarioOrgArchitectModal() {
                                     </div>
 
                                     <div className="flex shrink-0 items-center gap-1">
-                                      {m.boundary.computer === "host" && (
-                                        <span title="开放本机终端与工程读写" className="rounded bg-[var(--bg-elevated)] p-1 text-emerald-500">
+                                      {m.boundary.readOnlyBoundary && (
+                                        <span
+                                          title="物理只读隔离（内核沙箱禁改外部源码）"
+                                          className="rounded bg-amber-500/15 p-1 text-amber-500"
+                                        >
+                                          <Lock className="h-3 w-3" />
+                                        </span>
+                                      )}
+                                      {!m.boundary.readOnlyBoundary && m.boundary.computer !== "off" && (
+                                        <span
+                                          title={`已挂载桌面 GUI 操控 (${m.boundary.computer})`}
+                                          className="rounded bg-[var(--bg-elevated)] p-1 text-emerald-500"
+                                        >
                                           <Terminal className="h-3 w-3" />
                                         </span>
                                       )}
@@ -2258,8 +2593,11 @@ export function ScenarioOrgArchitectModal() {
                                   enabled: true,
                                   name: `专项协作群 ${cur.groups.length + 1}`,
                                   goal: "跨部门接力执行与质量复核",
-                                  memberNames: cur.members.filter((m) => m.enabled).map((m) => m.name),
-                                  maxTurns: 6,
+                                  memberNames: cur.members
+                                    .filter((m) => m.enabled)
+                                    .map((m) => m.name)
+                                    .slice(0, 16),
+                                  maxTurns: 8,
                                 });
                                 return cur;
                               })
@@ -2297,7 +2635,28 @@ export function ScenarioOrgArchitectModal() {
                                   className="min-w-0 flex-1 bg-transparent outline-none focus:underline"
                                 />
                               </label>
-                              <span className="font-mono text-[10px] text-[var(--fg-muted)]">最多 {g.maxTurns} 轮接力</span>
+                              <label className="flex shrink-0 items-center gap-1 font-mono text-[10px] text-[var(--fg-muted)]">
+                                <span>上限</span>
+                                <select
+                                  value={g.maxTurns}
+                                  onChange={(e) => {
+                                    const nextTurns = Number(e.target.value) || 6;
+                                    commitDraftUpdate((cur) => {
+                                      cur.groups = cur.groups.map((x) =>
+                                        x.id === g.id ? { ...x, maxTurns: nextTurns } : x,
+                                      );
+                                      return cur;
+                                    });
+                                  }}
+                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 text-[10px] text-[var(--fg-primary)] outline-none"
+                                >
+                                  {[4, 6, 8, 10, 12, 16, 20, 24, 30].map((n) => (
+                                    <option key={n} value={n}>
+                                      {n} 轮
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
                             </div>
                             <input
                               value={g.goal}
@@ -2913,6 +3272,7 @@ export function ScenarioOrgArchitectModal() {
                                 boundary: {
                                   ...m.boundary,
                                   consentMode: "ask",
+                                  readOnlyBoundary: true,
                                   computer: "off",
                                   allowBrowser: false,
                                 },
@@ -2953,22 +3313,51 @@ export function ScenarioOrgArchitectModal() {
                           })}
                         </div>
 
-                        {/* 主机终端 / 浏览器 / Coding CLI / 工作目录 */}
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        {/* 物理只读边界 / 桌面 GUI 操控 / Coding CLI / 浏览器（彻底解耦） */}
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                           <div>
-                            <label className="mb-1 block text-[10px] text-[var(--fg-muted)]">主机终端与文件挂载</label>
+                            <label className="mb-1 block text-[10px] text-[var(--fg-muted)]">工程代码与终端读写边界</label>
+                            <select
+                              value={selectedMember.boundary.readOnlyBoundary ? "readonly" : "readwrite"}
+                              onChange={(e) => {
+                                const ro = e.target.value === "readonly";
+                                updateSelectedMember((m) => ({
+                                  ...m,
+                                  boundary: {
+                                    ...m.boundary,
+                                    readOnlyBoundary: ro,
+                                    ...(ro ? { computer: "off" as OrgComputerMode } : {}),
+                                  },
+                                }));
+                              }}
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none"
+                            >
+                              <option value="readwrite">工程与终端读写（受上方审批保护）</option>
+                              <option value="readonly">物理只读隔离（内核沙箱 · 禁改源码）</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="mb-1 block text-[10px] text-[var(--fg-muted)]">桌面屏幕 GUI 键鼠操控</label>
                             <select
                               value={selectedMember.boundary.computer}
+                              disabled={Boolean(selectedMember.boundary.readOnlyBoundary)}
                               onChange={(e) =>
                                 updateSelectedMember((m) => ({
                                   ...m,
                                   boundary: { ...m.boundary, computer: e.target.value as OrgComputerMode },
                                 }))
                               }
-                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none"
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none disabled:opacity-50"
                             >
-                              <option value="off">隔离关闭 (off · 禁跑本机终端)</option>
-                              <option value="host">挂载本机 (host · 受审批保护)</option>
+                              <option value="off">关闭屏幕键鼠（推荐 · 省 Token）</option>
+                              <option value="host">挂载本机桌面 GUI (host)</option>
+                              {(selectedMember.boundary.computer === "desktop-local" ||
+                                selectedMember.boundary.computer === "desktop-cloud") && (
+                                <option value={selectedMember.boundary.computer}>
+                                  容器/云桌面 ({selectedMember.boundary.computer})
+                                </option>
+                              )}
                             </select>
                           </div>
 
@@ -2976,13 +3365,14 @@ export function ScenarioOrgArchitectModal() {
                             <label className="mb-1 block text-[10px] text-[var(--fg-muted)]">偏好 Coding CLI 引擎</label>
                             <select
                               value={selectedMember.boundary.agentCli || ""}
+                              disabled={Boolean(selectedMember.boundary.readOnlyBoundary)}
                               onChange={(e) =>
                                 updateSelectedMember((m) => ({
                                   ...m,
                                   boundary: { ...m.boundary, agentCli: e.target.value || undefined },
                                 }))
                               }
-                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none"
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] outline-none disabled:opacity-50"
                             >
                               <option value="">自动 / 不指定 CLI</option>
                               {(envCtx.installedClis && envCtx.installedClis.length > 0
@@ -3298,6 +3688,85 @@ export function ScenarioOrgArchitectModal() {
                 ))}
               </div>
             </div>
+
+            {/* 落盘前变更影响 Diff 确认清单（当会改动现役智能体配置时弹出核对，防误改） */}
+            {showDeployConfirm && deployDiffPlan && (
+              <div className="space-y-2 rounded-2xl border border-amber-500/40 bg-amber-500/[0.08] p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-200">
+                    <ShieldCheck className="h-4 w-4 text-amber-500" />
+                    <span>
+                      落盘变更影响预览（执行前将自动保存一份现网完整快照，随时可一键无损回滚）
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDeployConfirm(false)}
+                    className="cursor-pointer text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                  >
+                    返回继续微调
+                  </button>
+                </div>
+
+                <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
+                  {deployDiffPlan.toCreate.length > 0 && (
+                    <div className="rounded-xl bg-[var(--bg-canvas)]/90 px-2.5 py-1.5">
+                      <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                        + 新建 {deployDiffPlan.toCreate.length} 位智能体：
+                      </span>{" "}
+                      <span className="text-[var(--fg-primary)]">
+                        {deployDiffPlan.toCreate
+                          .map((c) => `${c.name}(${c.section}${c.readOnly ? "·只读" : ""})`)
+                          .join("、")}
+                      </span>
+                    </div>
+                  )}
+                  {deployDiffPlan.toAlign.length > 0 && (
+                    <div className="space-y-1 rounded-xl bg-[var(--bg-canvas)]/90 px-2.5 py-1.5">
+                      <div className="font-semibold text-sky-600 dark:text-sky-400">
+                        ↻ 对齐更新 {deployDiffPlan.toAlign.length} 位现役智能体：
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {deployDiffPlan.toAlign.map((a) => (
+                          <span
+                            key={a.existingName}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px]"
+                          >
+                            <strong className="text-[var(--fg-primary)]">{a.existingName}</strong>
+                            <span className="text-[var(--fg-muted)]">({a.changes.slice(0, 3).join(" · ")})</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {deployDiffPlan.toKeep.length > 0 && (
+                    <div className="rounded-xl bg-[var(--bg-canvas)]/90 px-2.5 py-1.5 text-[var(--fg-muted)]">
+                      <span>○ 原样保留不改配置（{deployDiffPlan.toKeep.length} 位）：</span>
+                      <span>{deployDiffPlan.toKeep.join("、")}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowDeployConfirm(false)}
+                    className="cursor-pointer rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deploying}
+                    onClick={() => void executeDeploy()}
+                    className="btn-apex-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-1 text-[11px] font-semibold"
+                  >
+                    {deploying ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                    <span>确认无误，自动存快照并立即落盘</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* 落地确认汇总条 */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">

@@ -39,6 +39,7 @@ import {
 import { PlaceStore, shouldShowPlacesBar, type PlaceRecord } from "../../core/places";
 import { needsCount } from "../../core/inbox";
 import { contentText } from "../../core/types";
+import { isStrictReadOnlyBot } from "../../core/bot-permission-profile";
 import type { MemorySystem } from "../../core/memory-system";
 import type { ConsentCenter } from "../../core/consent-center";
 import { mergeDisplayStates } from "../../core/status-dict";
@@ -562,6 +563,24 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
   ipcMain.handle("pair:status", () => getPairStatus());
 
   // ---- Sections / Chief S ----
+  ipcMain.handle("sections:list", () => deps.store.listDepartments());
+  ipcMain.handle(
+    "sections:upsert",
+    (
+      _e,
+      input: {
+        name: string;
+        mission?: string;
+        boundaryNote?: string;
+        color?: string;
+        defaultCwd?: string;
+      },
+    ) => {
+      const saved = deps.store.upsertDepartment(input);
+      deps.sendUi?.("app:changed", "bots");
+      return saved;
+    },
+  );
   ipcMain.handle("sections:rename", (_e, from: string, to: string) => {
     const cleanFrom = String(from || "").trim();
     const cleanTo = String(to || "").trim();
@@ -576,13 +595,15 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
       });
     }
     if (cleanFrom && cleanTo && cleanFrom !== cleanTo) {
+      deps.store.renameDepartment(cleanFrom, cleanTo);
       deps.memory?.renameNamespace?.(`section:${cleanFrom}`, `section:${cleanTo}`);
     }
     deps.sendUi?.("app:changed", "bots");
     return true;
   });
   ipcMain.handle("sections:delete", (_e, name: string) => {
-    const next = deleteSection(deps.store.listBots(), name);
+    const cleanName = String(name || "").trim();
+    const next = deleteSection(deps.store.listBots(), cleanName);
     for (const b of next) {
       const cur = deps.store.getBot(b.id);
       if (!cur) continue;
@@ -592,13 +613,39 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
       row.managedSections = b.managedSections;
       deps.store.saveBot(row);
     }
+    if (cleanName) deps.store.deleteDepartment(cleanName);
     deps.sendUi?.("app:changed", "bots");
     return true;
   });
   ipcMain.handle(
     "sections:batchConfigure",
-    (_e, sectionName: string, patch: { agentCwd?: string | null; permissionMode?: "ask" | "auto" | "always" }) => {
+    (
+      _e,
+      sectionName: string,
+      patch: {
+        agentCwd?: string | null;
+        permissionMode?: "ask" | "auto" | "always";
+        mission?: string;
+        boundaryNote?: string;
+        color?: string;
+      },
+    ) => {
       const sec = String(sectionName || "").trim();
+      if (
+        sec &&
+        (patch.agentCwd !== undefined ||
+          patch.mission !== undefined ||
+          patch.boundaryNote !== undefined ||
+          patch.color !== undefined)
+      ) {
+        deps.store.upsertDepartment({
+          name: sec,
+          ...(patch.agentCwd !== undefined ? { defaultCwd: patch.agentCwd ? String(patch.agentCwd).trim() : "" } : {}),
+          ...(patch.mission !== undefined ? { mission: patch.mission } : {}),
+          ...(patch.boundaryNote !== undefined ? { boundaryNote: patch.boundaryNote } : {}),
+          ...(patch.color !== undefined ? { color: patch.color } : {}),
+        });
+      }
       const targets = deps.store.listBots().filter((b) => (b.section || "").trim() === sec);
       let updated = 0;
       for (const b of targets) {
@@ -609,11 +656,12 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
             agentCwd: cwd || undefined,
             agentDirs: cwd ? [...new Set([cwd, ...(b.agentDirs ?? [])])] : b.agentDirs,
           });
-          if (cwd && deps.consent) {
+          if (cwd && deps.consent && !isStrictReadOnlyBot(b)) {
             deps.consent.grantCliAgentPath(b.id, cwd);
+            deps.consent.grantTermOpenPath(b.id, cwd);
           }
         }
-        if (patch.permissionMode && deps.consent && b.computer !== "off") {
+        if (patch.permissionMode && deps.consent && !isStrictReadOnlyBot(b)) {
           deps.consent.setPermissionMode(b.id, patch.permissionMode);
         }
         updated++;

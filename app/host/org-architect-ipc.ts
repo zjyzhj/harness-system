@@ -7,12 +7,15 @@
  * - 实时向渲染层推送思考/生成进度，支持用户手动取消；严格遵守 Air-Gap 断网护栏，绝不伪造本地静态模板
  */
 import { ipcMain } from "electron";
+import { randomUUID } from "node:crypto";
 import {
+  UNASSIGNED_SECTION_PLACEHOLDER,
+  applyAiRefinePayload,
   attachExistingBotMatches,
   buildVariantFromExistingWorkspace,
   extractBalancedJsonObject,
   normalizeAiArchitectPayload,
-  normalizeAiVariant,
+  resolveProviderAndModelFromHint,
   type OrgArchitectResult,
   type OrgBlueprintVariant,
   type OrgEnvironmentContext,
@@ -22,6 +25,7 @@ import {
 import { probeCodingAgents } from "../../core/coding-agents";
 import type { BudgetGovernor } from "../../core/budget-governor";
 import type { ConsentCenter } from "../../core/consent-center";
+import type { EventPipelineManager } from "../../core/event-pipelines";
 import type { GroupRegistry } from "../../core/group-registry";
 import type { McpServerConfig } from "../../core/mcp-client";
 import type { PluginKernel } from "../../core/plugin-kernel";
@@ -29,7 +33,7 @@ import type { ProviderCenter } from "../../core/provider-center";
 import type { Scheduler } from "../../core/scheduler";
 import type { SkillRegistry } from "../../core/skill-registry";
 import type { Store } from "../../core/store";
-import type { Provider } from "../../core/types";
+import type { DepartmentRecord, OrgDeploymentSnapshot, Provider } from "../../core/types";
 
 export interface OrgArchitectIpcDeps {
   workspace: string;
@@ -39,6 +43,7 @@ export interface OrgArchitectIpcDeps {
   consent?: ConsentCenter;
   groups?: GroupRegistry;
   scheduler?: Scheduler;
+  pipelines?: EventPipelineManager;
   pluginKernel?: PluginKernel;
   allMcpServers: () => McpServerConfig[];
   governor?: BudgetGovernor;
@@ -65,7 +70,20 @@ function formatProviderModelLabel(p: Provider): string {
 }
 
 export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
-  const { workspace, store, providers, skills, consent, groups, scheduler, pluginKernel, allMcpServers, governor, sendUi } = deps;
+  const {
+    workspace,
+    store,
+    providers,
+    skills,
+    consent,
+    groups,
+    scheduler,
+    pipelines,
+    pluginKernel,
+    allMcpServers,
+    governor,
+    sendUi,
+  } = deps;
 
   let activeAbort: AbortController | null = null;
   let canceledByUser = false;
@@ -183,14 +201,17 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
     strictIsolation?: boolean;
   }): Promise<OrgEnvironmentContext> => {
     const airGap = Boolean(governor?.get().airGapMode);
-    const existingBots = store.listBots().map((b) => ({
-      id: b.id,
-      name: b.name,
-      role: b.role,
-      persona: b.persona,
-      section: b.section,
-      isMaster: b.isMaster,
-    }));
+    const existingBots = store
+      .listBots()
+      .filter((b) => !b.hidden)
+      .map((b) => ({
+        id: b.id,
+        name: b.name,
+        role: b.role,
+        persona: b.persona,
+        section: b.section,
+        isMaster: b.isMaster,
+      }));
 
     const providerList = providers
       .list()
@@ -254,8 +275,20 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
     const usable = all.filter((p) => isProviderUsable(p, airGap));
 
     if (requestedProviderId?.trim()) {
-      const explicit = usable.find((p) => p.id === requestedProviderId.trim());
+      const reqId = requestedProviderId.trim();
+      const explicit = usable.find((p) => p.id === reqId);
       if (explicit) return explicit;
+      const rawFound = all.find((p) => p.id === reqId);
+      if (rawFound) {
+        if (airGap && !isLocalProvider(rawFound)) {
+          throw new Error(
+            `当前已开启绝密断网模式（Air-Gap），所选模型「${formatProviderModelLabel(rawFound)}」需要外网连接，请切换为本机 Ollama / LMStudio 模型或关闭断网模式。`,
+          );
+        }
+        throw new Error(
+          `所选 AI 模型「${formatProviderModelLabel(rawFound)}」尚未配置有效密钥或未就绪，请在下拉框切换其他可用模型或前往「设置 → 模型与供应商」检查配置。`,
+        );
+      }
     }
 
     if (usable.length === 0) {
@@ -286,41 +319,206 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
   });
 
   ipcMain.handle("orgArchitect:exportCurrent", () => {
-    const liveBots = store.listBots().map((b) => ({
-      id: b.id,
-      name: b.name,
-      role: b.role,
-      persona: b.persona,
-      section: b.section,
-      systemPrompt: b.systemPrompt,
-      isMaster: b.isMaster,
-      chiefOfStaff: b.chiefOfStaff,
-      managedSections: b.managedSections,
-      providerId: b.providerId,
-      model: b.model,
-      reasoning: b.reasoning,
-      computer: b.computer,
-      agentCli: b.agentCli,
-      agentCwd: b.agentCwd,
-      disabledSkills: b.disabledSkills,
-      disabledPlugins: b.disabledPlugins,
-      disabledMcpServers: b.disabledMcpServers,
-      consentMode: consent?.permissionMode(b.id) ?? "ask",
-      allowBrowser: consent?.has(b.id, "browser:open") ?? false,
-    }));
+    const allBots = store.listBots();
+    const hiddenCount = allBots.filter((b) => b.hidden).length;
+    const liveBots = allBots
+      .filter((b) => !b.hidden)
+      .map((b) => ({
+        id: b.id,
+        name: b.name,
+        role: b.role,
+        persona: b.persona,
+        section: b.section,
+        hidden: b.hidden,
+        systemPrompt: b.systemPrompt,
+        isMaster: b.isMaster,
+        chiefOfStaff: b.chiefOfStaff,
+        managedSections: b.managedSections,
+        providerId: b.providerId,
+        model: b.model,
+        reasoning: b.reasoning,
+        computer: b.computer,
+        readOnlyBoundary: b.readOnlyBoundary,
+        agentCli: b.agentCli,
+        agentCwd: b.agentCwd,
+        disabledSkills: b.disabledSkills,
+        disabledPlugins: b.disabledPlugins,
+        disabledMcpServers: b.disabledMcpServers,
+        consentMode: consent?.botPermissionMode(b.id) ?? "ask",
+        allowBrowser: consent?.has(b.id, "browser:open") ?? false,
+      }));
+    const liveDepartments = store.listDepartments();
     const liveGroups = groups?.list() ?? [];
     const liveRoutines = scheduler?.list() ?? [];
+    const livePipelines = pipelines?.list() ?? [];
     const variant = buildVariantFromExistingWorkspace({
       bots: liveBots,
+      departments: liveDepartments,
       groups: liveGroups,
       routines: liveRoutines,
+      pipelines: livePipelines,
     });
     return {
       ...variant,
       variant,
       botCount: liveBots.length,
+      hiddenCount,
+      departmentCount: variant.departments.length,
       groupCount: liveGroups.length,
       routineCount: liveRoutines.length,
+      pipelineCount: livePipelines.length,
+    };
+  });
+
+  ipcMain.handle(
+    "orgArchitect:resolveModelHint",
+    (_e, input: { providerId?: string; modelHint?: string; agentCli?: string }) =>
+      resolveProviderAndModelFromHint(input || {}, providers.list()),
+  );
+
+  ipcMain.handle(
+    "orgArchitect:syncDepartments",
+    (
+      _e,
+      items: Array<{
+        name: string;
+        mission?: string;
+        boundaryNote?: string;
+        color?: string;
+        defaultCwd?: string;
+      }>,
+    ) => {
+      let count = 0;
+      for (const d of Array.isArray(items) ? items : []) {
+        const name = String(d?.name || "").trim();
+        if (!name || name === UNASSIGNED_SECTION_PLACEHOLDER || name === "未分组协作池") continue;
+        store.upsertDepartment({
+          name,
+          mission: d.mission,
+          boundaryNote: d.boundaryNote,
+          color: d.color,
+          defaultCwd: d.defaultCwd,
+        });
+        count++;
+      }
+      sendUi?.("app:changed", "bots");
+      return { ok: true, count };
+    },
+  );
+
+  ipcMain.handle("orgArchitect:listSnapshots", () =>
+    store.listOrgSnapshots().map((s) => ({
+      id: s.id,
+      label: s.label,
+      createdAt: s.createdAt,
+      botCount: s.bots.filter((x) => !x.bot.hidden).length,
+      departmentCount: s.departments.length,
+      groupCount: s.groups.length,
+    })),
+  );
+
+  ipcMain.handle("orgArchitect:createSnapshot", (_e, rawLabel?: string) => {
+    const now = Date.now();
+    const allBots = store.listBots();
+    const snap: OrgDeploymentSnapshot = {
+      id: `orgsnap-${now.toString(36)}-${randomUUID().slice(0, 6)}`,
+      label: String(rawLabel || "").trim().slice(0, 80) || "组织架构变更前自动快照",
+      createdAt: now,
+      bots: allBots.map((b) => ({
+        bot: structuredClone(b),
+        consentMode: consent?.botPermissionMode(b.id) ?? "ask",
+        allowBrowser: consent?.has(b.id, "browser:open") ?? false,
+        cliAgentPaths: (consent?.listCliAgentPaths(b.id) ?? []).map((g) => g.prefix),
+        termOpenPaths: (consent?.listTermOpenPaths(b.id) ?? []).map((g) => g.prefix),
+      })),
+      departments: structuredClone(store.listDepartments()),
+      groups: structuredClone(groups?.list() ?? []),
+      taskIds: (scheduler?.list() ?? []).map((t) => t.id),
+      pipelineIds: (pipelines?.list() ?? []).map((p) => p.id),
+    };
+    store.saveOrgSnapshot(snap);
+    return {
+      ok: true,
+      id: snap.id,
+      label: snap.label,
+      createdAt: snap.createdAt,
+      botCount: snap.bots.length,
+    };
+  });
+
+  ipcMain.handle("orgArchitect:restoreSnapshot", (_e, snapshotId: string) => {
+    const snap = store.getOrgSnapshot(String(snapshotId || "").trim());
+    if (!snap) {
+      throw new Error("未找到对应的组织快照，可能已被清理。");
+    }
+
+    // 1. 恢复全体智能体实体配置与权限护栏
+    store.replaceAllBots(snap.bots.map((entry) => entry.bot));
+    if (consent) {
+      for (const entry of snap.bots) {
+        const bid = entry.bot.id;
+        consent.setPermissionMode(bid, entry.consentMode);
+        if (entry.allowBrowser) {
+          consent.grant(bid, "browser:open", { note: "org-snapshot:restore" });
+        } else {
+          consent.revoke(bid, "browser:open");
+        }
+        consent.revokeCliAgentPath(bid);
+        for (const p of entry.cliAgentPaths) consent.grantCliAgentPath(bid, p);
+        for (const p of entry.termOpenPaths) consent.grantTermOpenPath(bid, p);
+      }
+    }
+
+    // 2. 恢复一等公民部门元数据
+    store.replaceDepartments(snap.departments as DepartmentRecord[]);
+
+    // 3. 恢复群聊编制（清理快照之后新建的群，还原已有群成员与设置）
+    if (groups) {
+      const snapGroupById = new Map(snap.groups.map((g) => [g.id, g]));
+      const snapGroupByName = new Map(snap.groups.map((g) => [g.name, g]));
+      for (const curGrp of groups.list()) {
+        if (!snapGroupById.has(curGrp.id) && !snapGroupByName.has(curGrp.name)) {
+          groups.remove(curGrp.id);
+        }
+      }
+      for (const sg of snap.groups) {
+        const cur = groups.get(sg.id) ?? groups.findByName(sg.name);
+        if (cur) {
+          groups.update(cur.id, {
+            name: sg.name,
+            members: sg.members.slice(0, 16),
+            settings: sg.settings,
+          });
+        } else if (sg.members.length >= 2) {
+          const created = groups.create(sg.name, sg.admin || "user", sg.members.slice(0, 16));
+          if (sg.settings) groups.update(created.id, { settings: sg.settings });
+        }
+      }
+    }
+
+    // 4. 清理本次部署后新增的定时例行与事件流水线
+    if (scheduler) {
+      const keepTasks = new Set(snap.taskIds);
+      for (const t of [...scheduler.list()]) {
+        if (!keepTasks.has(t.id)) scheduler.delete(t.id);
+      }
+    }
+    if (pipelines) {
+      const keepPipes = new Set(snap.pipelineIds);
+      for (const p of [...pipelines.list()]) {
+        if (!keepPipes.has(p.id)) pipelines.remove(p.id);
+      }
+    }
+
+    sendUi?.("app:changed", "bots");
+    sendUi?.("app:changed", "groups");
+    sendUi?.("app:changed", "tasks");
+    return {
+      ok: true,
+      restoredBots: snap.bots.filter((x) => !x.bot.hidden).length,
+      restoredDepartments: snap.departments.length,
+      restoredGroups: snap.groups.length,
+      label: snap.label,
     };
   });
 
@@ -368,7 +566,10 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
 - 严禁调用任何工具（不要读文件、不要执行命令、不要联网搜索、不要反问用户）！
 - 直接一次性输出严格合法的紧凑 JSON（不要任何前后解释文字），文字尽量精炼高密度（每条职责/红线 15~30 字以内），以最快速度输出完整方案。
 - 必须紧扣用户具体业务场景，给出 3 套差异化梯度方案：tier="lite"(2人精简)、tier="balanced"(3~4人推荐制衡)、tier="enterprise"(5~6人跨部门全编制)。
-- 执行与独立审阅/合规/风控必须分权：审阅/合规/安全岗默认 computer="off" 且 consentMode="ask"；仅确需改代码/跑命令的执行岗设 computer="host"。
+- 执行与独立审阅/合规/风控必须分权：
+  1) 独立审阅/合规/安全/法务/风控岗必须设 readOnlyBoundary=true、consentMode="ask"、computer="off"（物理禁止改写源码）；
+  2) 编码/测试/数据处理执行岗设 readOnlyBoundary=false、consentMode="auto"；
+  3) computer 字段仅代表宿主机桌面屏幕键鼠 GUI 操控，绝大多数岗位（包括普通代码研发岗）一律设 computer="off"（省 Token 防误触），仅明确需要点击操作 macOS 桌面图形软件的岗位才设 computer="host"。
 
 输出 JSON 结构：
 {
@@ -399,6 +600,7 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
             "humanGates": ["人工拍板节点1"],
             "handoffTo": ["交接岗位名"],
             "consentMode": "ask"|"auto",
+            "readOnlyBoundary": false,
             "computer": "off"|"host",
             "allowBrowser": false,
             "agentCli": "可选CLI"
@@ -475,16 +677,61 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
 
       const systemPrompt = `你是 Harness OS 多智能体组织架构师。
 【硬性执行约束】
-- 严禁调用任何工具（不要读文件、不要搜索、不要提问），直接输出严格合法的紧凑 JSON！
-- 基于【当前草案 JSON】按用户指令做精准增量修改，保留未要求改动的合理字段，并列出 changeLog。
-输出格式：
-{"rationale":"1句优化思路","changeLog":["改动1","改动2"],"variant":{...更新后的完整variant对象}}`;
+- 严禁调用任何工具（不要读文件、不要执行命令、不要搜索、不要反问用户），直接一次性输出严格合法的紧凑 JSON！
+- 为保证毫秒/秒级响应并杜绝大型团队漏人，请优先输出【增量变更补丁 patch】（只写本次新增、修改或停用的部门/岗位/群聊/例行/流水线，未改动的现役成员无需重复输出，引擎会自动无损合并）！
+- 物理边界原则：独立审阅/风控/法务/合规岗设 readOnlyBoundary=true、consentMode="ask"、computer="off"；执行研发岗设 readOnlyBoundary=false；computer 仅用于桌面屏幕键鼠操控（普通岗位保持 "off"）。
+
+输出 JSON 结构（推荐使用 patch 增量模式）：
+{
+  "rationale": "1句优化思路",
+  "changeLog": ["具体改动1", "具体改动2"],
+  "patch": {
+    "title": "可选新标题",
+    "summary": "可选新摘要",
+    "upsertDepartments": [{"targetName":"原名(重命名时填)","name":"部门名","mission":"1句使命","boundaryNote":"1句边界"}],
+    "removeDepartments": ["要移除的部门名"],
+    "globalBoundaryOverride": {"consentMode":"可选:全员统一改为ask/auto"},
+    "upsertMembers": [
+      {
+        "targetName": "修改已有成员时填原名，新增成员不填",
+        "name": "岗位名",
+        "role": "头衔",
+        "persona": "风格词",
+        "section": "所属部门名",
+        "isMaster": false,
+        "chiefOfStaff": false,
+        "managedSections": [],
+        "reasoning": "auto"|"always"|"off",
+        "basePrompt": "1~2句执行指令",
+        "boundary": {
+          "responsibilities": ["职责1"],
+          "forbidden": ["红线1"],
+          "humanGates": ["人工拍板节点1"],
+          "handoffTo": ["交接岗位名"],
+          "consentMode": "ask"|"auto"|"always",
+          "readOnlyBoundary": false,
+          "computer": "off"|"host",
+          "allowBrowser": false,
+          "agentCli": "可选CLI"
+        }
+      }
+    ],
+    "disableMembers": ["需停用的成员名"],
+    "removeMembers": ["需彻底移除的成员名"],
+    "upsertGroups": [{"name":"群名","goal":"目标","memberNames":["成员1","成员2"],"maxTurns":8}],
+    "removeGroups": ["需移除的群名"],
+    "clearRoutines": false,
+    "upsertRoutines": [{"name":"例行名","botName":"成员名","cron":"0 9 * * 1-5","prompt":"巡检指令"}],
+    "removeRoutines": ["需移除的例行名"],
+    "clearPipelines": false,
+    "upsertPipelines": [{"name":"流水线名","description":"说明","trigger":{"kind":"git_change|folder_watch|webhook_inbound|schedule","watchPath":"路径","cron":"可选"},"steps":[{"title":"步骤","botName":"成员名","promptTemplate":"指令"}],"createIssueOnFinish":false}],
+    "removePipelines": ["需移除的流水线名"]
+  }
+}`;
 
       const compactCurrent = {
         tier: current.tier,
         title: current.title,
-        badge: current.badge,
-        summary: current.summary,
         departments: current.departments.map((d) => ({
           name: d.name,
           mission: d.mission,
@@ -494,41 +741,46 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
           name: m.name,
           enabled: m.enabled,
           role: m.role,
-          persona: m.persona,
           section: m.section,
-          isMaster: m.isMaster,
-          chiefOfStaff: m.chiefOfStaff,
-          managedSections: m.managedSections,
-          reasoning: m.reasoning,
-          basePrompt: m.basePrompt,
-          boundary: m.boundary,
+          isMaster: m.isMaster || undefined,
+          chiefOfStaff: m.chiefOfStaff || undefined,
+          managedSections: m.managedSections?.length ? m.managedSections : undefined,
+          consentMode: m.boundary.consentMode,
+          readOnlyBoundary: Boolean(m.boundary.readOnlyBoundary),
+          computer: m.boundary.computer !== "off" ? m.boundary.computer : undefined,
+          allowBrowser: m.boundary.allowBrowser || undefined,
+          agentCli: m.boundary.agentCli,
+          handoffTo: m.boundary.handoffTo,
+          forbiddenCount: m.boundary.forbidden.length,
         })),
-        groups: current.groups,
-        routines: current.routines,
-        pipelines: current.pipelines,
-        recommendedPlugins: current.recommendedPlugins,
+        groups: current.groups.map((g) => ({
+          name: g.name,
+          goal: g.goal,
+          memberNames: g.memberNames,
+          maxTurns: g.maxTurns,
+        })),
+        routines: current.routines.map((r) => ({ name: r.name, botName: r.botName, cron: r.cron })),
+        pipelines: current.pipelines.map((p) => ({ name: p.name, trigger: p.trigger.kind })),
       };
 
       const userPrompt = [
-        `请直接输出纯 JSON（严禁调用任何工具），按指令增量优化当前草案：`,
+        `请直接输出纯 JSON（严禁调用任何工具，优先使用 patch 只输出增量变更，不要重复输出未改动成员）：`,
         `【原始场景】${String(input.scenario || "").slice(0, 600)}`,
-        `【当前草案】${JSON.stringify(compactCurrent)}`,
+        `【当前组织快照（共 ${current.members.length} 位成员）】${JSON.stringify(compactCurrent)}`,
         `【本次优化与边界指令】${instruction.slice(0, 600)}`,
       ].join("\n\n");
 
       const rawText = await runStreamedAiJson(llmProv, "refine", systemPrompt, userPrompt, 150_000);
       const parsed = extractBalancedJsonObject(rawText);
-      if (!parsed || !parsed.variant || typeof parsed.variant !== "object") {
+      if (!parsed || (!parsed.patch && !parsed.operations && !parsed.variant)) {
         throw new Error(
           `AI 模型（${formatProviderModelLabel(llmProv)}）未返回有效的优化草案 JSON，已保留当前编辑内容，请重试或换用其他模型。`,
         );
       }
 
-      const normalized = normalizeAiVariant(parsed.variant as Record<string, unknown>, {
-        defaultTier: current.tier,
-        previousVariant: current,
+      const normalized = applyAiRefinePayload(current, parsed, {
+        instruction,
         env,
-        preserveUserChoices: true,
       });
 
       if (!normalized) {
@@ -536,18 +788,6 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
           `AI 模型（${formatProviderModelLabel(llmProv)}）优化后的草案缺少有效成员，已保留原方案不变，请调整指令后重试。`,
         );
       }
-
-      const prevByName = new Map(current.members.map((m) => [m.name, m]));
-      normalized.members = normalized.members.map((m) => {
-        const prev = prevByName.get(m.name);
-        if (!prev) return m;
-        return {
-          ...m,
-          id: prev.id,
-          providerId: prev.providerId,
-          mergeStrategy: prev.mergeStrategy,
-        };
-      });
 
       const rawLogs = Array.isArray(parsed.changeLog)
         ? parsed.changeLog.map((x) => String(x).trim()).filter(Boolean)

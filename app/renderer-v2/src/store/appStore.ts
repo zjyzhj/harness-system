@@ -116,6 +116,7 @@ export interface BotItem {
   chiefOfStaff?: boolean;
   managedSections?: string[];
   computer?: "off" | "host" | "desktop-local" | "desktop-cloud";
+  readOnlyBoundary?: boolean;
   order?: number;
   disabledSkills?: string[];
   disabledPlugins?: string[];

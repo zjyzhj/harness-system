@@ -51,6 +51,8 @@ export interface CliAgentRequest {
   env?: Record<string, string>;
   home?: string;
   harnessHome?: string;
+  /** 并行瞬态分身专属槽位号（同一 bot 在不同隔离 Worktree 目录并发跑多个 CLI Worker 时区分槽位） */
+  slotId?: string;
 }
 
 export interface CliAgentResult {
@@ -177,23 +179,35 @@ export async function pickInstalledCli(preferred?: CodingAgentId | null): Promis
   return pickCodingAgent(preferred);
 }
 
-const busyBots = new Set<string>();
+const busySlots = new Set<string>();
+const busyCwds = new Set<string>();
 
-export function isCliAgentBusy(botId: string): boolean {
-  return busyBots.has(botId);
+export function isCliAgentBusy(botId: string, slotId?: string): boolean {
+  const slotKey = slotId ? `${botId}::${slotId}` : botId;
+  return busySlots.has(slotKey);
 }
 
 export async function runCliAgent(botId: string, req: CliAgentRequest): Promise<CliAgentResult> {
-  if (busyBots.has(botId)) {
+  const slotKey = req.slotId ? `${botId}::${req.slotId}` : botId;
+  if (busySlots.has(slotKey)) {
     return {
       ok: false,
       cli: req.cli,
       cwd: req.cwd,
-      output: "❌ 该 bot 已有一个 cli.agent 在跑，等它结束再派（每 bot 同时只跑 1 个）",
+      output: "❌ 该 bot 已有一个 cli.agent 在跑，等它结束再派（如需并发请使用 subagent.parallel 开启独立 Worktree 隔离槽位）",
       exitCode: -1,
     };
   }
   const cwd = resolveAgentCwd(req.cwd, { home: req.home, harnessHome: req.harnessHome });
+  if (busyCwds.has(cwd)) {
+    return {
+      ok: false,
+      cli: req.cli,
+      cwd,
+      output: `❌ 工程目录 ${cwd} 已有一个 Coding CLI 正在施工，禁止同目录双写冲突（请启用 isolateWorktree 或等待前序完成）`,
+      exitCode: -1,
+    };
+  }
   const bin = agentBin(req.cli);
   if (!bin || !getCodingAgent(req.cli)?.agent) {
     return {
@@ -223,7 +237,8 @@ export async function runCliAgent(botId: string, req: CliAgentRequest): Promise<
   const spawnFn = req.spawnImpl ?? spawn;
   const useProcessGroup = !req.spawnImpl;
 
-  busyBots.add(botId);
+  busySlots.add(slotKey);
+  busyCwds.add(cwd);
   try {
     const first = await spawnAgent({
       cli: req.cli,
@@ -258,13 +273,15 @@ export async function runCliAgent(botId: string, req: CliAgentRequest): Promise<
     }
     return first;
   } finally {
-    busyBots.delete(botId);
+    busySlots.delete(slotKey);
+    busyCwds.delete(cwd);
   }
 }
 
 /** 测试用：清 busy 锁 */
 export function resetCliAgentBusyForTests() {
-  busyBots.clear();
+  busySlots.clear();
+  busyCwds.clear();
 }
 
 function spawnAgent(opts: {

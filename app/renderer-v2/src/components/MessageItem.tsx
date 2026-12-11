@@ -279,6 +279,161 @@ function RelayCard({ block, isStreaming }: { block: any; isStreaming?: boolean }
   );
 }
 
+function SubagentCard({ block, isStreaming }: { block: any; isStreaming?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const isParallel = block.tool === "subagent.parallel";
+  const rawStatus = block.status ?? "done";
+  const outStr = String(block.output ?? block.result ?? "").trim();
+  const isActivelyRunning = Boolean(isStreaming) && rawStatus === "running";
+  const isError =
+    (!isStreaming && rawStatus === "running") ||
+    rawStatus === "error" ||
+    rawStatus === "cancelled" ||
+    /^❌|🛑/.test(outStr);
+
+  const mode = String(block.args?.mode ?? "explore");
+  const parallelTasks: any[] = isParallel && Array.isArray(block.args?.tasks) ? block.args.tasks : [];
+  const modeMeta = isParallel
+    ? { label: `并行分身编排 (${parallelTasks.length} 路)`, badgeClass: "bg-indigo-500/15 text-indigo-500 border-indigo-500/30" }
+    : mode === "cli_worker"
+    ? { label: "CLI 施工分身", badgeClass: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30" }
+    : mode === "verify"
+    ? { label: "独立验收分身", badgeClass: "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30" }
+    : mode === "oracle"
+    ? { label: "Oracle 会诊分身", badgeClass: "bg-violet-500/15 text-violet-600 dark:text-violet-400 border-violet-500/30" }
+    : { label: "Explore 探路分身", badgeClass: "bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/30" };
+
+  const title = isParallel
+    ? parallelTasks.map((t) => String(t?.title || t?.mode || "").trim()).filter(Boolean).slice(0, 3).join(" · ") || "Map-Reduce 多路分身并发执行"
+    : String(block.args?.title || block.args?.task || "").replace(/\s+/g, " ").trim().slice(0, 64);
+
+  const hasWorktree =
+    Boolean(block.args?.isolateWorktree) ||
+    parallelTasks.some((t) => t?.isolateWorktree || t?.mode === "cli_worker") ||
+    outStr.includes("隔离分支:");
+
+  return (
+    <div className="my-2 overflow-hidden rounded-xl border border-indigo-500/25 bg-indigo-500/[0.04] text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-indigo-500/[0.08]"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <GitFork className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+          <span className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${modeMeta.badgeClass}`}>
+            {modeMeta.label}
+          </span>
+          {hasWorktree && (
+            <span className="shrink-0 rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+              Worktree 隔离
+            </span>
+          )}
+          <span className="min-w-0 truncate font-medium text-[var(--fg-primary)]">{title}</span>
+          {isActivelyRunning ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-500/15 px-2 py-0.5 text-[10px] text-indigo-500">
+              <Loader2 className="h-2.5 w-2.5 animate-spin" /> 运行中
+            </span>
+          ) : isError ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-500">
+              异常/拦截
+            </span>
+          ) : (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+              <CheckCircle2 className="h-2.5 w-2.5" /> 已归并
+            </span>
+          )}
+        </div>
+        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--fg-muted)]">
+          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        </span>
+      </button>
+      {isActivelyRunning && outStr && !open && (
+        <div className="truncate border-t border-indigo-500/15 px-3 py-1 font-mono text-[10.5px] text-[var(--fg-muted)]">
+          {outStr.split(/\r?\n/).pop()}
+        </div>
+      )}
+      {open && (
+        <div className="space-y-2 border-t border-indigo-500/20 px-3 py-2.5">
+          {isParallel && parallelTasks.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {parallelTasks.map((t, i) => (
+                <span
+                  key={i}
+                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--fg-secondary)]"
+                >
+                  #{i + 1} [{t?.mode || "explore"}] {String(t?.title || t?.task || "").slice(0, 36)}
+                </span>
+              ))}
+            </div>
+          )}
+          {outStr && (
+            <pre className="chat-nested-scroll max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--fg-secondary)]">
+              {outStr.slice(0, 4000)}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TodoLedgerCard({ block }: { block: any }) {
+  const [open, setOpen] = useState(false);
+  const steps: any[] = Array.isArray(block.args?.steps) ? block.args.steps : [];
+  const doneCount = steps.filter((s) => s?.status === "done" || s?.status === "skipped").length;
+  const activeStep = steps.find((s) => s?.status === "in_progress");
+  const title = block.args?.title ? String(block.args.title).trim() : "结构化任务进度账本";
+  const pct = steps.length > 0 ? Math.round((doneCount / steps.length) * 100) : 0;
+
+  return (
+    <div className="my-2 overflow-hidden rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-emerald-500/[0.08]"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <ListChecks className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          <span className="shrink-0 font-semibold text-[var(--fg-primary)]">{title}</span>
+          <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+            {doneCount}/{steps.length} ({pct}%)
+          </span>
+          {activeStep && !open && (
+            <span className="min-w-0 truncate text-[11px] text-[var(--fg-muted)]">
+              当前：{String(activeStep.title || "")}
+            </span>
+          )}
+        </div>
+        {open ? <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" /> : <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+      </button>
+      {open && steps.length > 0 && (
+        <div className="space-y-1 border-t border-emerald-500/20 px-3 py-2">
+          {steps.map((s, idx) => {
+            const st = String(s?.status || "pending");
+            return (
+              <div key={idx} className="flex items-start gap-2 text-[11.5px]">
+                <span className="mt-0.5 shrink-0 font-mono text-[11px]">
+                  {st === "done" ? "✅" : st === "in_progress" ? "⏳" : st === "failed" ? "❌" : st === "skipped" ? "⏭️" : "⬜"}
+                </span>
+                <span className={st === "done" ? "text-[var(--fg-muted)] line-through" : "text-[var(--fg-primary)]"}>
+                  {String(s?.title ?? s?.text ?? "")}
+                  {s?.engine ? (
+                    <span className="ml-1.5 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]">
+                      {String(s.engine)}
+                    </span>
+                  ) : null}
+                  {s?.note ? <span className="ml-1.5 text-[10.5px] text-[var(--fg-muted)]">— {String(s.note)}</span> : null}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ToolCard({ block, compact, isStreaming }: { block: any; compact?: boolean; isStreaming?: boolean }) {
   const [open, setOpen] = useState(false);
   const [copiedOut, setCopiedOut] = useState(false);
@@ -291,6 +446,12 @@ function ToolCard({ block, compact, isStreaming }: { block: any; compact?: boole
 
   if (block.tool === "bot.ask") {
     return <RelayCard block={block} isStreaming={isStreaming} />;
+  }
+  if (block.tool === "subagent.spawn" || block.tool === "subagent.parallel") {
+    return <SubagentCard block={block} isStreaming={isStreaming} />;
+  }
+  if (block.tool === "todo.write") {
+    return <TodoLedgerCard block={block} />;
   }
 
   const cpId = block.checkpoint?.id as string | undefined;
@@ -960,7 +1121,13 @@ function groupMessageBlocks(blocks: any[]): RenderSegment[] {
   };
 
   blocks.forEach((b, idx) => {
-    if (b?.type === "tool_call" && b.tool !== "bot.ask") {
+    if (
+      b?.type === "tool_call" &&
+      b.tool !== "bot.ask" &&
+      b.tool !== "subagent.spawn" &&
+      b.tool !== "subagent.parallel" &&
+      b.tool !== "todo.write"
+    ) {
       flushImages(idx);
       toolBuf.push(b);
     } else if (resolveImageBlock(b)) {

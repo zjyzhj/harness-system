@@ -16,7 +16,7 @@ import { resolveDepartmentTarget, sectionOf } from "./section-chief";
 import { seedBotWelcome } from "./bot-onboard";
 import { seedGroupWelcome } from "./group-onboard";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve as pathResolve } from "node:path";
 import type { RuntimeDeps, ToolOutcome, RuntimeOptions, TurnCtx } from "./runtime/types";
 import { addSource, QUIET_TOOLS, CONTINUE_HINT, THINK_PROMPT, stripToolBlocks, toolBlockCutoff, BOT_ASK_CONCURRENCY, abortable, mapPool, untrusted, thinkingModelOf, hasNativeReasoning, needsReasoning, contextWindowOf, historyBudgetOf, turnBudgetOf, shrinkToolResults, compactOldToolRounds, looksLikeRule, buildActionGroundingFacts, ACTION_GROUNDING_SYSTEM, shouldActionGround, parseVerdict, CALL_TOOL, toolRoundEcho, parseToolBlocks, canonicalizeTool, TOOL_ALIASES, GROUNDING_RISK_TOOLS, MCP_STDIO_ALLOW, checkMcpStdioCommand } from "./runtime/turn-helpers";
@@ -53,6 +53,10 @@ import {
   scanOldFiles,
 } from "./system-observe";
 import { readBotWatch, watchKeywords } from "./system-watch";
+import { summarizeRepoChanges } from "./repo-summary";
+import { SmartRouter, isFailoverEligibleCliError } from "./smart-router";
+import { SessionTodoLedger } from "./turn-todo";
+import { SubagentOrchestrator, type SubagentMode, type SubagentTaskSpec } from "./subagent-orchestrator";
 import { randomUUID } from "node:crypto";
 export * from "./runtime/types";
 export * from "./runtime/turn-helpers";
@@ -85,6 +89,9 @@ export function formatStoppedNotice(reason?: unknown): string {
 export class BotRuntime {
   private tools = new ToolRegistry();
   private prompt: PromptBuilder;
+  private smartRouter: SmartRouter;
+  private todoLedger: SessionTodoLedger;
+  private subagents: SubagentOrchestrator;
   /** 正在写的一轮：用户消息立刻落盘，回复按间隔写成草稿，退出时能留下 */
   private liveTurns = new Map<string, LiveTurn>();
   /** 最近一次 bot.ask 原文级缓存：相同 from→to+message 短时内不重复跑，掐掉连环空转 */
@@ -132,8 +139,74 @@ export class BotRuntime {
     return arr;
   }
   constructor(private deps: RuntimeDeps) {
+    this.smartRouter = deps.smartRouter ?? new SmartRouter();
+    this.todoLedger = deps.todoLedger ?? new SessionTodoLedger(deps.harnessHome);
+    this.deps.smartRouter = this.smartRouter;
+    this.deps.todoLedger = this.todoLedger;
     this.prompt = new PromptBuilder(deps, (o) => this.tools.prompt(o));
+    this.subagents = new SubagentOrchestrator({
+      providers: deps.providers,
+      smartRouter: this.smartRouter,
+      getAirGapMode: () => !!this.deps.governor?.get().airGapMode,
+      getSmartTierEnabled: () => this.deps.governor?.get().enableSmartTierRouting !== false,
+      getMaxParallel: () => this.deps.governor?.get().maxParallelSubagents ?? 4,
+      getWorktreeBaseDir: () => {
+        const home = this.deps.harnessHome || (this.deps.workspaceRoot ? join(this.deps.workspaceRoot, "..") : join(homedir(), ".harness-bot"));
+        return join(home, "worktrees");
+      },
+      resolveDefaultCwd: (b, explicitCwd) => {
+        const projectRoot = this.deps.env?.visibleTo(b.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim();
+        return resolveCwdInput({ cwd: explicitCwd }, { projectRoot, agentCwd: b.agentCwd });
+      },
+      runReadOnlyTool: (b, tool, toolArgs, subTurn) =>
+        this.executeTool(
+          b,
+          { callId: `subro-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, tool, args: toolArgs },
+          "",
+          MAX_DELEGATION_DEPTH,
+          subTurn.sessionId,
+          subTurn,
+        ),
+      runCodingJob: (b, jobArgs, subTurn) => this.runCodingJob(b, jobArgs, subTurn),
+      runVerifyShell: async (b, command, cwd, subTurn) => {
+        const out = await this.executeTool(
+          b,
+          {
+            callId: `subvf-${Date.now()}`,
+            tool: "bash.run",
+            args: { command, cwd, timeoutMs: 120_000 },
+          },
+          command,
+          1,
+          subTurn.sessionId,
+          subTurn,
+        );
+        const failed = /^❌|🛑|exit code [1-9]|退出码\s*[1-9]/i.test(out.output);
+        return { ok: !failed, output: out.output };
+      },
+      onUsage: (b, p, m, r) => {
+        if (r?.usage) {
+          this.deps.onUsage?.({
+            botId: b.id,
+            providerId: p.id,
+            model: m ?? p.model,
+            input: r.usage.inputTokens ?? 0,
+            output: r.usage.outputTokens ?? 0,
+            calls: 1,
+            cached: r.usage.cachedTokens ?? 0,
+          });
+        }
+      },
+    });
     this.installTools();
+  }
+
+  getSmartRouter(): SmartRouter {
+    return this.smartRouter;
+  }
+
+  getTodoLedger(): SessionTodoLedger {
+    return this.todoLedger;
   }
 
   /** 供娱乐侧车等外挂注册工具（Bot 核心不内置 pet.*） */
@@ -243,6 +316,20 @@ export class BotRuntime {
     // 仅当 bot 绑定的 providerId 已失效并被迫回退其他供应商时才丢弃旧 bot.model；
     // 若用户显式选择「跟随默认供应商」（providerId 为空）并单独指定了 model，则保留 bot.model 覆盖生效
     let baseModel = bound || (!bot.providerId && provider) ? bot.model : undefined;
+    if (opts.cognitiveTier && (govCfg?.enableSmartTierRouting ?? true)) {
+      const tierRouted = this.smartRouter.routeModelForTier(opts.cognitiveTier, this.deps.providers.list(), {
+        preferredId: bot.providerId || undefined,
+        airGapMode: !!govCfg?.airGapMode,
+        enableSmartTierRouting: true,
+      });
+      if (tierRouted.provider) {
+        const nextP = this.deps.providers.get(tierRouted.provider.id);
+        if (nextP) {
+          provider = nextP;
+          baseModel = nextP.id === bound?.id && bot.model ? bot.model : nextP.model;
+        }
+      }
+    }
     // 隐私飞行模式（Air-Gap）：强制仅允许路由到本机模型供应商，杜绝外发云端 API
     if (this.deps.governor && govCfg?.airGapMode) {
       const routed = this.deps.governor.routeProvider("chat", this.deps.providers.list(), bot.providerId);
@@ -362,7 +449,7 @@ export class BotRuntime {
       (pluginStablePrompt ? `\n\n${pluginStablePrompt}` : "") +
       (opts.think && !thinkModel ? `\n\n${THINK_PROMPT}` : "");
     const turnContext =
-      this.prompt.volatileContext(bot, text, opts) +
+      this.prompt.volatileContext(bot, text, { ...opts, sessionId }) +
       (pluginVolatilePrompt ? `\n\n${pluginVolatilePrompt}` : "") +
       recallNote +
       planNote;
@@ -996,13 +1083,29 @@ export class BotRuntime {
     this.liveTurns.delete(key);
   }
 
-  /** 模型路由：复杂任务先交给推理模型想执行思路（没有推理模型就用本模型），失败返回 null 不影响主流程 */
+  /** 模型路由：复杂任务先交给 Oracle 推理模型想执行思路（没有单独推理模型就用本模型），失败返回 null 不影响主流程 */
   private async preThink(provider: Provider, bot: Bot, text: string, opts: RuntimeOptions, signal?: AbortSignal, onDelta?: (s: string) => void, onUsage?: (r: CompletionResult) => void): Promise<string | null> {
-    const thinker = provider.kind === "openai-compat" ? thinkingModelOf(provider) : null;
+    const govCfg = this.deps.governor?.get();
+    const oracleCandidate =
+      govCfg?.enableSmartTierRouting !== false
+        ? this.smartRouter.routeModelForTier("oracle", this.deps.providers.list(), {
+            preferredId: provider.id,
+            airGapMode: !!govCfg?.airGapMode,
+            enableSmartTierRouting: true,
+          }).provider
+        : null;
+    const activeProvider = (oracleCandidate && this.deps.providers.get(oracleCandidate.id)) || provider;
+    const thinker = activeProvider.kind === "openai-compat" ? thinkingModelOf(activeProvider) : null;
     const system = `${this.prompt.buildContext(bot, text, { ...opts, nativeTools: false })}\n\n【现在的任务】你只负责先把这件事想清楚，不调用工具、不直接回复用户。用不超过 300 字写出执行思路：1) 用户真正要的产出；2) 关键约束和容易出错的地方；3) 分几步做，每步用哪个工具或交给哪个 bot（有依赖的按顺序）；4) 怎样算做完。细节没说清时写出你会采用的合理假设，直接按假设交付；只有缺了就完全没法做（比如不知道要处理哪个文件）才计划先问用户。只写思路本身。`;
     try {
-      const r = await abortable(this.deps.providers.streamComplete(provider, {
-        model: thinker ?? (this.deps.providers.get(bot.providerId) ? bot.model : undefined),
+      const r = await abortable(this.deps.providers.streamComplete(activeProvider, {
+        model:
+          thinker ??
+          (activeProvider.id !== provider.id
+            ? activeProvider.model
+            : this.deps.providers.get(bot.providerId)
+            ? bot.model
+            : undefined),
         system,
         user: `${this.prompt.stateNote(bot, [], this.prompt.volatileContext(bot, text, opts))}\n\n${text}`,
         stream: true,
@@ -1124,8 +1227,9 @@ export class BotRuntime {
       return { output: `❌ 当前智能体「${bot.name}」未启用插件 ${toolMeta.pluginId}，工具 ${t.tool} 不可用。` };
     }
     // 物理只读审阅/合规岗位硬沙箱：即使主控为 Always 也不得启动写仓 CLI、打开交互写终端或删除文件
+    const strictReadOnly = isStrictReadOnlyBot(bot);
     if (
-      isStrictReadOnlyBot(bot) &&
+      strictReadOnly &&
       (t.tool === "cli.agent" ||
         t.tool === "cli.term" ||
         t.tool === "term.open" ||
@@ -1135,13 +1239,29 @@ export class BotRuntime {
         t.tool === "sys.purge")
     ) {
       return {
-        output: `🛑 物理边界拦截：当前岗位「${bot.name}」为独立只读审阅/合规边界（computer=off），禁止执行 ${t.tool}。请使用 fs.read / fs.glob / fs.search 或只读巡检命令审查，并将修改要求交接给研发执行部门。`,
+        output: `🛑 物理边界拦截：当前岗位「${bot.name}」处于独立只读安全边界，禁止执行 ${t.tool}。请使用 fs.read / fs.glob / fs.search 或只读巡检命令审查，并将修改要求交接给研发执行部门。`,
+      };
+    }
+    if (
+      strictReadOnly &&
+      t.tool === "bash.run" &&
+      /(?:^|[;&|]\s*)(?:rm\s+|mv\s+|sed\s+-i|perl\s+-[a-z]*i|git\s+(?:commit|push|reset|clean|rebase|merge|cherry-pick|am|apply)|chmod\s+|chown\s+)/i.test(
+        String(raw.command ?? ""),
+      )
+    ) {
+      return {
+        output: `🛑 物理边界拦截：当前岗位「${bot.name}」处于独立只读安全边界，禁止通过 bash.run 执行改写或破坏性命令（${String(raw.command ?? "").slice(0, 80)}）。请仅运行 git diff / git status / git log / rg 等只读巡检命令。`,
       };
     }
     // Wave 2：隐私飞行模式（拦截一切外网工具、外部 Coding CLI、非本机 MCP 及声明了 network 副作用的插件工具）
     const activeGov = this.deps.governor?.get();
     if (activeGov?.airGapMode) {
-      if (/^(?:web\.|browser\.|webhook\.|share\.|cli\.agent$)/.test(t.tool) || toolMeta?.sideEffect === "network") {
+      if (
+        /^(?:web\.|browser\.|webhook\.|share\.|cli\.agent$)/.test(t.tool) ||
+        (t.tool === "subagent.spawn" && String(raw.mode ?? "") === "cli_worker") ||
+        (t.tool === "subagent.parallel" && Array.isArray(raw.tasks) && raw.tasks.some((x: any) => x?.mode === "cli_worker")) ||
+        toolMeta?.sideEffect === "network"
+      ) {
         return { output: `❌ 隐私飞行模式（Air-Gap）已开启，已拦截外网/云端工具调用（${t.tool}）。如需联网请在「设置 → 系统权限与安全」关闭飞行模式。` };
       }
       if (t.tool.startsWith("mcp:") && !t.tool.startsWith("mcp:computer/")) {
@@ -1281,12 +1401,15 @@ export class BotRuntime {
         env[n] = v;
         if (!used.includes(n)) used.push(n);
       }
-      const sandboxWs = String(raw.cwd ?? "").trim()
-        || this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim()
-        || codingDirList(bot)[0]
-        || this.workspaceOf(bot)
-        || process.cwd();
-      const useSandbox = Boolean(activeGov?.seatbeltSandbox || activeGov?.airGapMode);
+      const ownReadOnlyWs = this.workspaceOf(bot) || tmpdir();
+      const sandboxWs = strictReadOnly
+        ? ownReadOnlyWs
+        : String(raw.cwd ?? "").trim()
+          || this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim()
+          || codingDirList(bot)[0]
+          || this.workspaceOf(bot)
+          || process.cwd();
+      const useSandbox = Boolean(strictReadOnly || activeGov?.seatbeltSandbox || activeGov?.airGapMode);
       args = {
         ...args,
         shownCommand: cmd,
@@ -1628,7 +1751,12 @@ export class BotRuntime {
     if (this.deps.knowledgeBase) {
       builtin("kb.search", "检索用户已添加到本地知识库的文档/笔记/代码文件夹，返回精确文件路径与行号片段。参数: query, limit?");
     }
-    builtin("plan.update", "执行 3 步以上复杂任务时，实时向用户界面推送/更新可视化任务进度清单。参数: title?, steps: [{title, status: pending|in_progress|done|skipped|failed}]");
+    builtin("plan.update", "执行 3 步以上复杂任务时，实时向用户界面推送/更新可视化任务进度清单（自动同步到会话结构化账本）。参数: title?, steps: [{title, status: pending|in_progress|done|skipped|failed}]");
+    builtin("todo.write", "写入/更新当前会话的跨轮持久结构化工程账本（防止多步开发或上下文压缩后遗忘步骤或漏掉测试验收，并实时同步界面顶部进度条）。参数: title?, steps: [{id?, title, status: pending|in_progress|done|skipped|failed, note?, engine?}]");
+    builtin("todo.read", "读取当前会话的结构化进度账本状态。无参数");
+    builtin("subagent.spawn", "派生一个即用即毁、上下文完全隔离的瞬态分身（零侧栏会话污染）。参数: mode（explore=极速只读扫仓防主会话上下文爆破 | cli_worker=驱动本机成熟 Coding CLI 独立施工 | verify=独立运行编译/单测并提炼报错 | oracle=路由顶级深度推理模型做架构/死锁/合规会诊）, task, title?, cwd?, cli?, isolateWorktree?, command?");
+    builtin("subagent.parallel", "Map-Reduce 并行派生 2~8 个瞬态分身同时工作（指向同一 Git 仓库的多个 cli_worker 将自动创建独立 Git Worktree 分支并行施工，零锁冲突）。参数: tasks: [{title?, mode, task, cwd?, cli?, isolateWorktree?, command?}]");
+    builtin("router.status", "查看当前三级认知模型路由（Fast/Coding/Oracle）、本机成熟 Coding CLI 健康熔断矩阵，或传入 query 获取任务策略与部门分诊建议。参数: query?");
     builtin("memory.update", "改一条已存的记忆 / 规范。参数: match（原文里的几个字，用来定位）, content（改成什么）, bot?, section?, scope?（section=部门共享 / all=全局共享）");
     builtin("memory.forget", "删掉一条已存的记忆 / 规范。参数: match（原文里的几个字）, bot?, section?, scope?（section=部门共享 / all=全局共享）");
     builtin("remember", "同 memory.add");
@@ -2093,7 +2221,7 @@ export class BotRuntime {
         return { writeRoots: [ownWs] };
       }
       return {
-        error: `🛑 物理边界拦截：当前岗位「${bot.name}」处于独立只读审阅/合规边界（computer=off），禁止修改或创建外部工程路径（${abs}）。请仅输出审查结论并交接研发部门修改${ownWs ? `（如需保存审查报告草稿可写入专属工作区 ${ownWs}）` : ""}。`,
+        error: `🛑 物理边界拦截：当前岗位「${bot.name}」处于独立只读安全边界，禁止修改或创建外部工程路径（${abs}）。请仅输出审查结论并交接研发部门修改${ownWs ? `（如需保存审查报告草稿可写入专属工作区 ${ownWs}）` : ""}。`,
       };
     }
     if (this.pathInWorkspace(bot, abs)) {
@@ -3323,21 +3451,107 @@ export class BotRuntime {
       this.deps.memory.update(ns, hit.id, content);
       return { output: `已修改：${hit.content} → ${content}\n查看 / 修改：${link}` };
     }
-    if (t.tool === "plan.update") {
+    if (t.tool === "plan.update" || t.tool === "todo.write") {
       const rawSteps = Array.isArray(args.steps) ? args.steps : [];
-      const validStatus = new Set(["pending", "in_progress", "done", "skipped", "failed"]);
-      const steps = rawSteps
-        .map((s: any) => ({
-          title: String(s?.title ?? s?.text ?? "").trim(),
-          status: (validStatus.has(String(s?.status)) ? String(s.status) : "pending") as "pending" | "in_progress" | "done" | "skipped" | "failed",
-        }))
-        .filter((s) => s.title)
-        .slice(0, 12);
-      if (!steps.length) return { output: "❌ plan.update 需要非空的 steps 数组" };
-      const title = args.title ? String(args.title).trim().slice(0, 60) : undefined;
-      if (sessionId) this.deps.onPlanUpdate?.({ sessionId, botId: bot.id, title, steps });
-      const done = steps.filter((s) => s.status === "done").length;
-      return { output: `已更新任务进度面板（${done}/${steps.length} 完成）` };
+      const sid = sessionId || turn?.sessionId || "default";
+      const plan = this.todoLedger.upsert(sid, bot.id, {
+        title: args.title ? String(args.title) : undefined,
+        steps: rawSteps,
+      });
+      if (!plan.steps.length) return { output: `❌ ${t.tool} 需要非空的 steps 数组` };
+      if (sessionId) {
+        this.deps.onPlanUpdate?.({
+          sessionId,
+          botId: bot.id,
+          title: plan.title,
+          steps: plan.steps.map((s) => ({ title: s.title, status: s.status })),
+        });
+      }
+      return { output: this.todoLedger.formatSummaryOutput(plan) };
+    }
+    if (t.tool === "todo.read") {
+      const sid = sessionId || turn?.sessionId || "default";
+      const plan = this.todoLedger.get(sid);
+      if (!plan || !plan.steps.length) return { output: "当前会话暂无活动的结构化进度账本（可用 todo.write 创建）。" };
+      return { output: this.todoLedger.formatSummaryOutput(plan) };
+    }
+    if (t.tool === "subagent.spawn") {
+      const modeRaw = String(args.mode ?? "explore").trim() as SubagentMode;
+      const spec: SubagentTaskSpec = {
+        title: args.title ? String(args.title) : undefined,
+        mode: modeRaw,
+        task: String(args.task ?? args.prompt ?? args.message ?? ""),
+        cwd: args.cwd ? String(args.cwd) : undefined,
+        cli: args.cli ? String(args.cli) : undefined,
+        isolateWorktree: args.isolateWorktree === true,
+        command: args.command ? String(args.command) : undefined,
+      };
+      const subTurn: TurnCtx = { ...(turn ?? {}), sources: turn?.sources ?? [], sessionId };
+      const res = await this.subagents.spawnOne(bot, spec, subTurn);
+      return { output: `${res.ok ? "" : "❌ "}${this.subagents.formatSingleReport(res)}` };
+    }
+    if (t.tool === "subagent.parallel") {
+      const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+      const specs: SubagentTaskSpec[] = rawTasks.map((item: any, idx: number) => ({
+        id: item?.id ? String(item.id) : `p-${idx + 1}`,
+        title: item?.title ? String(item.title) : undefined,
+        mode: (["explore", "cli_worker", "verify", "oracle"].includes(String(item?.mode)) ? String(item.mode) : "explore") as SubagentMode,
+        task: String(item?.task ?? item?.prompt ?? ""),
+        cwd: item?.cwd ? String(item.cwd) : undefined,
+        cli: item?.cli ? String(item.cli) : undefined,
+        isolateWorktree: item?.isolateWorktree === true ? true : undefined,
+        command: item?.command ? String(item.command) : undefined,
+      }));
+      const subTurn: TurnCtx = { ...(turn ?? {}), sources: turn?.sources ?? [], sessionId };
+      const batch = await this.subagents.spawnParallel(bot, specs, subTurn);
+      return { output: `${batch.ok ? "" : "❌ "}${batch.formatted}` };
+    }
+    if (t.tool === "router.status") {
+      const gov = this.deps.governor?.get();
+      const snap = await this.smartRouter.snapshot({
+        providers: this.deps.providers.list(),
+        preferMatureCliForCoding: gov?.preferMatureCliForCoding !== false,
+        enableSmartTierRouting: gov?.enableSmartTierRouting !== false,
+        maxParallelSubagents: gov?.maxParallelSubagents ?? 4,
+        airGapMode: !!gov?.airGapMode,
+      });
+      const lines = [
+        `【智能路由与成熟 CLI 矩阵态势】`,
+        `- 策略：成熟 CLI 优先=${snap.preferMatureCliForCoding ? "开启" : "关闭"} · 三级认知路由=${snap.enableSmartTierRouting ? "开启" : "关闭"} · 并行分身上限=${snap.maxParallelSubagents}`,
+        `- Fast 极速探路层：${snap.tiers.fast ? `${snap.tiers.fast.name}${snap.tiers.fast.model ? ` (${snap.tiers.fast.model})` : ""}` : "未配置"}`,
+        `- Coding 主力编码层：${snap.tiers.coding ? `${snap.tiers.coding.name}${snap.tiers.coding.model ? ` (${snap.tiers.coding.model})` : ""}` : "未配置"}`,
+        `- Oracle 深度会诊层：${snap.tiers.oracle ? `${snap.tiers.oracle.name}${snap.tiers.oracle.model ? ` (${snap.tiers.oracle.model})` : ""}` : "未配置"}`,
+        `- 就绪成熟 Coding CLI（${snap.readyClis.length} 款）：${
+          snap.readyClis.length
+            ? snap.readyClis
+                .map((c) => `${c.id}[${c.healthy ? "健康" : `冷却剩余 ${c.cooldownSecLeft}s`}]`)
+                .join(" · ")
+            : "暂无（可在设置 → 模型刷新探测）"
+        }`,
+      ];
+      const q = String(args.query ?? "").trim();
+      if (q) {
+        const projectRoot = this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim();
+        const allBots = this.deps.store.listBots();
+        const uniqueSecs = new Set(allBots.map((b) => sectionOf(b)).filter(Boolean));
+        const cls = this.smartRouter.classifyEngineeringStrategy({
+          query: q,
+          hasProjectDir: Boolean(bot.agentCwd || projectRoot),
+          readyClis: snap.readyClis.filter((c) => c.healthy).map((c) => c.id),
+          preferMatureCli: snap.preferMatureCliForCoding,
+          hasMultiDepartments: uniqueSecs.size >= 2,
+        });
+        const triage = this.smartRouter.triageDepartments(q, allBots, bot.id);
+        lines.push(`- 任务策略判定：${cls.strategy} → ${cls.reason}`);
+        if (triage.length) {
+          lines.push(
+            `- 部门/岗位匹配：${triage
+              .map((m) => `${m.section}/@${m.botName}${m.isChief ? "(主管)" : ""}${m.isReadOnlyReviewer ? "[只读审阅]" : ""}`)
+              .join(" → ")}`,
+          );
+        }
+      }
+      return { output: lines.join("\n") };
     }
     if (t.tool === "kb.search") {
       if (!this.deps.knowledgeBase) return { output: "（未启用本地知识库）" };
@@ -3507,11 +3721,18 @@ export class BotRuntime {
    * 可选外包改仓（聊天里的 cli.agent）；原生改仓走 fs.write / fs.edit。
    * 无人值守直接拒绝。
    */
-  async runCodingJob(bot: Bot, args: Record<string, unknown>, turn: TurnCtx): Promise<{ ok: boolean; output: string; cwd?: string }> {
+  async runCodingJob(
+    bot: Bot,
+    args: Record<string, unknown>,
+    turn: TurnCtx,
+  ): Promise<{ ok: boolean; output: string; cwd?: string; cliUsed?: string }> {
     const task = String(args.task ?? args.prompt ?? args.message ?? "").trim();
     if (!task) return { ok: false, output: "cli.agent 需要 task（要改什么、验收标准）" };
     if (!this.deps.consent) return { ok: false, output: "❌ 没有授权中心，拒绝派工 Coding CLI。" };
-    if (isCliAgentBusy(bot.id)) return { ok: false, output: "❌ 该 bot 已有一个 cli.agent 在跑，等它结束再派" };
+    const slotId = args.slotId ? String(args.slotId).trim() : undefined;
+    if (isCliAgentBusy(bot.id, slotId)) {
+      return { ok: false, output: "❌ 该 bot 已有一个 cli.agent 在跑，等它结束再派（多任务并行请使用 subagent.parallel 开启独立 Worktree 槽位）" };
+    }
 
     const projectRoot = this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value;
     let cwdRaw: string;
@@ -3529,7 +3750,8 @@ export class BotRuntime {
     }
 
     const preferred = parseCliName(args.cli ?? args.cliName) ?? bot.agentCli;
-    const cli = preferred ? await pickInstalledCli(preferred) : await pickInstalledCli();
+    const cliSel = await this.smartRouter.selectBestCodingCli({ preferred });
+    const cli = cliSel.cli ?? (preferred ? await pickInstalledCli(preferred) : await pickInstalledCli());
     if (!cli) {
       return {
         ok: false,
@@ -3553,7 +3775,7 @@ export class BotRuntime {
     // 先完成审批再获取目录排他锁：绝不允许处于等待人工审批状态的任务占住 cwd 锁把前台会话或并行队友饿死
     let viaPathGrant = false;
     const r = await this.deps.consent.requestCliAgent(bot.id, cwd, desc, {
-      reasons: ["将启动外部 Coding CLI（可选外包），可在该目录读写文件并执行命令", "「总是允许此目录」后，写文件、开后台终端、打字和派工都不再问；普通配置和保险库密钥会进入这个终端的环境"],
+      reasons: ["将启动外部 Coding CLI（成熟编码引擎），可在该目录读写文件并执行命令", "「总是允许此目录」后，写文件、开后台终端、打字和派工都不再问；普通配置和保险库密钥会进入这个终端的环境"],
       unattended: !!turn.unattended,
     });
     if (!r.granted) {
@@ -3568,10 +3790,10 @@ export class BotRuntime {
     // 目录信任二次派工：不再弹窗，但仍给模型/用户一条可见摘要（避免完全静默）
     if (viaPathGrant) {
       turn.onToolProgress?.(
-        `已信任目录，直接派工 ${cli} → ${cwd}${fellBack ? `（偏好 ${preferred} 未就绪，已换）` : ""}\n${task.slice(0, 200)}`,
+        `已信任目录，直接派工 ${cli} → ${cwd}${fellBack ? `（偏好 ${preferred} 未就绪或冷却中，已换）` : ""}\n${task.slice(0, 200)}`,
       );
     } else if (fellBack) {
-      turn.onToolProgress?.(`偏好 ${preferred} 未就绪，改用 ${cli}`);
+      turn.onToolProgress?.(`偏好 ${preferred} 未就绪或冷却中，已智能切换至 ${cli}`);
     }
 
     const secMem = sectionOf(bot) ? this.deps.memory.list(`section:${sectionOf(bot)}`) : [];
@@ -3582,72 +3804,116 @@ export class BotRuntime {
       .filter(Boolean);
     const constraints = rules.length ? rules.map((r) => `- ${r}`).join("\n").slice(0, 1800) : undefined;
     const thread = this.deps.codingThreads?.get(bot.id, cwd);
-    const knownSession = thread?.sessions[cli];
-    const resume = shouldResume({ pref: bot.agentResume, task, sessionId: knownSession });
+    const forceFresh = args.fresh === true;
+    const knownSession = forceFresh ? undefined : thread?.sessions[cli];
+    const resume = !forceFresh && shouldResume({ pref: bot.agentResume, task, sessionId: knownSession });
     const promptBase = { task, cwd, botName: bot.name, constraints };
     const freshPrompt = buildAgentPrompt({ ...promptBase, brief: threadBrief(thread) });
     const brief = threadBrief(thread);
-    const promptText = this.deps.codingPresence
+    const useForegroundPresence = !slotId && Boolean(this.deps.codingPresence);
+    const promptText = useForegroundPresence
       ? presenceTaskLine(task, { brief })
       : resume ? buildAgentPrompt({ ...promptBase, resume: true }) : freshPrompt;
 
     const t0 = Date.now();
+    let activeCli = cli;
+    let runtimeFailoverNote = "";
     try {
+      const env = this.terminalEnv(bot, cwd, !!turn.unattended);
       const agentReq = {
         task,
         cwd,
-        cli,
+        cli: activeCli,
         botName: bot.name,
         constraints,
         promptText,
         fallbackPrompt: resume ? freshPrompt : undefined,
         resumeId: resume ? knownSession : undefined,
-        createSessionId: !resume && cli === "claude" ? randomUUID() : undefined,
+        createSessionId: !resume && activeCli === "claude" ? randomUUID() : undefined,
         timeoutMs: timeoutMin * 60_000,
         signal: turn.signal,
         harnessHome,
         onProgress: turn.onToolProgress,
-        env: this.terminalEnv(bot, cwd, !!turn.unattended),
+        env,
+        ...(slotId ? { slotId } : {}),
       };
-      const result = this.deps.codingPresence
-        ? await this.deps.codingPresence.dispatch(bot.id, agentReq)
+      let result = useForegroundPresence
+        ? await this.deps.codingPresence!.dispatch(bot.id, agentReq)
         : await runCliAgent(bot.id, agentReq);
+
+      const firstOk = result.ok && !result.cancelled && !result.timedOut;
+      this.smartRouter.recordCliOutcome(activeCli, firstOk || Boolean(result.cancelled), result.output);
+
+      // 跨成熟 CLI 自动容灾切换：若首选 CLI 因额度耗尽/429/未登录报错，立即平滑切换到本机另一款健康就绪的旗舰 CLI
+      if (
+        !firstOk &&
+        !result.cancelled &&
+        !turn.signal?.aborted &&
+        isFailoverEligibleCliError(result.output) &&
+        this.deps.governor?.get().autoFallbackProvider !== false
+      ) {
+        const backupSel = await this.smartRouter.selectBestCodingCli({ exclude: [activeCli] });
+        if (backupSel.cli && backupSel.cli !== activeCli) {
+          const prevCli = activeCli;
+          activeCli = backupSel.cli;
+          runtimeFailoverNote = `（⚡ 智能容灾：${prevCli} 触发限流或异常，已自动切换至备用成熟 CLI「${activeCli}」完成执行）`;
+          turn.onToolProgress?.(runtimeFailoverNote);
+          result = await runCliAgent(bot.id, {
+            ...agentReq,
+            cli: activeCli,
+            promptText: freshPrompt,
+            fallbackPrompt: undefined,
+            resumeId: undefined,
+            createSessionId: activeCli === "claude" ? randomUUID() : undefined,
+            ...(slotId ? { slotId } : {}),
+          });
+          this.smartRouter.recordCliOutcome(activeCli, result.ok && !result.cancelled && !result.timedOut, result.output);
+        }
+      }
+
       this.deps.audit?.append({
         botId: bot.id,
         cap: "cli:agent",
         action: "cli.agent",
-        args: `${cli} ${cwd} ${task.slice(0, 120)}`,
+        args: `${activeCli} ${cwd} ${task.slice(0, 120)}`,
         granted: true,
         ok: result.ok,
         latencyMs: Date.now() - t0,
-        detail: `${result.cancelled ? "cancelled" : result.timedOut ? "timeout" : `exit ${result.exitCode}`}${viaPathGrant ? ";path-grant" : ""}${resume ? ";resume" : ""}${result.resumedThenFresh ? ";resume-fallback" : ""}${result.reused ? ";resident-reuse" : result.keptAlive ? ";resident" : ""}`,
+        detail: `${result.cancelled ? "cancelled" : result.timedOut ? "timeout" : `exit ${result.exitCode}`}${viaPathGrant ? ";path-grant" : ""}${resume ? ";resume" : ""}${result.resumedThenFresh ? ";resume-fallback" : ""}${runtimeFailoverNote ? ";cli-failover" : ""}${result.reused ? ";resident-reuse" : result.keptAlive ? ";resident" : ""}`,
       });
       if (this.deps.codingThreads && !result.cancelled) {
         this.deps.codingThreads.save(nextCodingThread(thread, {
           botId: bot.id,
           cwd,
-          cli,
+          cli: activeCli,
           task,
           summary: result.output,
           sessionId: result.sessionId,
           keepGoal: !wantsFreshTask(task) && task.trim().length < 16 && !!thread?.goal,
         }));
       }
-      if (result.ok && !result.cancelled) {
+      if (result.ok && !result.cancelled && !slotId) {
         this.recordSessionOrBotWorkDir(bot, turn.sessionId, cwd, {
-          cli,
+          cli: activeCli,
           clearOnceResume: bot.agentResume === "once",
         });
       }
+      const repoTruth =
+        result.ok && !result.cancelled ? await summarizeRepoChanges(cwd).catch(() => "") : "";
+      const appendRepoTruth =
+        repoTruth && !repoTruth.includes("不是 git 仓库") && !result.output.includes("【仓库改动】")
+          ? repoTruth
+          : "";
       const head = [
-        viaPathGrant ? `（目录已信任，本次未再弹窗 · ${cli}）` : "",
-        resume && !this.deps.codingPresence && !result.resumedThenFresh ? `（续 ${cli} 会话）` : "",
-        result.reused ? `（打进还开着的 ${cli} 终端，没有重新启动）` : "",
-        result.keptAlive && !result.reused ? `（${cli} 终端已打开，屏幕和界面上是同一块）` : "",
+        runtimeFailoverNote,
+        viaPathGrant ? `（目录已信任，本次未再弹窗 · ${activeCli}）` : "",
+        resume && !useForegroundPresence && !result.resumedThenFresh && !runtimeFailoverNote ? `（续 ${activeCli} 会话）` : "",
+        result.reused ? `（打进还开着的 ${activeCli} 终端，没有重新启动）` : "",
+        result.keptAlive && !result.reused ? `（${activeCli} 终端已打开，屏幕和界面上是同一块）` : "",
       ].filter(Boolean).join("\n");
       const envNote = this.terminalEnvNote(bot, cwd, !!result.reused);
-      const output = [head, envNote, result.output].filter(Boolean).join("\n");
-      return { ok: result.ok && !result.cancelled && !result.timedOut, output, cwd };
+      const output = [head, envNote, result.output, appendRepoTruth].filter(Boolean).join("\n\n");
+      return { ok: result.ok && !result.cancelled && !result.timedOut, output, cwd, cliUsed: activeCli };
     } catch (e) {
       const msg = e instanceof CliAgentPathError ? e.message : e instanceof Error ? e.message : String(e);
       this.deps.audit?.append({

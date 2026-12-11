@@ -29,6 +29,21 @@ interface GovernorState {
   autoSnapshotBeforeShell: boolean;
   delegationIdleTimeoutSec?: number;
   delegationMaxTimeoutMin?: number;
+  preferMatureCliForCoding?: boolean;
+  enableSmartTierRouting?: boolean;
+  maxParallelSubagents?: number;
+}
+
+interface RouterSnapState {
+  preferMatureCliForCoding: boolean;
+  enableSmartTierRouting: boolean;
+  maxParallelSubagents: number;
+  tiers: {
+    fast: { providerId: string; name: string; model?: string; reason: string } | null;
+    coding: { providerId: string; name: string; model?: string; reason: string } | null;
+    oracle: { providerId: string; name: string; model?: string; reason: string } | null;
+  };
+  readyClis: Array<{ id: string; label: string; healthy: boolean; cooldownSecLeft: number; lastError?: string; rankScore: number }>;
 }
 
 interface WsSnap {
@@ -51,7 +66,9 @@ export function ExtremeGovernancePanel() {
   const [turnsInput, setTurnsInput] = useState("0");
   const [toolRoundsInput, setToolRoundsInput] = useState("0");
   const [idleSecInput, setIdleSecInput] = useState("180");
-  const [maxMinInput, setMaxMinInput] = useState("30");
+  const [maxMinInput, setMaxMinInput] = useState("60");
+  const [maxParallelInput, setMaxParallelInput] = useState("4");
+  const [routerSnap, setRouterSnap] = useState<RouterSnapState | null>(null);
   const [todayTokens, setTodayTokens] = useState<number | null>(null);
   const [busySnap, setBusySnap] = useState(false);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
@@ -60,13 +77,14 @@ export function ExtremeGovernancePanel() {
   const load = async () => {
     const api = getBridge();
     if (!api) return;
-    const [g, tid, sb, fts, sl, usg] = await Promise.all([
+    const [g, tid, sb, fts, sl, usg, rSnap] = await Promise.all([
       api.extreme.governorGet().catch(() => null),
       api.extreme.touchIdStatus().catch(() => ({ available: false })),
       api.extreme.seatbeltStatus?.().catch(() => ({ available: false })) ?? Promise.resolve({ available: false }),
       api.extreme.searchStats().catch(() => null),
       api.extreme.snapshotList().catch(() => []),
       api.usage?.summary?.().catch(() => null),
+      api.extreme.routerStatus?.().catch(() => null) ?? Promise.resolve(null),
     ]);
     if (g) {
       setGov(g as GovernorState);
@@ -74,7 +92,11 @@ export function ExtremeGovernancePanel() {
       setTurnsInput(String(g.maxSessionTurns || 0));
       setToolRoundsInput(String(g.maxToolRoundsPerTurn || 0));
       setIdleSecInput(String(g.delegationIdleTimeoutSec ?? 180));
-      setMaxMinInput(String(g.delegationMaxTimeoutMin ?? 30));
+      setMaxMinInput(String(g.delegationMaxTimeoutMin ?? 60));
+      setMaxParallelInput(String(g.maxParallelSubagents ?? 4));
+    }
+    if (rSnap) {
+      setRouterSnap(rSnap as RouterSnapState);
     }
     setTouchIdAvail(!!tid?.available);
     setSeatbeltAvail(!!sb?.available);
@@ -279,17 +301,147 @@ export function ExtremeGovernancePanel() {
               {gov.autoSnapshotBeforeShell ? "已开启" : "关闭"}
             </span>
           </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              void updateGov(
+                { preferMatureCliForCoding: !(gov.preferMatureCliForCoding ?? true) },
+                !(gov.preferMatureCliForCoding ?? true)
+                  ? "已开启成熟 Coding CLI 优先驱动（多文件工程直接调度 Codex/Claude/Cursor/Agy）"
+                  : "已切换为内置编辑器优先模式",
+              )
+            }
+            className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors ${
+              (gov.preferMatureCliForCoding ?? true)
+                ? "border-indigo-500/45 bg-indigo-500/10"
+                : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              <Plug className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500" />
+              <div>
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                  <span>成熟 Coding CLI 优先驱动</span>
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-500">极限工程</span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+                  复杂代码开发优先驱动本机已装好的 Claude Code / Codex / Cursor / Agy 施工，遇额度限流自动跨 CLI 容灾切换。
+                </div>
+              </div>
+            </div>
+            <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${(gov.preferMatureCliForCoding ?? true) ? "bg-indigo-600 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
+              {(gov.preferMatureCliForCoding ?? true) ? "已开启" : "关闭"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              void updateGov(
+                { enableSmartTierRouting: !(gov.enableSmartTierRouting ?? true) },
+                "已更新三级认知智能路由（Fast / Coding / Oracle）",
+              )
+            }
+            className={`flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors ${
+              (gov.enableSmartTierRouting ?? true)
+                ? "border-cyan-500/45 bg-cyan-500/10"
+                : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-cyan-500" />
+              <div>
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                  <span>三级认知分层路由 + 瞬态 Subagent</span>
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-500">推荐</span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--fg-muted)]">
+                  扫仓探路分身走 Fast 极速模型，主力编码走 Coding 层，架构难点与跨部门审阅自动切 Oracle 顶级推理模型。
+                </div>
+              </div>
+            </div>
+            <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${(gov.enableSmartTierRouting ?? true) ? "bg-cyan-600 text-white" : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"}`}>
+              {(gov.enableSmartTierRouting ?? true) ? "已开启" : "关闭"}
+            </span>
+          </button>
         </div>
+
+        {/* 实时三级路由与成熟 CLI 健康矩阵态势 */}
+        {routerSnap && (
+          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--fg-primary)]">智能路由与成熟 CLI 实时健康矩阵</span>
+              {routerSnap.readyClis.some((c) => !c.healthy) && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await getBridge()?.extreme.routerResetHealth?.();
+                    await load();
+                    pushToast({ tone: "success", title: "已重置 CLI 与模型熔断冷却状态" });
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--accent)] hover:border-[var(--accent)]"
+                >
+                  <RefreshCw className="h-3 w-3" /> 重置限流冷却
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-3">
+              <div className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                <div className="text-[10px] text-[var(--fg-muted)]">🔍 Fast 极速探路层</div>
+                <div className="truncate font-mono font-medium text-[var(--fg-primary)]">
+                  {routerSnap.tiers.fast ? `${routerSnap.tiers.fast.name}${routerSnap.tiers.fast.model ? ` · ${routerSnap.tiers.fast.model}` : ""}` : "未配置"}
+                </div>
+              </div>
+              <div className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                <div className="text-[10px] text-[var(--fg-muted)]">⚡ Coding 主力工程层</div>
+                <div className="truncate font-mono font-medium text-[var(--fg-primary)]">
+                  {routerSnap.tiers.coding ? `${routerSnap.tiers.coding.name}${routerSnap.tiers.coding.model ? ` · ${routerSnap.tiers.coding.model}` : ""}` : "未配置"}
+                </div>
+              </div>
+              <div className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
+                <div className="text-[10px] text-[var(--fg-muted)]">🧠 Oracle 深度会诊层</div>
+                <div className="truncate font-mono font-medium text-[var(--fg-primary)]">
+                  {routerSnap.tiers.oracle ? `${routerSnap.tiers.oracle.name}${routerSnap.tiers.oracle.model ? ` · ${routerSnap.tiers.oracle.model}` : ""}` : "未配置"}
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10.5px]">
+              <span className="text-[var(--fg-muted)]">就绪成熟 CLI：</span>
+              {routerSnap.readyClis.length === 0 ? (
+                <span className="text-[var(--fg-muted)]">暂未检出已登录 CLI（可在「设置 → 模型与引擎」刷新探测）</span>
+              ) : (
+                routerSnap.readyClis.map((c) => (
+                  <span
+                    key={c.id}
+                    title={c.lastError || `${c.label} (评分 ${c.rankScore})`}
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] ${
+                      c.healthy
+                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                        : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                    }`}
+                  >
+                    {c.healthy ? <Check className="h-2.5 w-2.5" /> : <RotateCcw className="h-2.5 w-2.5" />}
+                    {c.id}
+                    {!c.healthy ? ` (冷却 ${c.cooldownSecLeft}s)` : ""}
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+        )}
 
         {/* 防超支自动熔断阈值 */}
         <form
           id="sec-budget"
           onSubmit={async (e) => {
             e.preventDefault();
-            const clampedIdle = Math.min(900, Math.max(60, Number.parseInt(idleSecInput, 10) || 180));
-            const clampedMaxMin = Math.min(120, Math.max(5, Number.parseInt(maxMinInput, 10) || 30));
+            const clampedIdle = Math.min(1800, Math.max(60, Number.parseInt(idleSecInput, 10) || 180));
+            const clampedMaxMin = Math.min(480, Math.max(5, Number.parseInt(maxMinInput, 10) || 60));
+            const clampedParallel = Math.min(8, Math.max(1, Number.parseInt(maxParallelInput, 10) || 4));
             setIdleSecInput(String(clampedIdle));
             setMaxMinInput(String(clampedMaxMin));
+            setMaxParallelInput(String(clampedParallel));
             await updateGov(
               {
                 maxDailyTokens: Math.max(0, Number.parseInt(dailyInput, 10) || 0),
@@ -297,8 +449,9 @@ export function ExtremeGovernancePanel() {
                 maxToolRoundsPerTurn: Math.max(0, Number.parseInt(toolRoundsInput, 10) || 0),
                 delegationIdleTimeoutSec: clampedIdle,
                 delegationMaxTimeoutMin: clampedMaxMin,
+                maxParallelSubagents: clampedParallel,
               },
-              "已保存熔断上限与协作委派心跳超时策略",
+              "已保存熔断上限、并行 Subagent 槽位与心跳超时策略",
             );
           }}
           className="scroll-mt-4 space-y-2.5 border-t border-[var(--border-subtle)] pt-3"
@@ -428,6 +581,20 @@ export function ExtremeGovernancePanel() {
                   step={5}
                   value={maxMinInput}
                   onChange={(e) => setMaxMinInput(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div className="min-w-36 flex-1">
+                <label className="mb-1 block text-[11px] text-[var(--fg-muted)]">
+                  并行 Subagent 槽位（1–8）
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  step={1}
+                  value={maxParallelInput}
+                  onChange={(e) => setMaxParallelInput(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
                 />
               </div>

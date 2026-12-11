@@ -38,6 +38,7 @@ export interface BotPermissionInput {
   isMaster?: boolean;
   chiefOfStaff?: boolean;
   computer?: Bot["computer"];
+  readOnlyBoundary?: boolean;
   agentCwd?: string;
   agentDirs?: string[];
   untrustedTemplate?: boolean;
@@ -55,6 +56,7 @@ export interface BotPermissionRecommendation {
   allowCommands: string[];
   trustedDirs: string[];
   recommendedComputer?: "host" | "off";
+  recommendedReadOnlyBoundary?: boolean;
   disabledPlugins: string[];
   disabledMcpServers: string[];
   disabledSkills: string[];
@@ -237,6 +239,8 @@ export function classifyBotRoleProfile(bot: BotPermissionInput): BotPermissionPr
  * - 运行时硬拦截 cli.agent、交互终端与外部工程目录写删操作（仅允许在自身私有草稿箱输出审计报告）。
  */
 export function isStrictReadOnlyBot(bot: BotPermissionInput): boolean {
+  if (bot.readOnlyBoundary === true) return true;
+  if (bot.readOnlyBoundary === false) return false;
   if (bot.computer && bot.computer !== "off") return false;
   if (classifyBotRoleProfile(bot) === "reviewer") return true;
   if (
@@ -335,6 +339,7 @@ export function inferBotPermissionProfile(
       allowCommands: [],
       trustedDirs: [],
       recommendedComputer: "off",
+      recommendedReadOnlyBoundary: false,
       disabledPlugins: [],
       disabledMcpServers: computerDisabled,
       disabledSkills: [],
@@ -382,6 +387,9 @@ export function inferBotPermissionProfile(
     }
   }
 
+  const recommendedReadOnlyBoundary =
+    bot.readOnlyBoundary !== undefined ? bot.readOnlyBoundary : profileId === "reviewer";
+
   return {
     profileId,
     label: meta.label,
@@ -391,6 +399,7 @@ export function inferBotPermissionProfile(
     allowCommands,
     trustedDirs,
     recommendedComputer,
+    recommendedReadOnlyBoundary,
     ...scoped,
   };
 }
@@ -410,7 +419,7 @@ export function applyBotPermissionProfile(opts: {
   resetAutoGrants?: boolean;
 }): {
   recommendation: BotPermissionRecommendation;
-  botPatch: Pick<Bot, "disabledPlugins" | "disabledMcpServers" | "disabledSkills" | "computer">;
+  botPatch: Pick<Bot, "disabledPlugins" | "disabledMcpServers" | "disabledSkills" | "computer" | "readOnlyBoundary">;
 } {
   const { bot, consent, env, modeOverride, resetAutoGrants } = opts;
   const rec = inferBotPermissionProfile(bot, env);
@@ -459,12 +468,21 @@ export function applyBotPermissionProfile(opts: {
     consent.grantTermOpenPath(bot.id, dir);
   }
 
-  const nextComputer: Bot["computer"] =
-    bot.computer && bot.computer !== "off"
-      ? bot.computer
-      : rec.recommendedComputer === "host"
-        ? "host"
+  const nextReadOnly =
+    bot.readOnlyBoundary !== undefined
+      ? bot.readOnlyBoundary
+      : rec.recommendedReadOnlyBoundary
+        ? true
         : undefined;
+
+  const nextComputer: Bot["computer"] =
+    nextReadOnly
+      ? undefined
+      : bot.computer && bot.computer !== "off"
+        ? bot.computer
+        : rec.recommendedComputer === "host"
+          ? "host"
+          : undefined;
 
   // 若该角色启用了桌面挂载，则确保内置 computer MCP 不被误屏蔽
   const finalDisabledMcps = nextComputer
@@ -482,6 +500,7 @@ export function applyBotPermissionProfile(opts: {
       disabledMcpServers: finalDisabledMcps,
       disabledSkills: rec.disabledSkills,
       ...(nextComputer ? { computer: nextComputer } : {}),
+      ...(nextReadOnly !== undefined ? { readOnlyBoundary: nextReadOnly } : {}),
     },
   };
 }

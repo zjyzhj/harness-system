@@ -98,6 +98,10 @@ export interface RuntimeDeps {
   onIssueReviewDispatch?: (issueId: string) => void;
   /** Wave 2：预算熔断 / 飞行模式 / 影子演练 / 分层路由治理器 */
   governor?: import("../budget-governor").BudgetGovernor;
+  /** 三级认知模型与成熟 Coding CLI 健康熔断智能路由器 */
+  smartRouter?: import("../smart-router").SmartRouter;
+  /** 会话级结构化任务进度账本（跨多轮与上下文压缩持久保持步骤状态） */
+  todoLedger?: import("../turn-todo").SessionTodoLedger;
   /** 出站与工具返回 DLP 脱敏网关（防密钥泄漏给云端模型或外发渠道） */
   dlp?: import("../dlp-guard").DlpGuard;
   /** Dry-Run 影子演练真实暂存队列（支持 Diff 预览与一键批准执行） */
@@ -151,6 +155,12 @@ export interface RuntimeOptions {
   unattended?: boolean;
   /** 内部：本轮走原生 function calling（影响工具说明的写法） */
   nativeTools?: boolean;
+  /** 内部：本轮为瞬态只读 Subagent（Explore / Oracle），仅暴露只读检索工具且不触发额外记忆落盘 */
+  readOnlySubagent?: boolean;
+  /** 内部：本轮智能路由强制指定的认知层（fast / coding / oracle） */
+  cognitiveTier?: "fast" | "coding" | "oracle";
+  /** 内部：当前会话 ID（供易变上下文精准注入该会话的 Todo 结构化进度账本） */
+  sessionId?: string;
   /** G12-M：检查器诊断（重连 / 引擎），不进气泡 */
   onDiag?: (ev: { kind: "reconnect" | "engine" | "error"; title: string; detail?: string }) => void;
 }

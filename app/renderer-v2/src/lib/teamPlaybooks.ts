@@ -17,6 +17,7 @@ export interface PlaybookMemberSpec {
   chiefOfStaff?: boolean;
   managedSections?: string[];
   modelHint?: string;
+  readOnlyBoundary?: boolean;
   computer?: PlaybookComputerMode;
   reasoning?: PlaybookReasoningMode;
   permissionMode?: PlaybookPermissionMode;

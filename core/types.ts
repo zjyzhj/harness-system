@@ -96,6 +96,13 @@ export interface Bot {
    * off = 不接；host = 本机 Mac；desktop-local = 本机 Linux 容器；desktop-cloud = 云端（可先空）。
    */
   computer?: "off" | "host" | "desktop-local" | "desktop-cloud";
+  /**
+   * 物理只读审阅/风控/合规安全边界（与桌面 GUI 键鼠操控 computer 解耦）：
+   * - true：物理禁止改写外部工程文件、禁止启动写仓 Coding CLI / 交互终端，bash.run 强制挂载只读内核沙箱，且不继承主控 Always 写提权；
+   * - false：显式开放工程与终端读写（受审批档保护）；
+   * - undefined：按角色职责画像自动推断（纯审阅/合规岗默认只读）。
+   */
+  readOnlyBoundary?: boolean;
 }
 
 /** 分享 / 开箱依赖声明：只带名单与说明，不含密钥或 env 值 */
@@ -584,5 +591,35 @@ export interface Group {
   admin: string;          // "user" 或 bot id
   createdAt: number;
   settings?: { goal?: string; relay?: boolean; maxTurns?: number; moderator?: string; heldBotIds?: string[] };
+}
+
+/** 持久化一等公民部门（Department）定义：供组织架构师、侧边栏、全息团队地图与运行时调度共用 */
+export interface DepartmentRecord {
+  name: string;
+  mission?: string;
+  boundaryNote?: string;
+  color?: string;
+  defaultCwd?: string;
+  updatedAt: number;
+}
+
+export interface OrgSnapshotBotEntry {
+  bot: Bot;
+  consentMode: "ask" | "auto" | "always";
+  allowBrowser: boolean;
+  cliAgentPaths: string[];
+  termOpenPaths: string[];
+}
+
+/** 组织架构变更前自动落盘的可逆快照（支持一键回滚现网编制、权限、群聊、例行与流水线） */
+export interface OrgDeploymentSnapshot {
+  id: string;
+  label: string;
+  createdAt: number;
+  bots: OrgSnapshotBotEntry[];
+  departments: DepartmentRecord[];
+  groups: Group[];
+  taskIds: string[];
+  pipelineIds: string[];
 }
 

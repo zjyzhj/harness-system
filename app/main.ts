@@ -4819,6 +4819,9 @@ ipcMain.handle("bots:create", async (_e, text: string, opts?: { name?: string; r
   if (permPatch.disabledMcpServers?.length) permEntityPatch.disabledMcpServers = permPatch.disabledMcpServers;
   if (permPatch.disabledSkills?.length) permEntityPatch.disabledSkills = permPatch.disabledSkills;
   if (permPatch.computer && (!bot.computer || bot.computer === "off")) permEntityPatch.computer = permPatch.computer;
+  if (permPatch.readOnlyBoundary !== undefined && bot.readOnlyBoundary === undefined) {
+    permEntityPatch.readOnlyBoundary = permPatch.readOnlyBoundary;
+  }
   if (Object.keys(permEntityPatch).length) bot = registry.updateBot(bot.id, permEntityPatch) ?? bot;
   bus.register(bot.id, defaultHandler);
   const welcomeSessionId = seedBotWelcome(store, bot);
@@ -4834,6 +4837,8 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
   agentCli?: Bot["agentCli"] | null; agentResume?: Bot["agentResume"] | null;
   /** G12-V：电脑后端 */
   computer?: ComputerPlacement | null;
+  /** 物理只读审阅/合规安全边界（与桌面 GUI computer 解耦） */
+  readOnlyBoundary?: boolean | null;
   /** G12-S */
   chiefOfStaff?: boolean;
   managedSections?: string[] | null;
@@ -4952,6 +4957,20 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
       }
     }
   }
+  if (patch.readOnlyBoundary !== undefined) {
+    if (patch.readOnlyBoundary === null) {
+      delete next.readOnlyBoundary;
+    } else {
+      next.readOnlyBoundary = Boolean(patch.readOnlyBoundary);
+      if (next.readOnlyBoundary) {
+        // 物理只读岗位自动卸载桌面 GUI 操控并确保内置 computer MCP 隔离
+        delete next.computer;
+        const curDis = new Set(next.disabledMcpServers ?? []);
+        curDis.add("computer");
+        next.disabledMcpServers = [...curDis];
+      }
+    }
+  }
   if (patch.applySmartPermissions) {
     const { botPatch } = applyBotPermissionProfile({
       bot: next,
@@ -4972,8 +4991,11 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
       if (botPatch.disabledSkills?.length) next.disabledSkills = botPatch.disabledSkills;
       else delete next.disabledSkills;
     }
-    if (patch.computer === undefined && botPatch.computer && (!next.computer || next.computer === "off")) {
+    if (patch.computer === undefined && botPatch.computer && (!next.computer || next.computer === "off") && !next.readOnlyBoundary) {
       next.computer = botPatch.computer;
+    }
+    if (patch.readOnlyBoundary === undefined && botPatch.readOnlyBoundary !== undefined && next.readOnlyBoundary === undefined) {
+      next.readOnlyBoundary = botPatch.readOnlyBoundary;
     }
   }
   store.saveBot(next);
@@ -7390,6 +7412,7 @@ registerOrgArchitectIpc({
   consent,
   groups,
   scheduler,
+  pipelines: eventPipelines,
   pluginKernel,
   allMcpServers,
   governor: budgetGovernor,
