@@ -54,15 +54,21 @@ export function BotConfigModal() {
 
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
+  const [section, setSection] = useState("");
+  const [chiefOfStaff, setChiefOfStaff] = useState(false);
+  const [managedSections, setManagedSections] = useState<string[]>([]);
+  const [computerMode, setComputerMode] = useState<"default" | "off">("default");
   const [persona, setPersona] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [providerId, setProviderId] = useState("");
   const [modelOverride, setModelOverride] = useState("");
   const [agentCwd, setAgentCwd] = useState("");
+  const [syncCwdToDept, setSyncCwdToDept] = useState(false);
   const [agentCli, setAgentCli] = useState("");
   const [agentResume, setAgentResume] = useState<"auto" | "always" | "once">("auto");
   const [isMaster, setIsMaster] = useState(false);
   const [permMode, setPermMode] = useState<"ask" | "auto" | "always">("auto");
+  const [syncPermScope, setSyncPermScope] = useState<"none" | "section" | "team">("none");
   const [providers, setProviders] = useState<ProviderOption[]>([]);
   const [cliOptions, setCliOptions] = useState<Array<{ id: string; label: string; bin: string; ready: boolean; installed: boolean; version?: string }>>([]);
   const [installedPlugins, setInstalledPlugins] = useState<Array<{ id: string; name: string; enabled: boolean }>>([]);
@@ -74,20 +80,38 @@ export function BotConfigModal() {
   const [skins, setSkins] = useState<Array<{ id: string; name: string; desc?: string }>>([]);
   const [saving, setSaving] = useState(false);
   const [applyingSmartPerm, setApplyingSmartPerm] = useState(false);
-  const [syncPermToTeam, setSyncPermToTeam] = useState(false);
   const [diagnosis, setDiagnosis] = useState<ProfileDiagnosisState | null>(null);
   const [diagNonce, setDiagNonce] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const existingSections = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const b of bots) {
+      const s = (b.section || "").trim();
+      if (s) set.add(s);
+    }
+    return [...set];
+  }, [bots]);
+
+  const isNonCodeRole = React.useMemo(
+    () => /调研|研究|写作|文案|运营|客服|设计|财务|法务|市场|翻译|主编|research|writer|design|ops/i.test(`${name} ${role} ${persona}`) && !/代码|研发|架构|工程|测试|全栈|前端|后端|ios|swift|dev|coder/i.test(`${name} ${role}`),
+    [name, role, persona],
+  );
 
   useEffect(() => {
     if (!bot) return;
     setName(bot.name || "");
     setRole(bot.role || "");
+    setSection(bot.section || "");
+    setChiefOfStaff(Boolean(bot.chiefOfStaff));
+    setManagedSections(Array.isArray(bot.managedSections) ? [...bot.managedSections] : []);
+    setComputerMode(bot.computer === "off" ? "off" : "default");
     setPersona(bot.persona || "");
     setSystemPrompt(bot.systemPrompt || "");
     setProviderId(bot.providerId || "");
     setModelOverride(bot.model || "");
     setAgentCwd(bot.agentCwd || "");
+    setSyncCwdToDept(false);
     setAgentCli(bot.agentCli || "");
     setAgentResume(bot.agentResume || "auto");
     setIsMaster(!!bot.isMaster);
@@ -96,7 +120,7 @@ export function BotConfigModal() {
     setDisabledPlugins(Array.isArray(bot.disabledPlugins) ? [...bot.disabledPlugins] : []);
     setDisabledMcpServers(Array.isArray(bot.disabledMcpServers) ? [...bot.disabledMcpServers] : []);
     setPermMode("ask");
-    setSyncPermToTeam(false);
+    setSyncPermScope("none");
     setDiagnosis(null);
     setConfirmDelete(false);
 
@@ -212,9 +236,15 @@ export function BotConfigModal() {
     if (!api) return;
     setSaving(true);
     try {
+      const cleanSection = section.trim();
+      const cleanManaged = managedSections.map((s) => s.trim()).filter((s) => s && s !== cleanSection);
       await api.bots.update(bot.id, {
         name: name.trim(),
         role: role.trim(),
+        section: cleanSection || null,
+        chiefOfStaff: Boolean(chiefOfStaff && cleanSection),
+        managedSections: cleanManaged.length ? cleanManaged : null,
+        computer: computerMode === "off" ? "off" : bot.computer === "off" ? null : undefined,
         persona: persona.trim(),
         systemPrompt: systemPrompt.trim() || null,
         providerId: providerId || "",
@@ -227,9 +257,14 @@ export function BotConfigModal() {
         disabledMcpServers,
       });
       await api.consent.setMode(bot.id, permMode);
-      if (isMaster && syncPermToTeam) {
+      if (syncCwdToDept && cleanSection && api.sections?.batchConfigure) {
+        await api.sections.batchConfigure(cleanSection, { agentCwd: agentCwd.trim() || null });
+      }
+      if (syncPermScope === "section" && cleanSection && api.sections?.batchConfigure) {
+        await api.sections.batchConfigure(cleanSection, { permissionMode: permMode });
+      } else if (syncPermScope === "team") {
         for (const peer of bots) {
-          if (peer.id !== bot.id) {
+          if (peer.id !== bot.id && peer.computer !== "off") {
             await api.consent.setMode(peer.id, permMode);
           }
         }
@@ -319,6 +354,97 @@ export function BotConfigModal() {
             </div>
           </div>
 
+          {/* 组织与部门治理席位（支持随时调岗、任免部门主管、设置跨部门分管与只读物理边界） */}
+          <div className="space-y-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-[var(--fg-secondary)]">所属部门（可选）</label>
+                <input
+                  value={section}
+                  onChange={(e) => setSection(e.target.value)}
+                  placeholder="留空归入未分部门协作池，如：研发部 / 质检部"
+                  className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                />
+                {existingSections.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                    {existingSections.map((sec) => {
+                      const active = section.trim() === sec;
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => setSection(active ? "" : sec)}
+                          className={`cursor-pointer rounded-md px-2 py-0.5 text-[10px] transition-colors ${
+                            active
+                              ? "bg-[var(--accent)] text-white"
+                              : "bg-[var(--bg-elevated)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                          }`}
+                        >
+                          {sec}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="mb-1 block text-[11px] font-medium text-[var(--fg-secondary)]">岗位席位与物理边界</label>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--fg-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={chiefOfStaff && Boolean(section.trim())}
+                    disabled={!section.trim()}
+                    onChange={(e) => setChiefOfStaff(e.target.checked)}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span className={!section.trim() ? "text-[var(--fg-muted)]" : ""}>
+                    设为本部门主管（Chief · 接管按部门派单与异常巡检）
+                  </span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--fg-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={computerMode === "off"}
+                    onChange={(e) => setComputerMode(e.target.checked ? "off" : "default")}
+                    className="accent-[var(--accent)]"
+                  />
+                  <span>独立只读审阅/合规岗（物理禁止改写外部业务源码）</span>
+                </label>
+              </div>
+            </div>
+
+            {(chiefOfStaff || isMaster) && existingSections.filter((s) => s !== section.trim()).length > 0 && (
+              <div>
+                <div className="mb-1 text-[10.5px] text-[var(--fg-muted)]">额外跨部门分管范围（可选）：</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {existingSections
+                    .filter((s) => s !== section.trim())
+                    .map((sec) => {
+                      const on = managedSections.includes(sec);
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() =>
+                            setManagedSections(on ? managedSections.filter((x) => x !== sec) : [...managedSections, sec])
+                          }
+                          className={`cursor-pointer rounded-lg border px-2 py-0.5 text-[10.5px] ${
+                            on
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-muted)]"
+                          }`}
+                        >
+                          {on ? "✓ " : "+ "}
+                          {sec}
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block font-medium text-[var(--fg-secondary)]">绑定模型供应商</label>
@@ -347,7 +473,9 @@ export function BotConfigModal() {
           </div>
 
           <div>
-            <label className="mb-1 block font-medium text-[var(--fg-secondary)]">专属代码工作目录（可选）</label>
+            <label className="mb-1 block font-medium text-[var(--fg-secondary)]">
+              {isNonCodeRole ? "默认工作目录 / 资料库路径（可选）" : "默认工程工作目录（可选 · 各会话亦可独立绑定项目）"}
+            </label>
             <div className="flex gap-2">
               <input
                 value={agentCwd}
@@ -367,6 +495,17 @@ export function BotConfigModal() {
                 选目录
               </button>
             </div>
+            {section.trim() && bots.some((b) => b.id !== bot.id && (b.section || "").trim() === section.trim()) && (
+              <label className="mt-1.5 flex cursor-pointer items-center gap-2 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
+                <input
+                  type="checkbox"
+                  checked={syncCwdToDept}
+                  onChange={(e) => setSyncCwdToDept(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>保存时将此工作目录一键同步绑定给「{section.trim()}」部门全部成员</span>
+              </label>
+            )}
           </div>
 
           <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
@@ -526,22 +665,50 @@ export function BotConfigModal() {
               })}
             </div>
 
-            {isMaster && bots.length > 1 && (
+            {(isMaster || (chiefOfStaff && Boolean(section.trim()))) && bots.length > 1 && (
               <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2 text-[11px] text-[var(--fg-secondary)]">
-                {permMode === "always" && (
+                {isMaster && permMode === "always" && (
                   <div className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
-                    ✓ 主控对话内由其委派（bot.ask）的子成员将自动继承「全自动信任」，无需逐个弹窗
+                    ✓ 主控对话或主持群聊内委派的子成员将自动继承「全自动信任」（只读审阅岗除外）
                   </div>
                 )}
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={syncPermToTeam}
-                    onChange={(e) => setSyncPermToTeam(e.target.checked)}
-                    className="accent-[var(--accent)]"
-                  />
-                  <span>保存时将此权限级别同步至全队其余 {bots.length - 1} 位成员（含群聊接力与独立对话）</span>
-                </label>
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-[10.5px] text-[var(--fg-muted)]">批量同步权限档：</span>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="radio"
+                      name="syncPermScope"
+                      checked={syncPermScope === "none"}
+                      onChange={() => setSyncPermScope("none")}
+                      className="accent-[var(--accent)]"
+                    />
+                    <span>仅当前智能体</span>
+                  </label>
+                  {section.trim() && (
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name="syncPermScope"
+                        checked={syncPermScope === "section"}
+                        onChange={() => setSyncPermScope("section")}
+                        className="accent-[var(--accent)]"
+                      />
+                      <span>同步至「{section.trim()}」部门</span>
+                    </label>
+                  )}
+                  {isMaster && (
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name="syncPermScope"
+                        checked={syncPermScope === "team"}
+                        onChange={() => setSyncPermScope("team")}
+                        className="accent-[var(--accent)]"
+                      />
+                      <span>同步至全团队（保留只读审阅岗边界）</span>
+                    </label>
+                  )}
+                </div>
               </div>
             )}
           </div>

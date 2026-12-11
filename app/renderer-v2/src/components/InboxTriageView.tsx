@@ -77,6 +77,7 @@ export function InboxTriageView() {
   const consents = useAppStore((s) => s.consents);
   const inbox = useAppStore((s) => s.inbox);
   const issues = useAppStore((s) => s.issues);
+  const liveIssueRuns = useAppStore((s) => s.liveIssueRuns);
   const soundEnabled = useAppStore((s) => s.soundEnabled);
   const respondConsent = useAppStore((s) => s.respondConsent);
   const refreshInbox = useAppStore((s) => s.refreshInbox);
@@ -105,12 +106,20 @@ export function InboxTriageView() {
       const api = getBridge();
       const chiefs = bots.filter((b) => b.chiefOfStaff || b.isMaster);
       if (api?.chief?.faults && chiefs.length > 0) {
-        const res = await Promise.all(chiefs.slice(0, 4).map((c) => api.chief.faults(c.id).catch(() => [])));
+        const res = await Promise.all(chiefs.slice(0, 4).map((c) => api.chief.faults(c.id).catch(() => null)));
         const flat: Array<{ id: string; botId: string; sessionId?: string; summary: string; at: number }> = [];
-        for (const arr of res) {
-          if (!Array.isArray(arr)) continue;
-          for (const f of arr as any[]) {
+        const seenSessions = new Set<string>();
+        for (const payload of res) {
+          const list = Array.isArray(payload)
+            ? payload
+            : Array.isArray((payload as any)?.faults)
+              ? (payload as any).faults
+              : [];
+          for (const f of list as any[]) {
             if (!f) continue;
+            const dedupKey = String(f.sessionId || f.id || "");
+            if (dedupKey && seenSessions.has(dedupKey)) continue;
+            if (dedupKey) seenSessions.add(dedupKey);
             flat.push({
               id: String(f.id || f.sessionId || Math.random()),
               botId: String(f.botId || ""),
@@ -169,7 +178,8 @@ export function InboxTriageView() {
       });
     }
 
-    for (const iss of issues.filter((i) => i.status === "in_review")) {
+    // 正在由 AI 独立审阅官后台自动核验中（liveIssueRuns 活跃）的任务绝不混入人工待拍板收件箱
+    for (const iss of issues.filter((i) => i.status === "in_review" && !liveIssueRuns[i.id])) {
       const runLogs = (iss.comments ?? []).filter((c) => c.kind === "run_log" || c.kind === "comment");
       const latestLog = runLogs[runLogs.length - 1];
       out.push({

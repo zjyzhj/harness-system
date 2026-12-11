@@ -5,6 +5,7 @@ import { appendLinesSafe, parseJsonl, readJsonSafe, writeFileAtomic, writeJsonAt
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { isUserThread, newUserThreadId } from "./user-thread";
+import { appendDelegateStage } from "./delegate-trail";
 
 export const DEFAULT_HOME = join(homedir(), ".harness-bot");
 
@@ -494,7 +495,12 @@ export class Store {
     }
   }
 
-  /** 启动时清理异常崩溃/重启残留的 partial=true 僵尸草稿标记，转为静态 interrupted 标记 */
+  /**
+   * 启动或停止收口时清理异常崩溃/重启/中途取消残留的僵尸态：
+   * 1. partial=true 草稿标记 → 转为静态 interrupted=true；
+   * 2. 已落盘消息中残留的 tool_call.status === "running" → 统一收口为 status: "error"（已中断），杜绝「正在执行 / 协作中」永久转圈；
+   * 3. 委派留痕事件（meta.delegate.phase === "sent"） → 统一收口为 phase: "cancelled"（已中断），杜绝「处理中… / 1 进行中」永久转圈。
+   */
   clearStalePartialMessages(): number {
     const dir = join(this.home, MSG_DIR);
     if (!existsSync(dir)) return 0;
@@ -504,19 +510,63 @@ export class Store {
       const fp = join(dir, f);
       let raw = "";
       try { raw = readFileSync(fp, "utf8"); } catch { continue; }
-      if (!raw.includes('"partial":true')) continue;
+      const maybeStale =
+        raw.includes('"partial":true') ||
+        raw.includes('"status":"running"') ||
+        raw.includes('"phase":"sent"');
+      if (!maybeStale) continue;
       const sid = basename(f, ".jsonl");
       let dirty = false;
       const msgs = this.readSession(sid).map((m) => {
-        if (m.meta?.partial) {
-          dirty = true;
-          fixed++;
-          const nextMeta = { ...m.meta };
+        let nextMsg = m;
+        let msgChanged = false;
+
+        if (nextMsg.meta?.partial) {
+          const nextMeta = { ...nextMsg.meta };
           delete nextMeta.partial;
           nextMeta.interrupted = true;
-          return { ...m, meta: nextMeta };
+          nextMsg = { ...nextMsg, meta: nextMeta };
+          msgChanged = true;
         }
-        return m;
+
+        if (Array.isArray(nextMsg.content) && nextMsg.content.some((b: any) => b?.type === "tool_call" && b?.status === "running")) {
+          const nextBlocks = nextMsg.content.map((b: any) => {
+            if (b?.type === "tool_call" && b?.status === "running") {
+              const prevOut = typeof b.result === "string" && b.result.trim() ? `${b.result.trim()}\n` : "";
+              return {
+                ...b,
+                status: "error" as const,
+                result: `${prevOut}（执行已停止，未完成）`,
+              };
+            }
+            return b;
+          });
+          nextMsg = { ...nextMsg, content: nextBlocks };
+          msgChanged = true;
+        }
+
+        if (nextMsg.kind === "event" && nextMsg.meta?.delegate && nextMsg.meta.delegate.phase === "sent") {
+          const toName = nextMsg.meta.delegate.to || "协作成员";
+          const closed = appendDelegateStage(nextMsg, {
+            to: toName,
+            phase: "cancelled",
+            text: `${toName} 已停止（运行已结束）`,
+            runId: nextMsg.meta.delegate.runId,
+            at: nextMsg.createdAt || Date.now(),
+          });
+          nextMsg = {
+            ...nextMsg,
+            content: closed.content,
+            meta: { ...nextMsg.meta, delegate: closed.delegate },
+          };
+          msgChanged = true;
+        }
+
+        if (msgChanged) {
+          dirty = true;
+          fixed++;
+        }
+        return nextMsg;
       });
       if (dirty) {
         if (this.messageCache.has(sid)) this.cacheSet(sid, msgs);
@@ -563,7 +613,7 @@ export class Store {
     return created;
   }
 
-  patchSession(sessionId: string, patch: Partial<Pick<Session, "title" | "folderId" | "modelOverride" | "permissionMode" | "userThread" | "branchOf" | "branchRootMsgId">>): Session | null {
+  patchSession(sessionId: string, patch: Partial<Pick<Session, "title" | "folderId" | "modelOverride" | "permissionMode" | "projectRoot" | "userThread" | "branchOf" | "branchRootMsgId">>): Session | null {
     const s = this.sessions[sessionId];
     if (!s) return null;
     Object.assign(s, patch);

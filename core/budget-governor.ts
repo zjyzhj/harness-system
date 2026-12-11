@@ -23,10 +23,12 @@ export interface GovernorConfig {
   seatbeltSandbox: boolean;
   /** 执行 bash.run / cli.agent 前自动拍摄 APFS CoW 工作区快照 */
   autoSnapshotBeforeShell: boolean;
-  /** 子委派（bot.ask）连续无新输出判定卡死的空闲心跳超时（秒，默认 180s，范围 60~900s） */
+  /** 子委派（bot.ask）连续无新输出判定卡死的空闲心跳超时（秒，默认 180s，范围 60~1800s） */
   delegationIdleTimeoutSec: number;
-  /** 子委派（bot.ask）单次运行硬性总上限（分钟，默认 30 分钟，范围 5~120 分钟） */
+  /** 子委派（bot.ask）单次运行基准上限（分钟，默认 60 分钟，范围 5~480 分钟；活跃期自动滑动续期） */
   delegationMaxTimeoutMin: number;
+  /** 主模型/CLI 连续重试仍失败（空返回/限流/5xx）时，自动降级切换至已配置的可用备用供应商 */
+  autoFallbackProvider: boolean;
 }
 
 export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
@@ -40,7 +42,8 @@ export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
   seatbeltSandbox: false,
   autoSnapshotBeforeShell: false,
   delegationIdleTimeoutSec: 180,
-  delegationMaxTimeoutMin: 30,
+  delegationMaxTimeoutMin: 60,
+  autoFallbackProvider: true,
 };
 
 export interface BudgetCheckResult {
@@ -52,14 +55,26 @@ export interface BudgetCheckResult {
 export interface RouteCandidate {
   id: string;
   name: string;
+  kind?: "openai-compat" | "cli";
+  apiKey?: string;
+  cliName?: string;
   model?: string;
   baseUrl?: string;
   isDefault?: boolean;
 }
 
 function isLocalProvider(p: RouteCandidate): boolean {
+  if (p.kind === "cli" && !p.baseUrl) return true;
   const u = (p.baseUrl || "").toLowerCase();
-  return u.includes("127.0.0.1") || u.includes("localhost") || u.includes("0.0.0.0");
+  return u.includes("127.0.0.1") || u.includes("localhost") || u.includes("0.0.0.0") || u.includes("[::1]");
+}
+
+function isConfiguredCandidate(p: RouteCandidate): boolean {
+  if (p.kind === "cli") return true;
+  if (isLocalProvider(p)) return true;
+  // 若传入了 kind === "openai-compat"，要求至少配置了 apiKey；兼容纯测试 mock 未传 kind/apiKey 的场景
+  if (p.kind === "openai-compat") return Boolean(p.apiKey && p.apiKey.trim());
+  return true;
 }
 
 function isFastCheapModel(p: RouteCandidate): boolean {
@@ -89,8 +104,9 @@ export class BudgetGovernor {
       maxDailyTokens: Math.max(0, Math.floor(Number(patch.maxDailyTokens ?? cur.maxDailyTokens) || 0)),
       maxSessionTurns: Math.max(0, Math.floor(Number(patch.maxSessionTurns ?? cur.maxSessionTurns) || 0)),
       maxToolRoundsPerTurn: Math.max(0, Math.floor(Number(patch.maxToolRoundsPerTurn ?? cur.maxToolRoundsPerTurn) || 0)),
-      delegationIdleTimeoutSec: Math.min(900, Math.max(60, Math.floor(Number.isFinite(rawIdle) ? rawIdle : 180))),
-      delegationMaxTimeoutMin: Math.min(120, Math.max(5, Math.floor(Number.isFinite(rawMax) ? rawMax : 30))),
+      delegationIdleTimeoutSec: Math.min(1800, Math.max(60, Math.floor(Number.isFinite(rawIdle) ? rawIdle : 180))),
+      delegationMaxTimeoutMin: Math.min(480, Math.max(5, Math.floor(Number.isFinite(rawMax) ? rawMax : 60))),
+      autoFallbackProvider: patch.autoFallbackProvider ?? cur.autoFallbackProvider ?? true,
     };
     writeJsonAtomic(this.file, next);
     return next;
@@ -132,9 +148,10 @@ export class BudgetGovernor {
 
     const isLight = taskKind === "title" || taskKind === "summary" || taskKind === "selfcheck";
     if (isLight && cfg.autoRouteFastModel) {
-      const fastLocal = pool.find((p) => isLocalProvider(p) && isFastCheapModel(p));
+      const usablePool = pool.filter(isConfiguredCandidate);
+      const fastLocal = usablePool.find((p) => isLocalProvider(p) && isFastCheapModel(p));
       if (fastLocal) return { provider: fastLocal, reason: "轻量任务自动路由至本机快速模型" };
-      const fastAny = pool.find(isFastCheapModel);
+      const fastAny = usablePool.find(isFastCheapModel);
       if (fastAny) return { provider: fastAny, reason: "轻量任务自动路由至低成本快速模型" };
     }
 

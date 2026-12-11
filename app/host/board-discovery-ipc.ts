@@ -50,12 +50,22 @@ export interface BoardDiscoveryIpcDeps {
     unlockedIds: string[];
   }) => void;
   onIssueBlocked?: (info: { issueId: string; title: string; botName: string; sessionId: string; error: string }) => void;
+  /** 查询当前是否有任何在途看板任务或审阅（供系统防休眠锁感知） */
+  onLiveRunCountChanged?: (activeCount: number) => void;
+  /** 当看板自动创建了隔离 Git Worktree 时，同步继承源仓库目录信任，避免 Auto 模式在隔离目录意外弹窗 */
+  inheritWorktreeTrust?: (botId: string, repoPath: string, worktreePath: string) => void;
   sendUi: (channel: string, payload: unknown) => void;
 }
 
-/** 从独立审阅官的自然语言/结构化结论中判定「通过」或「打回修改」 */
+/** 从独立审阅官的自然语言/结构化结论中判定「通过」或「打回修改」（空输出或报错绝不误放行） */
 export function parsePeerReviewVerdict(rawText: string): { decision: "approve" | "request_changes"; summary: string } {
   const clean = String(rawText || "").trim();
+  if (!clean || /^\s*❌/.test(clean) || /CLI 返回为空|CLI 调用失败|未安装|连接中断/.test(clean)) {
+    return {
+      decision: "request_changes",
+      summary: clean.slice(0, 600) || "审阅官输出为空或调用异常，拒绝盲目自动放行",
+    };
+  }
   const tail = clean.slice(-800);
   const explicitReject =
     /【审阅结论[:：]\s*(?:打回|不通过|需修改|拒绝)】|VERDICT\s*[:：]\s*REQUEST_CHANGES|DECISION\s*[:：]\s*REQUEST_CHANGES/i.test(clean) ||
@@ -94,8 +104,45 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
     Array.from(liveRuns.values()).map(({ ctrl: _ctrl, targetRepo: _repo, ...rest }) => rest);
 
   const emitLiveRuns = () => {
+    deps.onLiveRunCountChanged?.(liveRuns.size);
     sendUi("issues:live", serializeLiveRuns());
   };
+
+  /**
+   * 若任务单绑定了并发隔离 Git Worktree，在进入 done 解锁下游前自动将其合并回主分支：
+   * - 无冲突合并 → 自动回收 worktree 并清空字段，确保下游依赖任务在主仓库拿到完整代码；
+   * - 发生真实代码冲突 → 保留 worktree 分支、写明冲突详情并停在 in_review，绝不让下游在残缺代码上盲跑。
+   */
+  async function tryAutoMergeIssueWorktree(issueId: string): Promise<{ ok: boolean; error?: string }> {
+    const cur = board.get(issueId);
+    if (!cur?.worktreePath || !cur?.repoPath || !cur?.worktreeBranch) {
+      return { ok: true };
+    }
+    const res = await mergeWorktreeBranch(cur.repoPath, cur.worktreePath, cur.worktreeBranch, {
+      commitMessage: `feat(${cur.id}): ${cur.title}`,
+      cleanup: true,
+      autoStashMain: true,
+    }).catch((e) => ({ ok: false as const, summary: undefined, error: e instanceof Error ? e.message : String(e) }));
+
+    if (res.ok) {
+      board.update(issueId, { worktreePath: "", worktreeBranch: "" });
+      board.addComment(issueId, {
+        authorId: "system",
+        authorName: "并发合流引擎",
+        kind: "comment",
+        body: `🔀 ${res.summary || `已自动将隔离分支 ${cur.worktreeBranch} 无冲突合并回主仓库`}`,
+      });
+      return { ok: true };
+    }
+    const errMsg = res.error || "自动合并 Worktree 分支存在冲突";
+    board.addComment(issueId, {
+      authorId: "system",
+      authorName: "并发合流引擎",
+      kind: "blocker",
+      body: `⚠️ 隔离分支 ${cur.worktreeBranch} 自动合入主仓库时检测到冲突（已安全保留分支在 ${cur.worktreePath}）：\n${errMsg}`,
+    });
+    return { ok: false, error: errMsg };
+  }
 
   const checkAllSiblingsDone = (issue: IssueItem, botName: string, unlockedIds: string[]) => {
     if (!issue.originSessionId) return;
@@ -131,7 +178,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
     store.ensureSession(revSid, reviewer.id, `[审阅 ${it.id} #${roundNum}] ${it.title}`);
     board.update(issueId, { status: "in_review", reviewRound: roundNum });
 
-    const timeoutCfg = deps.getTimeoutConfig?.() ?? { idleTimeoutMs: 180_000, maxTimeoutMs: 30 * 60_000 };
+    const timeoutCfg = deps.getTimeoutConfig?.() ?? { idleTimeoutMs: 180_000, maxTimeoutMs: 60 * 60_000 };
     const iso = boardWatchdog.register({
       runId: `rev-${issueId}-r${roundNum}-${Date.now()}`,
       parentSessionId: it.originSessionId,
@@ -141,6 +188,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
       preview: `审阅 [${it.id}] ${it.title}`,
       idleTimeoutMs: timeoutCfg.idleTimeoutMs,
       maxTimeoutMs: timeoutCfg.maxTimeoutMs,
+      extendOnActiveProgress: true,
       isPaused: () => Boolean(deps.isBotPaused?.(reviewer.id, revSid)),
     });
 
@@ -181,12 +229,15 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
 
     const rt = getRuntime();
     let lastLiveEmit = 0;
+    const effectiveReviewer = targetDir
+      ? { ...reviewer, agentCwd: targetDir, agentDirs: [...new Set([targetDir, ...(reviewer.agentDirs ?? [])])] }
+      : reviewer;
 
     void (async () => {
       try {
         const res = await rt.handleStream(
           {
-            bot: reviewer,
+            bot: effectiveReviewer,
             from: "user",
             text: reviewPrompt,
             sessionId: revSid,
@@ -236,7 +287,8 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
         if (!latest) return;
 
         if (verdict.decision === "approve") {
-          if (latest.requireReview) {
+          const autoPass = deps.shouldAutoApproveIssue ? deps.shouldAutoApproveIssue(latest) : !latest.requireReview;
+          if (!autoPass) {
             board.addComment(issueId, {
               authorId: reviewer.id,
               authorName: reviewer.name,
@@ -250,6 +302,16 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
               unlockedIds: [],
             });
           } else {
+            const merged = await tryAutoMergeIssueWorktree(issueId);
+            if (!merged.ok) {
+              deps.onIssueMilestone?.({
+                kind: "review_needed",
+                issue: board.get(issueId) ?? latest,
+                botName: reviewer.name,
+                unlockedIds: [],
+              });
+              return;
+            }
             const approved = board.review(issueId, {
               decision: "approve",
               authorId: reviewer.id,
@@ -257,7 +319,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
               note: `（第 ${roundNum} 轮独立审阅）${verdict.summary}`,
             });
             const unlockedIds = approved.ok ? approved.unlocked.map((u) => u.id) : [];
-            checkAllSiblingsDone(latest, reviewer.name, unlockedIds);
+            checkAllSiblingsDone(board.get(issueId) ?? latest, reviewer.name, unlockedIds);
           }
         } else {
           if (roundNum < MAX_AUTO_REVIEW_ROUNDS && latest.assigneeBotId) {
@@ -339,6 +401,10 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
       if ((it.autoWorktree || concurrentOnSameRepo) && (await isGitRepo(candidateRepo).catch(() => false))) {
         const wtRes = await createWorktree(candidateRepo, it.id, worktreeBase).catch(() => null);
         if (wtRes?.ok) {
+          deps.inheritWorktreeTrust?.(bot.id, candidateRepo, wtRes.worktreePath);
+          if (it.reviewerBotId) {
+            deps.inheritWorktreeTrust?.(it.reviewerBotId, candidateRepo, wtRes.worktreePath);
+          }
           board.update(it.id, {
             repoPath: candidateRepo,
             worktreePath: wtRes.worktreePath,
@@ -361,7 +427,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
       board.update(issueId, { status: "in_progress", sessionId: sid });
     }
 
-    const timeoutCfg = deps.getTimeoutConfig?.() ?? { idleTimeoutMs: 180_000, maxTimeoutMs: 45 * 60_000 };
+    const timeoutCfg = deps.getTimeoutConfig?.() ?? { idleTimeoutMs: 180_000, maxTimeoutMs: 60 * 60_000 };
     const iso = boardWatchdog.register({
       runId: `iss-${issueId}-${Date.now()}`,
       parentSessionId: it.originSessionId,
@@ -371,6 +437,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
       preview: `[${it.id}] ${it.title}`,
       idleTimeoutMs: timeoutCfg.idleTimeoutMs,
       maxTimeoutMs: timeoutCfg.maxTimeoutMs,
+      extendOnActiveProgress: true,
       isPaused: () => Boolean(deps.isBotPaused?.(bot.id, sid)),
     });
 
@@ -410,13 +477,21 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
     const jRun = journal?.startRun({ kind: "issue", botId: bot.id, sessionId: sid, issueId: it.id, prompt }) ?? null;
     const rt = getRuntime();
     let lastLiveEmit = 0;
+    const effectiveWorkDir = (it.worktreePath || it.repoPath || bot.agentCwd || "").trim();
+    const effectiveBot = effectiveWorkDir
+      ? {
+          ...bot,
+          agentCwd: effectiveWorkDir,
+          agentDirs: [...new Set([effectiveWorkDir, ...(bot.agentDirs ?? [])])],
+        }
+      : bot;
 
     void (async () => {
       let pendingAutoReview = false;
       try {
         const res = await rt.handleStream(
           {
-            bot,
+            bot: effectiveBot,
             from: "user",
             text: prompt,
             sessionId: sid,
@@ -487,9 +562,20 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
           } else {
             const autoPass = deps.shouldAutoApproveIssue ? deps.shouldAutoApproveIssue(latest) : false;
             if (autoPass) {
-              const r = board.update(issueId, { status: "done" });
-              const unlockedIds = r.ok ? r.unlocked.map((u) => u.id) : [];
-              checkAllSiblingsDone(latest, bot.name, unlockedIds);
+              const merged = await tryAutoMergeIssueWorktree(issueId);
+              if (merged.ok) {
+                const r = board.update(issueId, { status: "done" });
+                const unlockedIds = r.ok ? r.unlocked.map((u) => u.id) : [];
+                checkAllSiblingsDone(board.get(issueId) ?? latest, bot.name, unlockedIds);
+              } else {
+                board.update(issueId, { status: "in_review" });
+                deps.onIssueMilestone?.({
+                  kind: "review_needed",
+                  issue: board.get(issueId) ?? latest,
+                  botName: bot.name,
+                  unlockedIds: [],
+                });
+              }
             } else if (latest.status === "in_progress") {
               board.update(issueId, { status: "in_review" });
               deps.onIssueMilestone?.({
@@ -592,8 +678,12 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
     if (r.ok) void dispatchIssue(r.issue.id, `交接说明：${note}`);
     return r;
   });
-  ipcMain.handle("issues:review", (_e, id: string, decision: "approve" | "request_changes", note?: string) => {
-    const r = board.review(String(id || ""), { decision, note });
+  ipcMain.handle("issues:review", async (_e, id: string, decision: "approve" | "request_changes", note?: string) => {
+    const issueId = String(id || "");
+    if (decision === "approve") {
+      await tryAutoMergeIssueWorktree(issueId);
+    }
+    const r = board.review(issueId, { decision, note });
     if (r.ok && decision === "request_changes" && r.issue.assigneeBotId) {
       void dispatchIssue(r.issue.id, `人工审阅批注打回，请按以下意见修改：\n${note || "请完善实现"}`);
     }
@@ -632,19 +722,31 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
   ipcMain.handle("issues:resumeInterrupted", async () => {
     const all = board.list();
     const masterIds = new Set(store.listBots().filter((b) => b.isMaster).map((b) => b.id));
-    const targets = all.filter(
+    const execTargets = all.filter(
       (it) =>
         it.status === "in_progress" &&
         Boolean(it.assigneeBotId) &&
         !liveRuns.has(it.id) &&
         !isUmbrellaCoordinatorIssue(it, all, masterIds),
     );
+    const reviewTargets = all.filter(
+      (it) =>
+        it.status === "in_review" &&
+        Boolean(it.reviewerBotId) &&
+        !it.requireReview &&
+        (it.reviewRound ?? 0) < MAX_AUTO_REVIEW_ROUNDS &&
+        !liveRuns.has(it.id),
+    );
     const resumedIds: string[] = [];
-    for (const it of targets) {
+    for (const it of execTargets) {
       const r = await dispatchIssue(
         it.id,
         "上一轮执行因应用重启或中断未能收尾。请先检查当前工作区已落盘的文件和本会话历史上下文，不要重复已完成的工作，直接从断点继续推进并收尾交付。",
       );
+      if (r.ok) resumedIds.push(it.id);
+    }
+    for (const it of reviewTargets) {
+      const r = await dispatchIssueReview(it.id);
       if (r.ok) resumedIds.push(it.id);
     }
     return { ok: true, count: resumedIds.length, resumedIds };

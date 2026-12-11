@@ -10,11 +10,41 @@ import { completeCli, detectCli, type CliName } from "./adapters/cli";
  */
 export class ProviderCenter {
   private outboundScrubber?: (text: string) => string;
+  private allowCrossProviderFallbackFn?: () => boolean;
   constructor(private store: Store) {}
 
   /** 注入出站 DLP 脱敏函数（对所有发往非本机云端模型的系统/用户/历史文本自动清洗） */
   setOutboundScrubber(fn: (text: string) => string) {
     this.outboundScrubber = fn;
+  }
+
+  /** 控制主供应商连续失败后是否允许自动降级到其他已就绪备用供应商 */
+  setCrossProviderFallbackPolicy(fn: () => boolean) {
+    this.allowCrossProviderFallbackFn = fn;
+  }
+
+  private isBackupCandidateUsable(p: Provider): boolean {
+    if (p.kind === "cli") return Boolean(p.cliName || p.baseUrl);
+    if (this.isLocalEndpoint(p)) return Boolean(p.baseUrl);
+    return Boolean(p.baseUrl && p.apiKey && p.apiKey.trim());
+  }
+
+  private pickBackupProviders(primaryId: string): Provider[] {
+    if (this.allowCrossProviderFallbackFn && !this.allowCrossProviderFallbackFn()) return [];
+    const all = this.store.listProviders().filter((p) => p.id !== primaryId && this.isBackupCandidateUsable(p));
+    // 优先默认供应商 → OpenAI 兼容 API → 其他 CLI
+    return all.sort((a, b) => {
+      if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+      if (a.kind !== b.kind) return a.kind === "openai-compat" ? -1 : 1;
+      return 0;
+    });
+  }
+
+  private shouldFailoverError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /返回为空|只写了开头就去调工具|429|500|502|503|504|529|quota|usage limit|Spend Limit|额度|rate.?limit|overloaded|timeout|timed out|ETIMEDOUT|ECONNRESET|连接中断|未安装|未登录/i.test(
+      msg,
+    );
   }
 
   private isLocalEndpoint(p: Provider): boolean {
@@ -121,39 +151,66 @@ export class ProviderCenter {
     return { ok: r.ok, detail: r.detail };
   }
 
-  async streamComplete(p: Provider, req: CompletionRequest & { _onChunk: (b: import("./types").ContentBlock) => void }): Promise<CompletionResult> {
+  private async runSingleStreamComplete(
+    p: Provider,
+    req: CompletionRequest & { _onChunk: (b: import("./types").ContentBlock) => void },
+  ): Promise<CompletionResult> {
     const safeReq = this.scrubRequest(p, req);
-    if (p.kind === "cli" && !p.baseUrl) {
-      const r = await completeCli(
-        p,
-        contentText(safeReq.user ?? ""),
-        safeReq.system,
-        safeReq.history,
-        (t) => safeReq._onChunk({ type: "text", text: t }),
-        safeReq.signal,
-        (t) => safeReq._onChunk({ type: "thinking", text: t }),
-      );
-      return { text: r, content: [{ type: "text", text: r }] };
+    if (p.kind === "cli") {
+      try {
+        const r = await completeCli(
+          p,
+          contentText(safeReq.user ?? ""),
+          safeReq.system,
+          safeReq.history,
+          (t) => safeReq._onChunk({ type: "text", text: t }),
+          safeReq.signal,
+          (t) => safeReq._onChunk({ type: "thinking", text: t }),
+        );
+        return { text: r, content: [{ type: "text", text: r }] };
+      } catch (e) {
+        if (p.baseUrl && p.apiKey && !safeReq.signal?.aborted) {
+          return completeOpenAICompat({ ...p, kind: "openai-compat" }, { ...safeReq, stream: true });
+        }
+        throw e;
+      }
     }
-    if (p.kind === "openai-compat") {
-      return completeOpenAICompat(p, { ...safeReq, stream: true });
-    }
+    return completeOpenAICompat(p, { ...safeReq, stream: true });
+  }
+
+  async streamComplete(p: Provider, req: CompletionRequest & { _onChunk: (b: import("./types").ContentBlock) => void }): Promise<CompletionResult> {
+    let emittedVisibleText = false;
+    const wrappedReq = {
+      ...req,
+      _onChunk: (b: import("./types").ContentBlock) => {
+        if (b.type === "text" && b.text) emittedVisibleText = true;
+        req._onChunk(b);
+      },
+    };
     try {
-      return await completeOpenAICompat({ ...p, kind: "openai-compat" }, { ...safeReq, stream: true });
-    } catch (e) {
-      if (safeReq.signal?.aborted) throw e;
-      const r = await completeCli(p, contentText(safeReq.user ?? ""), safeReq.system, safeReq.history, undefined, safeReq.signal);
-      safeReq._onChunk({ type: "text", text: r });
-      return { text: r, content: [{ type: "text", text: r }] };
+      return await this.runSingleStreamComplete(p, wrappedReq);
+    } catch (primaryErr) {
+      if (req.signal?.aborted || emittedVisibleText || !this.shouldFailoverError(primaryErr)) {
+        throw primaryErr;
+      }
+      const backups = this.pickBackupProviders(p.id);
+      for (const backup of backups) {
+        if (req.signal?.aborted) break;
+        try {
+          return await this.runSingleStreamComplete(backup, req);
+        } catch {
+          /* 继续尝试下一个可用备用供应商 */
+        }
+      }
+      throw primaryErr;
     }
   }
 
-  async complete(p: Provider, req: CompletionRequest): Promise<CompletionResult> {
+  private async runSingleComplete(p: Provider, req: CompletionRequest): Promise<CompletionResult> {
     const safeReq = this.scrubRequest(p, req);
     if (p.kind === "openai-compat") {
       return completeOpenAICompat(p, safeReq);
     }
-    // CLI 适配；失败则降级到同 provider 的 API 配置（若有 baseUrl/apiKey）
     try {
       const text = await completeCli(p, contentText(safeReq.user ?? ""), safeReq.system, safeReq.history, undefined, safeReq.signal);
       return { text };
@@ -163,6 +220,26 @@ export class ProviderCenter {
         return completeOpenAICompat(fallback, safeReq);
       }
       throw e;
+    }
+  }
+
+  async complete(p: Provider, req: CompletionRequest): Promise<CompletionResult> {
+    try {
+      return await this.runSingleComplete(p, req);
+    } catch (primaryErr) {
+      if (req.signal?.aborted || !this.shouldFailoverError(primaryErr)) {
+        throw primaryErr;
+      }
+      const backups = this.pickBackupProviders(p.id);
+      for (const backup of backups) {
+        if (req.signal?.aborted) break;
+        try {
+          return await this.runSingleComplete(backup, req);
+        } catch {
+          /* 继续尝试下一个可用备用供应商 */
+        }
+      }
+      throw primaryErr;
     }
   }
 

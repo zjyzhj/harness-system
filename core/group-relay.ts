@@ -2,7 +2,7 @@ import type { Bot } from "./types";
 
 export const GROUP_END_MARK = "【讨论结束】";
 export const GROUP_MAX_TURNS = 12;
-export const GROUP_MAX_MEMBERS = 6;
+export const GROUP_MAX_MEMBERS = 16;
 
 /**
  * 群聊底层：一间共用的聊天室。

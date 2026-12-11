@@ -49,7 +49,8 @@ export interface DelegationRegistration {
 }
 
 export const DEFAULT_DELEGATION_IDLE_MS = 180_000;
-export const DEFAULT_DELEGATION_MAX_MS = 30 * 60_000;
+export const DEFAULT_DELEGATION_MAX_MS = 60 * 60_000;
+export const DEFAULT_DELEGATION_HARD_CAP_MS = 6 * 60 * 60_000;
 
 export class DelegationIsolationHub {
   private active = new Map<string, ActiveDelegation>();
@@ -66,8 +67,12 @@ export class DelegationIsolationHub {
     timeoutMs?: number;
     /** 连续无任何输出/工具进展的空闲超时阈值（默认 180s） */
     idleTimeoutMs?: number;
-    /** 绝对总运行时长兜底上限（默认 30 分钟） */
+    /** 绝对总运行时长兜底上限（默认 60 分钟） */
     maxTimeoutMs?: number;
+    /** 若为 true，当到达 maxTimeoutMs 但子任务仍在持续产生真实进度（touch）时，自动滑动续期直至 hardCapMs（默认 6 小时），防止大型项目构建被中途腰斩 */
+    extendOnActiveProgress?: boolean;
+    /** 滑动续期的最终硬上限（默认 6 小时） */
+    hardCapMs?: number;
     /** 返回 true 表示子任务正等待人工审批/浏览器接管或子 CLI 活跃，豁免空闲超时 */
     isPaused?: () => boolean;
   }): DelegationRegistration {
@@ -77,10 +82,12 @@ export class DelegationIsolationHub {
 
     const idleMs = Math.max(50, params.idleTimeoutMs ?? params.timeoutMs ?? DEFAULT_DELEGATION_IDLE_MS);
     const maxMs = Math.max(idleMs, params.maxTimeoutMs ?? DEFAULT_DELEGATION_MAX_MS);
+    const hardCapMs = Math.max(maxMs, params.hardCapMs ?? DEFAULT_DELEGATION_HARD_CAP_MS);
 
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let maxTimer: ReturnType<typeof setTimeout> | null = null;
     let cleaned = false;
+    let lastRealTouchAt = Date.now();
 
     const clearTimers = () => {
       if (idleTimer) {
@@ -117,13 +124,29 @@ export class DelegationIsolationHub {
       idleTimer.unref?.();
     };
 
-    maxTimer = setTimeout(() => {
+    const scheduleMax = (delayMs: number) => {
       if (cleaned || controller.signal.aborted || timeoutController.signal.aborted) return;
-      reason = "max_timeout";
-      clearTimers();
-      timeoutController.abort("max_timeout");
-    }, maxMs);
-    maxTimer.unref?.();
+      if (maxTimer) clearTimeout(maxTimer);
+      maxTimer = setTimeout(() => {
+        if (cleaned || controller.signal.aborted || timeoutController.signal.aborted) return;
+        const totalElapsed = Date.now() - entry.startedAt;
+        // 开启滑动续期后：若近期仍有真实输出推进（非永久僵死）且未超最终安全硬顶（6h），自动续期一个窗口
+        if (
+          params.extendOnActiveProgress &&
+          totalElapsed < hardCapMs &&
+          Date.now() - lastRealTouchAt < Math.max(idleMs, 60_000)
+        ) {
+          const nextSlice = Math.min(maxMs, Math.max(5_000, hardCapMs - totalElapsed));
+          entry.maxTimeoutMs = totalElapsed + nextSlice;
+          scheduleMax(nextSlice);
+          return;
+        }
+        reason = "max_timeout";
+        clearTimers();
+        timeoutController.abort("max_timeout");
+      }, delayMs);
+      maxTimer.unref?.();
+    };
 
     controller.signal.addEventListener(
       "abort",
@@ -151,12 +174,15 @@ export class DelegationIsolationHub {
     };
     this.active.set(params.runId, entry);
     scheduleIdle();
+    scheduleMax(maxMs);
 
     const signal = AbortSignal.any([controller.signal, timeoutController.signal]);
 
     const touch = () => {
       if (cleaned || signal.aborted) return;
-      entry.lastActivityAt = Date.now();
+      const t = Date.now();
+      lastRealTouchAt = t;
+      entry.lastActivityAt = t;
       scheduleIdle();
     };
 

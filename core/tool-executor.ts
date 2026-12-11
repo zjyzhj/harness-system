@@ -58,10 +58,45 @@ export function realPathLoose(p: string): string {
 
 const SAFE_COMMANDS = [
   "echo", "ls", "cat", "head", "tail", "grep", "rg", "find", "pwd", "date",
-  "whoami", "curl", "wget", "node", "bun", "python3", "git", "npm", "pnpm",
+  "whoami", "curl", "wget", "node", "bun", "python3", "git", "npm", "pnpm", "yarn",
   "mkdir", "touch", "cp", "mv", "wc", "sort", "uniq", "sed", "awk", "jq",
-  "open", "osascript", "swift", "ps", "top", "df", "du",
+  "open", "osascript", "swift", "swiftc", "xcodebuild", "xcrun", "cargo", "rustc", "go", "pytest", "make", "cmake", "ps", "top", "df", "du",
 ];
+
+/** 追踪所有正在运行的 detached shell 子进程组，供应用退出清理及长耗时构建心跳感知 */
+const activeShellProcessGroups = new Map<number, { botId: string; startedAt: number; cmd: string }>();
+
+export function hasActiveShellForBot(botId: string): boolean {
+  for (const item of activeShellProcessGroups.values()) {
+    if (item.botId === botId) return true;
+  }
+  return false;
+}
+
+export function getActiveShellCount(): number {
+  return activeShellProcessGroups.size;
+}
+
+export function killAllActiveShells(): number {
+  let count = 0;
+  for (const pid of [...activeShellProcessGroups.keys()]) {
+    try {
+      process.kill(-pid, "SIGTERM");
+      count++;
+    } catch {
+      /* ignore */
+    }
+    setTimeout(() => {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }, 800);
+    activeShellProcessGroups.delete(pid);
+  }
+  return count;
+}
 
 /**
  * 真工具执行器 — 让技能「真干活」。
@@ -82,7 +117,7 @@ export class ToolExecutor {
       allowedCommands: opts.allowedCommands ?? SAFE_COMMANDS,
       deniedCommands: ["rm -rf /", "dd if=", ":(){", "mkfs", "chmod 777 /"],
       maxOutputBytes: opts.maxOutputBytes ?? 32_000,
-      maxExecMs: opts.maxExecMs ?? 30_000,
+      maxExecMs: opts.maxExecMs ?? 300_000,
     };
     this.consent = opts.consent;
     this.audit = opts.audit;
@@ -166,6 +201,7 @@ export class ToolExecutor {
         {
           cwd: args.cwd ? String(args.cwd) : undefined,
           timeoutMs: args.timeoutMs != null ? Number(args.timeoutMs) : undefined,
+          onProgress: typeof args.onProgress === "function" ? (args.onProgress as (tail: string) => void) : undefined,
           sandbox: args.sandbox && typeof args.sandbox === "object"
             ? {
                 workspaceDir: String((args.sandbox as any).workspaceDir ?? ""),
@@ -451,7 +487,7 @@ export class ToolExecutor {
   private async bashRun(
     cmd: string, callerBotId = "user", shown = cmd, signal?: AbortSignal, extraRisks: string[] = [],
     env?: Record<string, string>, unattended = false, extraRoots: string[] = [],
-    runOpts?: { cwd?: string; timeoutMs?: number; sandbox?: { workspaceDir: string; allowNetwork: boolean } },
+    runOpts?: { cwd?: string; timeoutMs?: number; onProgress?: (tail: string) => void; sandbox?: { workspaceDir: string; allowNetwork: boolean } },
   ): Promise<string> {
     if (!cmd.trim()) throw new Error("命令为空");
     if (this.opts.deniedCommands.some((d) => cmd.includes(d))) throw new Error(`命令被安全策略禁止: ${shown.slice(0, 60)}`);
@@ -504,12 +540,21 @@ export class ToolExecutor {
     if (signal?.aborted) throw new Error("用户已停止");
     const cwd = runOpts?.cwd ? this.resolveFsPath(runOpts.cwd).real : undefined;
     const timeoutMs = runOpts?.timeoutMs && Number.isFinite(runOpts.timeoutMs)
-      ? Math.min(Math.max(Math.floor(runOpts.timeoutMs), 1000), 120_000)
+      ? Math.min(Math.max(Math.floor(runOpts.timeoutMs), 1000), 30 * 60_000)
       : this.opts.maxExecMs;
     const sandbox = runOpts?.sandbox
       ? { workspaceDir: runOpts.sandbox.workspaceDir || cwd || this.opts.allowedRoots[0] || process.cwd(), allowNetwork: runOpts.sandbox.allowNetwork }
       : undefined;
-    return runShell(cmd, { timeoutMs, maxBytes: this.opts.maxOutputBytes, signal, env, cwd, sandbox });
+    return runShell(cmd, {
+      timeoutMs,
+      maxBytes: this.opts.maxOutputBytes,
+      signal,
+      env,
+      cwd,
+      sandbox,
+      botId: callerBotId,
+      onProgress: runOpts?.onProgress,
+    });
   }
 
   // ---- web ----
@@ -615,7 +660,18 @@ function tryRipgrepSearch(
   });
 }
 
-/** 在独立进程组里跑 shell；超时或停止时整组结束（包括 & / nohup 起的后台子进程）；大输出滚动保留头尾窗口而非误杀进程；支持 macOS Seatbelt 物理沙箱 */
+/** 提取诊断摘要：同时保留首部环境上下文与尾部真实编译器报错（防止 xcodebuild / swiftc / cargo 尾部报错被截断） */
+function formatShellDiagnosticExcerpt(text: string, maxChars = 6000): string {
+  const clean = text.trim();
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+  const headLen = Math.min(1200, Math.floor(maxChars * 0.22));
+  const tailLen = Math.max(1200, maxChars - headLen - 40);
+  const skipped = clean.length - headLen - tailLen;
+  return `${clean.slice(0, headLen)}\n…（中间省略 ${skipped} 字符，以下为关键末尾报错/输出）…\n${clean.slice(-tailLen)}`;
+}
+
+/** 在独立进程组里跑 shell；超时或停止时整组结束（包括 & / nohup 起的后台子进程）；大输出滚动保留头尾窗口而非误杀进程；支持流式心跳与 macOS Seatbelt 物理沙箱 */
 export function runShell(
   cmd: string,
   opts: {
@@ -625,6 +681,8 @@ export function runShell(
     env?: Record<string, string>;
     cwd?: string;
     sandbox?: { workspaceDir: string; allowNetwork: boolean };
+    botId?: string;
+    onProgress?: (tail: string) => void;
   },
 ): Promise<string> {
   return new Promise((resolvePromise, reject) => {
@@ -642,11 +700,34 @@ export function runShell(
       cwd: opts.cwd,
       env: opts.env ? { ...process.env, ...opts.env } : process.env,
     });
-    const headCap = Math.min(4096, Math.floor(opts.maxBytes * 0.3));
-    const tailCap = Math.max(1024, opts.maxBytes - headCap);
+    const startedAt = Date.now();
+    if (child.pid) {
+      activeShellProcessGroups.set(child.pid, {
+        botId: opts.botId || "user",
+        startedAt,
+        cmd: cmd.slice(0, 120),
+      });
+    }
+    const headCap = Math.min(4096, Math.floor(opts.maxBytes * 0.25));
+    const tailCap = Math.max(2048, opts.maxBytes - headCap);
     let outHead = "", outTail = "", outTotal = 0;
     let errHead = "", errTail = "", errTotal = 0;
     let killedFor = "";
+    let lastProgressAt = 0;
+    const emitProgress = (forceHeartbeat = false) => {
+      if (!opts.onProgress) return;
+      const now = Date.now();
+      if (!forceHeartbeat && now - lastProgressAt < 1200) return;
+      lastProgressAt = now;
+      const rawTail = (outTail || outHead || errTail || errHead).trim().slice(-320);
+      const elapsedSec = Math.round((now - startedAt) / 1000);
+      opts.onProgress(rawTail || `命令持续运行中（已耗时 ${elapsedSec}s）…`);
+    };
+    const heartbeatTimer = opts.onProgress
+      ? setInterval(() => emitProgress(true), 15_000)
+      : null;
+    heartbeatTimer?.unref?.();
+
     const appendChunk = (s: string, isErr: boolean) => {
       if (!isErr) {
         outTotal += s.length;
@@ -665,11 +746,17 @@ export function runShell(
         }
         if (s) errTail = (errTail + s).slice(-tailCap);
       }
+      emitProgress(false);
     };
     const renderBuf = (head: string, tail: string, total: number) => {
       if (total <= head.length + tail.length) return head + tail;
       const skipped = total - head.length - tail.length;
       return `${head}\n…（中间省略约 ${skipped} 字符）…\n${tail}`;
+    };
+    const cleanupTrackers = () => {
+      clearTimeout(timer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (child.pid) activeShellProcessGroups.delete(child.pid);
     };
     const killGroup = (why: string) => {
       killedFor ||= why;
@@ -681,16 +768,16 @@ export function runShell(
     if (opts.signal?.aborted) { killGroup("用户已停止"); }
     child.stdout.on("data", (d) => appendChunk(String(d), false));
     child.stderr.on("data", (d) => appendChunk(String(d), true));
-    child.on("error", (e) => { clearTimeout(timer); reject(e); });
+    child.on("error", (e) => { cleanupTrackers(); reject(e); });
     child.on("close", (code) => {
-      clearTimeout(timer);
+      cleanupTrackers();
       opts.signal?.removeEventListener("abort", onAbort);
       const out = renderBuf(outHead, outTail, outTotal);
       const err = renderBuf(errHead, errTail, errTotal);
       const body = out || err;
-      if (killedFor) return reject(new Error(`${killedFor}${body ? `\n${body.slice(0, 800)}` : ""}`));
-      if (code !== 0 && !out) return reject(new Error(`命令退出码 ${code}${err ? `\n${err.slice(0, 800)}` : ""}`));
-      const tail = code !== 0 && err ? `\n[退出码 ${code}] ${err.slice(0, 800)}` : "";
+      if (killedFor) return reject(new Error(`${killedFor}${body ? `\n${formatShellDiagnosticExcerpt(body, 6000)}` : ""}`));
+      if (code !== 0 && !out) return reject(new Error(`命令退出码 ${code}${err ? `\n${formatShellDiagnosticExcerpt(err, 6000)}` : ""}`));
+      const tail = code !== 0 && err ? `\n[退出码 ${code}] ${formatShellDiagnosticExcerpt(err, 4000)}` : "";
       resolvePromise(body + tail);
     });
   });
@@ -704,7 +791,7 @@ export const BUILTIN_TOOL_DESCRIPTIONS = `- fs.read: 读本机文件（任意可
 - fs.glob: 按 glob 找文件。参数: path?, pattern, limit?
 - fs.search: 搜文件内容。参数: query, path?, glob?, limit?
 - fs.mkdir / fs.delete: 建目录 / 删文件（目录需 recursive）。参数: path, recursive?
-- bash.run: 短命令（授权卡片）。参数: command
+- bash.run: 执行终端命令或编译测试（默认 5 分钟超时，大型构建可传 timeoutMs 最长 1800000 即 30 分钟）。参数: command, cwd?, timeoutMs?
 - web.search: 联网搜索，返回带编号的结果（标题 / 网址 / 摘要）。参数: query, limit?（默认 6）
 - web.fetch: 打开网页读正文。参数: url
 - image.generate: 按描述生成图片，直接展示给用户。参数: prompt（画面描述，越具体越好）, n?（1-4）, size?（如 1024x1024）

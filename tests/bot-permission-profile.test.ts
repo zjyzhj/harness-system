@@ -461,6 +461,17 @@ describe("智能岗位职责权限画像引擎 (bot-permission-profile)", () => 
       "b2b-master-1-rev-1",
     );
     expect(allowedReport.output).not.toContain("物理边界拦截");
+    expect(allowedReport.output).not.toContain("❌");
+
+    const siblingWorkspaceTarget = join(wsRoot, "bots", "master-1", "tamper.md");
+    const blockedSibling = await (rt as any).executeTool(
+      reviewer,
+      { callId: "c4", tool: "fs.write", args: { path: siblingWorkspaceTarget, content: "越权改兄弟岗位目录" } },
+      "",
+      1,
+      "b2b-master-1-rev-1",
+    );
+    expect(blockedSibling.output).toContain("物理边界拦截");
 
     store.close();
   });

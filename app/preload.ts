@@ -462,6 +462,8 @@ const api = {
   sections: {
     rename: (from: string, to: string) => ipcRenderer.invoke("sections:rename", from, to),
     remove: (name: string) => ipcRenderer.invoke("sections:delete", name),
+    batchConfigure: (sectionName: string, patch: { agentCwd?: string | null; permissionMode?: "ask" | "auto" | "always" }) =>
+      ipcRenderer.invoke("sections:batchConfigure", sectionName, patch) as Promise<{ ok: boolean; count: number }>,
   },
   orgArchitect: {
     environment: () => ipcRenderer.invoke("orgArchitect:environment") as Promise<any>,

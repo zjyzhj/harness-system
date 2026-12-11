@@ -638,6 +638,8 @@ export function resolveDelegatedThreadMode(opts: {
   sessionPermissionMode?: PermissionMode | null;
   sessionOwnerBotId?: string | null;
   isGroupSession?: boolean;
+  /** 群聊主持人/总主控 ID：当群主持人处于 Always 信任档时，群内受信任成员协同可自动继承免弹窗信任 */
+  groupModeratorBotId?: string | null;
   delegatedBy?: ReadonlyMap<string, string>;
   getBotMode: (id: string) => PermissionMode;
 }): PermissionMode | null {
@@ -657,6 +659,17 @@ export function resolveDelegatedThreadMode(opts: {
         bestMode = callerMode;
       }
       cur = opts.delegatedBy.get(cur);
+    }
+  }
+
+  if (
+    opts.isGroupSession &&
+    opts.groupModeratorBotId &&
+    opts.groupModeratorBotId !== opts.botId
+  ) {
+    const modMode = opts.getBotMode(opts.groupModeratorBotId);
+    if (modMode === "always" && MODE_RANK[modMode] > MODE_RANK[bestMode]) {
+      bestMode = modMode;
     }
   }
 

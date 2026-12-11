@@ -38,6 +38,9 @@ import {
 } from "../../core/section-chief";
 import { PlaceStore, shouldShowPlacesBar, type PlaceRecord } from "../../core/places";
 import { needsCount } from "../../core/inbox";
+import { contentText } from "../../core/types";
+import type { MemorySystem } from "../../core/memory-system";
+import type { ConsentCenter } from "../../core/consent-center";
 import { mergeDisplayStates } from "../../core/status-dict";
 import type { Store } from "../../core/store";
 import type { ThreadGate } from "../../core/thread-gate";
@@ -184,6 +187,8 @@ export type G12P2Deps = {
   secrets: SecretStore;
   threadGate: ThreadGate;
   resources: ResourceLock;
+  memory?: MemorySystem;
+  consent?: ConsentCenter;
   inboxList: () => unknown;
   consentRespond: (id: string, decision: string) => unknown;
   /** 配对网页发消息：走主进程 chat:send 同源路径 */
@@ -558,7 +563,9 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
 
   // ---- Sections / Chief S ----
   ipcMain.handle("sections:rename", (_e, from: string, to: string) => {
-    const next = renameSection(deps.store.listBots(), from, to);
+    const cleanFrom = String(from || "").trim();
+    const cleanTo = String(to || "").trim();
+    const next = renameSection(deps.store.listBots(), cleanFrom, cleanTo);
     for (const b of next) {
       const cur = deps.store.getBot(b.id);
       if (!cur) continue;
@@ -567,6 +574,9 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
         section: b.section ?? undefined,
         managedSections: b.managedSections,
       });
+    }
+    if (cleanFrom && cleanTo && cleanFrom !== cleanTo) {
+      deps.memory?.renameNamespace?.(`section:${cleanFrom}`, `section:${cleanTo}`);
     }
     deps.sendUi?.("app:changed", "bots");
     return true;
@@ -585,17 +595,67 @@ export function registerG12P2Ipc(deps: G12P2Deps) {
     deps.sendUi?.("app:changed", "bots");
     return true;
   });
+  ipcMain.handle(
+    "sections:batchConfigure",
+    (_e, sectionName: string, patch: { agentCwd?: string | null; permissionMode?: "ask" | "auto" | "always" }) => {
+      const sec = String(sectionName || "").trim();
+      const targets = deps.store.listBots().filter((b) => (b.section || "").trim() === sec);
+      let updated = 0;
+      for (const b of targets) {
+        if (patch.agentCwd !== undefined) {
+          const cwd = patch.agentCwd ? String(patch.agentCwd).trim() : "";
+          deps.store.saveBot({
+            ...b,
+            agentCwd: cwd || undefined,
+            agentDirs: cwd ? [...new Set([cwd, ...(b.agentDirs ?? [])])] : b.agentDirs,
+          });
+          if (cwd && deps.consent) {
+            deps.consent.grantCliAgentPath(b.id, cwd);
+          }
+        }
+        if (patch.permissionMode && deps.consent && b.computer !== "off") {
+          deps.consent.setPermissionMode(b.id, patch.permissionMode);
+        }
+        updated++;
+      }
+      deps.sendUi?.("app:changed", "bots");
+      return { ok: true, count: updated };
+    },
+  );
   ipcMain.handle("chief:faults", (_e, chiefId: string) => {
     const chief = deps.store.getBot(chiefId);
     if (!chief) throw new Error("bot 不存在");
     const bots = deps.store.listBots();
     const threads = bots.flatMap((b) =>
-      deps.store.listUserThreads(b.id).slice(0, 20).map((s) => ({
-        sessionId: s.id,
-        botId: b.id,
-        title: s.title,
-        state: deps.threadGate.stateOf(s.id),
-      })),
+      deps.store.listUserThreads(b.id).slice(0, 20).map((s) => {
+        let state: string = deps.threadGate.stateOf(s.id);
+        let summary = s.title || "部门运行异常";
+        let at = s.updatedAt;
+        if (state === "idle") {
+          const msgs = deps.store.listMessages(s.id).filter((m) => m.kind !== "event");
+          const last = msgs[msgs.length - 1];
+          if (last && last.role === "assistant") {
+            const txt = contentText(last.content).trim();
+            if (last.meta?.interrupted) {
+              state = "stopped";
+              summary = `${s.title || "会话"} · 上次运行中断`;
+              at = last.createdAt;
+            } else if (/^\s*❌/.test(txt)) {
+              state = "error";
+              summary = txt.replace(/^\s*❌\s*/, "").slice(0, 140) || "执行报错";
+              at = last.createdAt;
+            }
+          }
+        }
+        return {
+          sessionId: s.id,
+          botId: b.id,
+          title: s.title,
+          summary,
+          at,
+          state,
+        };
+      }),
     );
     return {
       managed: managedSectionsOf(chief),

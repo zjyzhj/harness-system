@@ -316,6 +316,8 @@ export interface Session {
   modelOverride?: { providerId: string; model: string } | null;
   /** G12：覆盖 bot 权限档；null/缺省 = 继承 */
   permissionMode?: "ask" | "auto" | "always" | null;
+  /** 会话级独立绑定的工作工程目录（防止同一智能体在多会话并行不同项目时互相篡改全局 agentCwd 串仓） */
+  projectRoot?: string | null;
   /** G12：分支父会话 */
   branchOf?: string | null;
   branchRootMsgId?: number | null;

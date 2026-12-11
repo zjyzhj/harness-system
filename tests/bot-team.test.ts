@@ -168,7 +168,7 @@ describe("bot 团队", () => {
     expect(skills.list().some((s) => s.name === "提审文案")).toBe(true);
   });
 
-  test("被转问还可再转一手；第三手才停（防环）", async () => {
+  test("被转问支持多级部门向下委派；反向回问自动防环，满 4 层封顶停转", async () => {
     providers.systems = [];
     await runtime.handleStream({ bot: store.getBot("b")!, from: "a", text: "[来自 灵感助手 的提问] hi", sessionId: "s3" }, { depth: 1, onBlock: () => {} });
     expect(providers.systems[0]).toContain("其他成员");
@@ -183,11 +183,18 @@ describe("bot 团队", () => {
       }
       return orig(p, req);
     };
-    const blocks: any[] = [];
-    await runtime.handleStream({ bot: store.getBot("b")!, from: "a", text: "再转", sessionId: "s3b" }, { depth: 2, onBlock: (b) => blocks.push(b) });
+    // 1. 反向回问（a → b → a）：即使未显式传 callChain，也会自动根据 from=a 识别循环委派拦截
+    const cycleBlocks: any[] = [];
+    await runtime.handleStream({ bot: store.getBot("b")!, from: "a", text: "反向回问", sessionId: "s3-cycle" }, { depth: 2, onBlock: (b) => cycleBlocks.push(b) });
+    const cycleAsk = [...cycleBlocks].reverse().find((b) => b.type === "tool_call" && b.tool === "bot.ask" && b.result);
+    expect(String(cycleAsk?.result ?? "")).toContain("检测到 Bot 间循环委派");
+
+    // 2. 达到最大委派层级上限（MAX_DELEGATION_DEPTH = 4）：第 5 手封顶停转
+    const capBlocks: any[] = [];
+    await runtime.handleStream({ bot: store.getBot("b")!, from: "user", text: "再转", sessionId: "s3b" }, { depth: 4, onBlock: (b) => capBlocks.push(b) });
     providers.streamComplete = orig;
-    const ask = [...blocks].reverse().find((b) => b.type === "tool_call" && b.tool === "bot.ask" && b.result);
-    expect(String(ask?.result ?? "")).toContain("转过两手");
+    const capAsk = [...capBlocks].reverse().find((b) => b.type === "tool_call" && b.tool === "bot.ask" && b.result);
+    expect(String(capAsk?.result ?? "")).toContain("转过 4 层");
   });
 });
 

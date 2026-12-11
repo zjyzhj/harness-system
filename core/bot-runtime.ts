@@ -11,6 +11,7 @@ import { looksSecret, normalizeEnvKey } from "./env-store";
 import { defaultAvatar } from "./avatar";
 import { ruleParse, buildSystemPrompt, inferArchetypeColor } from "./agent-registry";
 import { applyBotPermissionProfile, inferSmartProjectWriteRoot, isStrictReadOnlyBot } from "./bot-permission-profile";
+import { realPathLoose } from "./tool-executor";
 import { resolveDepartmentTarget, sectionOf } from "./section-chief";
 import { seedBotWelcome } from "./bot-onboard";
 import { seedGroupWelcome } from "./group-onboard";
@@ -18,7 +19,7 @@ import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve as pathResolve } from "node:path";
 import type { RuntimeDeps, ToolOutcome, RuntimeOptions, TurnCtx } from "./runtime/types";
-import { addSource, QUIET_TOOLS, CONTINUE_HINT, THINK_PROMPT, stripToolBlocks, toolBlockCutoff, BOT_ASK_CONCURRENCY, abortable, mapPool, untrusted, thinkingModelOf, hasNativeReasoning, needsReasoning, contextWindowOf, historyBudgetOf, turnBudgetOf, shrinkToolResults, looksLikeRule, buildActionGroundingFacts, ACTION_GROUNDING_SYSTEM, shouldActionGround, parseVerdict, CALL_TOOL, toolRoundEcho, parseToolBlocks, canonicalizeTool, TOOL_ALIASES, GROUNDING_RISK_TOOLS, MCP_STDIO_ALLOW, checkMcpStdioCommand } from "./runtime/turn-helpers";
+import { addSource, QUIET_TOOLS, CONTINUE_HINT, THINK_PROMPT, stripToolBlocks, toolBlockCutoff, BOT_ASK_CONCURRENCY, abortable, mapPool, untrusted, thinkingModelOf, hasNativeReasoning, needsReasoning, contextWindowOf, historyBudgetOf, turnBudgetOf, shrinkToolResults, compactOldToolRounds, looksLikeRule, buildActionGroundingFacts, ACTION_GROUNDING_SYSTEM, shouldActionGround, parseVerdict, CALL_TOOL, toolRoundEcho, parseToolBlocks, canonicalizeTool, TOOL_ALIASES, GROUNDING_RISK_TOOLS, MCP_STDIO_ALLOW, checkMcpStdioCommand } from "./runtime/turn-helpers";
 import { memoryLink, appendSkillRules, isDuplicateRule, type MemoryDraft, CLAIMS_SAVED, memoryFromText } from "./runtime/rules-text";
 import { runTaskTool, sendFiles, uiTool, ownHistoryText, isSensitivePath, parseRunAt } from "./runtime/tool-helpers";
 import { unattendedApprovalKind } from "./routine-boundary";
@@ -199,6 +200,18 @@ export class BotRuntime {
         bot = { ...bot, providerId: resolved.providerId, model: resolved.model };
       }
     }
+    // 会话级独立工作目录覆盖：若当前线程已绑定独立 projectRoot（且调用方未在 input.bot 上传入临时 worktree 覆盖），仅在本会话生效，绝不跨会话串仓
+    if (
+      threadSession?.projectRoot &&
+      existsSync(threadSession.projectRoot) &&
+      (!input.bot.agentCwd || input.bot.agentCwd === this.deps.store.getBot(bot.id)?.agentCwd)
+    ) {
+      bot = {
+        ...bot,
+        agentCwd: threadSession.projectRoot,
+        agentDirs: [...new Set([threadSession.projectRoot, ...(bot.agentDirs ?? [])])],
+      };
+    }
     const userContent: string | ContentBlock[] = input.content ?? text;
     this.deps.browserPresence?.clearTakeover?.(bot.id);
     const rawOnBlock = opts.onBlock;
@@ -305,7 +318,18 @@ export class BotRuntime {
       }
     }
     const recallNote = (recalled ? `\n\n${recalled}` : "") + kbNote;
-    const activeChain = opts.callChain?.includes(bot.id) ? [...opts.callChain] : [...(opts.callChain ?? []), bot.id];
+    const baseChain = [...(opts.callChain ?? [])];
+    if (
+      input.from &&
+      input.from !== "user" &&
+      input.from !== "system" &&
+      input.from !== bot.id &&
+      !baseChain.includes(input.from) &&
+      this.deps.store.getBot(input.from)
+    ) {
+      baseChain.push(input.from);
+    }
+    const activeChain = baseChain.includes(bot.id) ? baseChain : [...baseChain, bot.id];
     const turn: TurnCtx = { sources: [], userImages: Array.isArray(userContent) ? userContent.filter((b) => b.type === "image") : [], signal: opts.signal, unattended: opts.unattended, sessionId, callChain: activeChain };
     /** 推理模型的预先思考：仅对本身非原生思考模型且命中复杂任务路由时执行，避免双重思考拖慢首字 */
     const nativeReasoner = hasNativeReasoning(provider, model);
@@ -433,7 +457,25 @@ export class BotRuntime {
       const done = /[。！？!?…」》）)]\s*$/.test(partial);
       const notice = formatStoppedNotice(opts.signal?.reason);
       const text = !partial ? notice : done ? partial : `${partial}\n\n${notice}`;
-      return finish([...timeline, { type: "text", text }, ...attachments], partial);
+      const slot = this.liveTurns.get(liveKey);
+      const seenCallIds = new Set(
+        timeline.filter((b): b is Extract<ContentBlock, { type: "tool_call" }> => b.type === "tool_call" && !!b.callId).map((b) => b.callId!),
+      );
+      const inflightToolBlocks = (slot?.blocks ?? [])
+        .filter((b): b is Extract<ContentBlock, { type: "tool_call" }> => b.type === "tool_call" && (!b.callId || !seenCallIds.has(b.callId)))
+        .map((b) =>
+          b.status === "running"
+            ? {
+                ...b,
+                status: "error" as const,
+                result: typeof b.result === "string" && b.result.trim() ? `${b.result.trim()}\n（已停止）` : "（已停止）",
+              }
+            : b,
+        );
+      for (const closedBlock of inflightToolBlocks) {
+        opts.onBlock(closedBlock);
+      }
+      return finish([...this.sealRunningToolBlocks(timeline, "（已停止）"), ...inflightToolBlocks, { type: "text", text }, ...attachments], partial);
     };
 
     const exchange: { role: string; content: string }[] = [];
@@ -459,6 +501,11 @@ export class BotRuntime {
         const shrinkAt = Math.floor(turnBudget * 0.85);
         shrinkToolResults(exchange, shrinkAt, exKeep, (t) => t.role === "user" && t.content.startsWith("[工具执行返回]"));
         shrinkToolResults(tail as Array<{ role: string; content: string }>, shrinkAt, tailKeep, (t) => t.role === "tool" || (t.role === "user" && t.content.startsWith("[工具执行返回]")));
+        // 超过 30~240 轮长任务：若截短单条工具结果后总残余仍超 turnBudget，按完整回合边界滚动归并最早前半段步骤，彻底杜绝中途撑爆上下文窗口
+        const exRemoved = compactOldToolRounds(exchange, turnBudget, exKeep);
+        if (exRemoved > 0) exKeep = Math.max(2, exKeep - exRemoved);
+        const tailRemoved = compactOldToolRounds(tail as Array<{ role: string; content: string; toolCalls?: Array<{ id?: string; name: string; args?: unknown }>; id?: string }>, turnBudget, tailKeep);
+        if (tailRemoved > 0) tailKeep = Math.max(2, tailKeep - tailRemoved);
       }
       const msg = (role: string, content: string | ContentBlock[], meta?: MessageMeta): ChatMessage =>
         ({ sessionId, from: role === "assistant" ? bot.id : "user", to: bot.id, role: role as ChatMessage["role"], content, kind: "chat", createdAt: Date.now(), meta });
@@ -884,10 +931,26 @@ export class BotRuntime {
    * 应用退出时把每一轮已经写出来的内容留下。
    * 之后这轮若还能正常收尾，不再覆盖这条，避免退出过程中把草稿删掉。
    */
+  private sealRunningToolBlocks(blocks: ContentBlock[], reasonNote: string): ContentBlock[] {
+    if (!blocks.some((b) => b.type === "tool_call" && b.status === "running")) return blocks;
+    return blocks.map((b) => {
+      if (b.type === "tool_call" && b.status === "running") {
+        const prev = typeof b.result === "string" && b.result.trim() ? `${b.result.trim()}\n` : "";
+        return {
+          ...b,
+          status: "error" as const,
+          result: `${prev}${reasonNote}`,
+        };
+      }
+      return b;
+    });
+  }
+
   flushInflight(): void {
     for (const [key, slot] of this.liveTurns) {
       this.disarmLive(slot);
       if (slot.sealed) continue;
+      slot.blocks = this.sealRunningToolBlocks(slot.blocks, "（应用退出，执行已中断）");
       const note = "（回复未完成，应用已退出）";
       const hasNote = slot.blocks.some((b) => b.type === "text" && b.text?.includes(note));
       if (!hasNote) slot.blocks.push({ type: "text", text: note });
@@ -903,9 +966,10 @@ export class BotRuntime {
     if (!slot) return false;
     this.disarmLive(slot);
     if (!slot.sealed) {
+      slot.blocks = this.sealRunningToolBlocks(slot.blocks, "（执行异常中断）");
       slot.blocks.push({ type: "text", text: errText });
       this.writeLive(key);
-      if (slot.draftId) this.deps.store.updateMessage(slot.sessionId, slot.draftId, (m) => ({ ...m, meta: { ...m.meta, partial: undefined } }), true);
+      if (slot.draftId) this.deps.store.updateMessage(slot.sessionId, slot.draftId, (m) => ({ ...m, content: slot.blocks, meta: { ...m.meta, partial: undefined } }), true);
     }
     this.liveTurns.delete(key);
     return true;
@@ -923,10 +987,11 @@ export class BotRuntime {
     const kind = from === "user" ? "chat" as const : "bot-to-bot" as const;
     if (!skipUser && !slot?.userSaved) this.deps.store.addMessage({ sessionId, from, to: botId, role: "user", content: userText, kind, createdAt: Date.now() });
     const done: MessageMeta = { ...meta, partial: undefined };
+    const settledBlocks = this.sealRunningToolBlocks(blocks, "（回合已结束）");
     if (slot?.draftId) {
-      this.deps.store.updateMessage(sessionId, slot.draftId, (m) => ({ ...m, content: blocks, meta: done }), true);
+      this.deps.store.updateMessage(sessionId, slot.draftId, (m) => ({ ...m, content: settledBlocks, meta: done }), true);
     } else {
-      this.deps.store.addMessage({ sessionId, from: botId, to: from, role: "assistant", content: blocks, kind, createdAt: Date.now(), meta: done });
+      this.deps.store.addMessage({ sessionId, from: botId, to: from, role: "assistant", content: settledBlocks, kind, createdAt: Date.now(), meta: done });
     }
     this.liveTurns.delete(key);
   }
@@ -1384,7 +1449,7 @@ export class BotRuntime {
         });
         return { output: lines.join("\n") };
       });
-      R.register("issue.create", "在任务看板创建任务单（支持指派队友或部门名、指定独立审阅官/审阅部门 reviewer、声明前置依赖 blockedBy、autoWorktree 同仓并发分支隔离、autoStart 自动派工）。参数: title, description?, assignee?, reviewer?, priority?, blockedBy?, parentId?, repoPath?, autoWorktree?, autoStart?, requireReview?", (ctx) => {
+      R.register("issue.create", "在任务看板创建后台协同任务单（支持指派队友或部门名、指定独立审阅官/审阅部门 reviewer、声明前置依赖 blockedBy、autoWorktree 同仓并发分支隔离、autoStart 自动派工）。参数: title, description?, assignee?, reviewer?, priority?, blockedBy?, parentId?, repoPath?, autoWorktree?, autoStart?", (ctx) => {
         const assignee = resolveBotOrDeptLead(ctx.args.assignee ? String(ctx.args.assignee) : undefined, false);
         const reviewerRaw = ctx.args.reviewer ?? ctx.args.reviewerBotId;
         const reviewer = reviewerRaw ? resolveBotOrDeptLead(String(reviewerRaw), true) : null;
@@ -1396,6 +1461,7 @@ export class BotRuntime {
           !explicitParent && assignee && assignee.id !== ctx.bot.id
             ? board.list({ assigneeBotId: ctx.bot.id, status: "in_progress" })[0]?.id
             : undefined;
+        // 会话内由智能体自动拆出的子任务严禁自行开启人工 requireReview 门禁，确保会话自闭环绝不被看板/收件箱反向卡住
         const created = board.create({
           title: String(ctx.args.title ?? ""),
           description: ctx.args.description ? String(ctx.args.description) : "",
@@ -1404,11 +1470,11 @@ export class BotRuntime {
           reviewerBotId: safeReviewer?.id,
           createdByBotId: ctx.bot.id,
           originSessionId: ctx.sessionId,
-          requireReview: ctx.args.requireReview === true,
+          requireReview: false,
           autoWorktree: ctx.args.autoWorktree === true,
           parentId: explicitParent || autoUmbrella,
           blockedBy,
-          repoPath: ctx.args.repoPath ? String(ctx.args.repoPath) : undefined,
+          repoPath: ctx.args.repoPath ? String(ctx.args.repoPath) : (assignee?.agentCwd || ctx.bot.agentCwd || undefined),
           status: ctx.args.autoStart && assignee ? "in_progress" : undefined,
         });
         if (ctx.args.autoStart && created.status === "in_progress" && created.assigneeBotId) {
@@ -1964,17 +2030,22 @@ export class BotRuntime {
     }
   }
 
-  /** 路径是否在 bot 工作区 / 全局 workspace 内 */
-  private pathInWorkspace(bot: Bot, abs: string): boolean {
-    const roots = [this.workspaceOf(bot), this.deps.workspaceRoot].filter((x): x is string => !!x);
+  /** 路径是否落在给定根目录集合内（兼容 macOS /var -> /private/var 等符号链接以及尚未创建的新文件路径） */
+  private isPathUnderRoots(abs: string, candidateRoots: Array<string | null | undefined>): boolean {
+    const roots = candidateRoots.filter((x): x is string => !!x);
     if (!roots.length) return false;
     let real = abs;
-    try { real = realpathSync(abs); } catch { /* 用不存在的祖先拼出来的路径也按规范化比 */ }
+    try { real = realPathLoose(abs); } catch {}
     return roots.some((r) => {
       let root = r;
-      try { root = realpathSync(r); } catch {}
+      try { root = realPathLoose(r); } catch {}
       return real === root || real.startsWith(root.endsWith("/") ? root : root + "/");
     });
+  }
+
+  /** 路径是否在 bot 工作区 / 全局 workspace 内 */
+  private pathInWorkspace(bot: Bot, abs: string): boolean {
+    return this.isPathUnderRoots(abs, [this.workspaceOf(bot), this.deps.workspaceRoot]);
   }
 
   /** 展开 ~ 得到绝对路径（写仓同意用） */
@@ -2011,19 +2082,23 @@ export class BotRuntime {
     pathArg: string,
     unattended: boolean,
     kind: "write" | "mkdir" | "delete" = "write",
+    sessionId?: string,
   ): Promise<{ writeRoots: string[] } | { error: string }> {
     const abs = this.resolveWriteAbs(pathArg);
     if (!abs) return { error: `❌ fs.${kind === "write" ? "write/edit" : kind} 需要 path` };
-    if (this.pathInWorkspace(bot, abs)) {
-      const roots = [this.workspaceOf(bot), this.deps.workspaceRoot].filter((x): x is string => !!x);
-      return { writeRoots: roots };
-    }
-    // 物理只读审阅/合规岗位（computer=off）：仅允许在自身私有工作区输出审计报告，严禁改写外部用户仓库文件
+    // 物理只读审阅/合规岗位（computer=off）：仅允许在自身私有工作区输出审计报告，严禁改写外部用户仓库或其他岗位目录
     if (isStrictReadOnlyBot(bot)) {
       const ownWs = this.workspaceOf(bot);
+      if (ownWs && this.isPathUnderRoots(abs, [ownWs])) {
+        return { writeRoots: [ownWs] };
+      }
       return {
         error: `🛑 物理边界拦截：当前岗位「${bot.name}」处于独立只读审阅/合规边界（computer=off），禁止修改或创建外部工程路径（${abs}）。请仅输出审查结论并交接研发部门修改${ownWs ? `（如需保存审查报告草稿可写入专属工作区 ${ownWs}）` : ""}。`,
       };
+    }
+    if (this.pathInWorkspace(bot, abs)) {
+      const roots = [this.workspaceOf(bot), this.deps.workspaceRoot].filter((x): x is string => !!x);
+      return { writeRoots: roots };
     }
     const root = this.writeRootFor(bot, abs);
     if (!this.deps.consent) return { error: "❌ 没有授权中心，拒绝改工作区外文件" };
@@ -2053,12 +2128,56 @@ export class BotRuntime {
       botId: bot.id, cap: "fs", action: `fs.${kind}`, args: abs.slice(0, 200), granted: true, ok: true,
       detail: r.viaPathGrant ? "path-grant" : r.remembered ? "remembered" : "once",
     });
-    const nextBot = { ...bot, ...gazeCodingDir(bot, root) };
-    if (nextBot.agentCwd !== bot.agentCwd || (nextBot.agentDirs ?? []).join("\n") !== (bot.agentDirs ?? []).join("\n")) {
+    this.recordSessionOrBotWorkDir(bot, sessionId, root);
+    return { writeRoots: [root] };
+  }
+
+  /**
+   * 记录活跃工程目录（防多线程串仓 & 防临时 Worktree 污染全局 Bot 配置）：
+   * - 若当前是真实持久化会话（Session）：将目录绑定在 session.projectRoot；全局 Bot 仅将该目录记入最近目录 agentDirs，且仅在 Bot 原本未配置 agentCwd 时设为默认目录，绝不覆盖其他并发会话正在使用的项目根；
+   * - 临时 Git Worktree 目录（/worktrees/）绝不写入全局 bot.agentCwd；
+   * - 无会话的纯单测直接调用场景：保持原有 gazeCodingDir 更新行为以兼容单测。
+   */
+  private recordSessionOrBotWorkDir(
+    bot: Bot,
+    sessionId: string | undefined,
+    dir: string,
+    extraPatch?: { cli?: Bot["agentCli"]; clearOnceResume?: boolean },
+  ): void {
+    const isTempWorktree = /[\\/]worktrees[\\/]/i.test(dir);
+    const sess = sessionId ? this.deps.store.getSession(sessionId) : null;
+    if (sess && !isTempWorktree && sess.projectRoot !== dir) {
+      this.deps.store.patchSession(sess.id, { projectRoot: dir });
+    }
+    const persisted = this.deps.store.getBot(bot.id) ?? bot;
+    const gazed = gazeCodingDir(persisted, dir);
+    const nextBot: Bot = { ...persisted };
+    let changed = false;
+
+    if (!isTempWorktree) {
+      if (!sess || !persisted.agentCwd) {
+        if (nextBot.agentCwd !== gazed.agentCwd) {
+          nextBot.agentCwd = gazed.agentCwd;
+          changed = true;
+        }
+      }
+      if ((persisted.agentDirs ?? []).join("\n") !== (gazed.agentDirs ?? []).join("\n")) {
+        nextBot.agentDirs = gazed.agentDirs;
+        changed = true;
+      }
+    }
+    if (extraPatch?.clearOnceResume && persisted.agentResume === "once") {
+      delete nextBot.agentResume;
+      changed = true;
+    }
+    if (extraPatch?.cli && !nextBot.agentCli) {
+      nextBot.agentCli = extraPatch.cli;
+      changed = true;
+    }
+    if (changed) {
       this.deps.store.saveBot(nextBot);
       this.deps.onAppChanged?.("bots");
     }
-    return { writeRoots: [root] };
   }
 
   /** 改图的原图：工作区内路径，或会话里最近一张用户图（粘贴的图先落盘） */
@@ -3062,7 +3181,7 @@ export class BotRuntime {
         const pathStr = String(args.path ?? "");
         const abs = this.resolveWriteAbs(pathStr);
         const inOwnWs = abs ? this.pathInWorkspace(bot, abs) : false;
-        const gate = await this.ensureFsWriteAccess(bot, pathStr, !!turn?.unattended, kind);
+        const gate = await this.ensureFsWriteAccess(bot, pathStr, !!turn?.unattended, kind, sessionId);
         if ("error" in gate) return { output: gate.error };
         writeRoots = gate.writeRoots;
         if (!inOwnWs && writeRoots?.[0]) {
@@ -3070,7 +3189,22 @@ export class BotRuntime {
         }
       }
       // glob/search 默认落到工程根，少让模型瞎扫家目录
-      const runArgs: Record<string, unknown> = { ...args, botId: bot.id, sessionId, extraRoots, ...(writeRoots ? { writeRoots } : {}), signal: turn?.signal, unattended: !!turn?.unattended };
+      const runArgs: Record<string, unknown> = {
+        ...args,
+        botId: bot.id,
+        sessionId,
+        extraRoots,
+        ...(writeRoots ? { writeRoots } : {}),
+        ...(t.tool === "bash.run" && turn?.onToolProgress ? { onProgress: turn.onToolProgress } : {}),
+        signal: turn?.signal,
+        unattended: !!turn?.unattended,
+      };
+      if (t.tool === "bash.run" && !String(args.cwd ?? "").trim()) {
+        const defaultShellCwd = projectRoot || codingDirList(bot)[0];
+        if (defaultShellCwd && existsSync(defaultShellCwd)) {
+          runArgs.cwd = defaultShellCwd;
+        }
+      }
       if ((t.tool === "fs.glob" || t.tool === "fs.search") && !String(args.path ?? args.cwd ?? args.root ?? "").trim()) {
         const fallback = projectRoot || codingDirList(bot)[0] || this.workspaceOf(bot);
         if (fallback) runArgs.path = fallback;
@@ -3413,22 +3547,23 @@ export class BotRuntime {
     } catch (e) {
       return { ok: false, output: `❌ ${e instanceof Error ? e.message : String(e)}` };
     }
-    const cwdLease = await this.acquireCwdLease(cwd, bot.id, turn, Number(args.lockWaitMs ?? 120_000));
-    if (!cwdLease.ok) return { ok: false, output: cwdLease.output };
     const desc =
       `派本机 ${cli} CLI（可写 Agent）改工程\n目录：${cwd}\n任务：${task.slice(0, 500)}${task.length > 500 ? "…" : ""}`;
 
+    // 先完成审批再获取目录排他锁：绝不允许处于等待人工审批状态的任务占住 cwd 锁把前台会话或并行队友饿死
     let viaPathGrant = false;
     const r = await this.deps.consent.requestCliAgent(bot.id, cwd, desc, {
       reasons: ["将启动外部 Coding CLI（可选外包），可在该目录读写文件并执行命令", "「总是允许此目录」后，写文件、开后台终端、打字和派工都不再问；普通配置和保险库密钥会进入这个终端的环境"],
       unattended: !!turn.unattended,
     });
     if (!r.granted) {
-      cwdLease.release();
       this.deps.audit?.append({ botId: bot.id, cap: "cli:agent", action: "cli.agent", args: `${cli} ${cwd}`, granted: false });
       return { ok: false, output: "❌ 用户没有批准派工 Coding CLI，不要换别的 CLI 重试绕过，直接告诉用户" };
     }
     viaPathGrant = !!r.viaPathGrant;
+
+    const cwdLease = await this.acquireCwdLease(cwd, bot.id, turn, Number(args.lockWaitMs ?? 120_000));
+    if (!cwdLease.ok) return { ok: false, output: cwdLease.output };
 
     // 目录信任二次派工：不再弹窗，但仍给模型/用户一条可见摘要（避免完全静默）
     if (viaPathGrant) {
@@ -3499,14 +3634,10 @@ export class BotRuntime {
         }));
       }
       if (result.ok && !result.cancelled) {
-        const nextBot = { ...bot, ...gazeCodingDir(bot, cwd) };
-        if (bot.agentResume === "once") delete nextBot.agentResume;
-        if (!nextBot.agentCli) nextBot.agentCli = cli;
-        const sameDirs = (bot.agentDirs ?? []).join("\n") === (nextBot.agentDirs ?? []).join("\n");
-        if (nextBot.agentCwd !== bot.agentCwd || !sameDirs || nextBot.agentCli !== bot.agentCli || bot.agentResume === "once") {
-          this.deps.store.saveBot(nextBot);
-          this.deps.onAppChanged?.("bots");
-        }
+        this.recordSessionOrBotWorkDir(bot, turn.sessionId, cwd, {
+          cli,
+          clearOnceResume: bot.agentResume === "once",
+        });
       }
       const head = [
         viaPathGrant ? `（目录已信任，本次未再弹窗 · ${cli}）` : "",
@@ -3954,11 +4085,7 @@ export class BotRuntime {
         return { output: `❌ ${opened.error}` };
       }
       this.deps.audit?.append({ botId: bot.id, cap: "term:open", action: "term.open", args: cwd, granted: true, ok: true, detail: r.viaPathGrant ? "path-grant" : r.remembered ? "remembered" : "once" });
-      const nextBot = { ...bot, ...gazeCodingDir(bot, cwd) };
-      if (nextBot.agentCwd !== bot.agentCwd || (nextBot.agentDirs ?? []).join("\n") !== (bot.agentDirs ?? []).join("\n")) {
-        this.deps.store.saveBot(nextBot);
-        this.deps.onAppChanged?.("bots");
-      }
+      this.recordSessionOrBotWorkDir(bot, turn.sessionId, cwd);
       const head = r.viaPathGrant ? "（目录已信任，本次未再弹窗）\n" : r.remembered ? "（已记住此目录可开终端）\n" : "";
       const prog = opened.program?.kind === "agent" ? opened.cli : "shell";
       const note = opened.notice ? `\n${opened.notice}` : "";

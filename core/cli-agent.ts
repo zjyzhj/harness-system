@@ -4,9 +4,9 @@
  * 可用后端见 coding-agents 注册表（探测驱动，不手写死名单）。
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { overlayCliEnv } from "./adapters/cli";
 import {
@@ -87,14 +87,37 @@ function expandTilde(text: string, home: string): string {
   return text;
 }
 
-/** 解析并校验工程根：拒绝 /、家目录本身、Harness 数据目录 */
-export function resolveAgentCwd(raw: string, opts?: { home?: string; harnessHome?: string }): string {
+/** 解析并校验工程根：拒绝 /、家目录本身、Harness 数据目录；支持在已存在合法父目录下为新立项工程自动初始化文件夹 */
+export function resolveAgentCwd(raw: string, opts?: { home?: string; harnessHome?: string; autoCreate?: boolean }): string {
   const home = opts?.home ?? homedir();
   const text = expandTilde(raw.trim(), home);
   if (!text) throw new CliAgentPathError("需要工程目录 cwd（或先 env.set PROJECT_ROOT）");
   if (!isAbsolute(text)) throw new CliAgentPathError("工程目录必须是绝对路径，不要用相对路径");
   const abs = resolve(text);
-  if (!existsSync(abs)) throw new CliAgentPathError(`目录不存在：${abs}`);
+  const homeReal = safeReal(home);
+  if (abs === "/" || abs === "/Volumes" || abs === homeReal) {
+    throw new CliAgentPathError("不能对系统根目录或用户家目录整棵树派工，请指定具体工程目录");
+  }
+  const harness = opts?.harnessHome?.trim();
+  if (harness) {
+    const h = safeReal(harness);
+    if (h && (abs === h || abs.startsWith(h + sep))) {
+      throw new CliAgentPathError("不能对 Harness 数据目录派工（含密钥与配置）");
+    }
+  }
+  if (!existsSync(abs)) {
+    const parent = dirname(abs);
+    const parentIsVolumeMount = parent === "/" || parent === "/Volumes";
+    if (opts?.autoCreate !== false && !parentIsVolumeMount && existsSync(parent)) {
+      try {
+        mkdirSync(abs, { recursive: true });
+      } catch {
+        throw new CliAgentPathError(`目录不存在且自动初始化失败：${abs}`);
+      }
+    } else {
+      throw new CliAgentPathError(`目录不存在：${abs}`);
+    }
+  }
   let real: string;
   try {
     real = realpathSync(abs);
@@ -102,11 +125,9 @@ export function resolveAgentCwd(raw: string, opts?: { home?: string; harnessHome
     throw new CliAgentPathError(`无法解析路径：${abs}`);
   }
   if (!statSync(real).isDirectory()) throw new CliAgentPathError(`不是目录：${real}`);
-  const homeReal = safeReal(home);
-  if (real === "/" || real === homeReal) {
+  if (real === "/" || real === "/Volumes" || real === homeReal) {
     throw new CliAgentPathError("不能对系统根目录或用户家目录整棵树派工，请指定具体工程目录");
   }
-  const harness = opts?.harnessHome?.trim();
   if (harness) {
     const h = safeReal(harness);
     if (h && (real === h || real.startsWith(h + sep))) {

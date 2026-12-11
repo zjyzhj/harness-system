@@ -310,11 +310,18 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
     }));
     const liveGroups = groups?.list() ?? [];
     const liveRoutines = scheduler?.list() ?? [];
-    return buildVariantFromExistingWorkspace({
+    const variant = buildVariantFromExistingWorkspace({
       bots: liveBots,
       groups: liveGroups,
       routines: liveRoutines,
     });
+    return {
+      ...variant,
+      variant,
+      botCount: liveBots.length,
+      groupCount: liveGroups.length,
+      routineCount: liveRoutines.length,
+    };
   });
 
   ipcMain.handle(

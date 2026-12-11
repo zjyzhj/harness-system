@@ -226,11 +226,18 @@ function extractArtifactFromText(text: string): ArtifactItem | null {
   return null;
 }
 
-function RelayCard({ block }: { block: any }) {
+function RelayCard({ block, isStreaming }: { block: any; isStreaming?: boolean }) {
   const [open, setOpen] = useState(false);
   const toName = block.args?.to || "协作成员";
   const question = block.args?.message || "";
-  const status = block.status ?? "done";
+  const rawStatus = block.status ?? "done";
+  const outStr = String(block.output ?? block.result ?? "").trim();
+  const isInterruptedOrFailed =
+    (!isStreaming && rawStatus === "running") ||
+    rawStatus === "error" ||
+    rawStatus === "cancelled" ||
+    /^❌|（已取消）|（已停止）|（执行已停止|未完成/.test(outStr);
+  const isActivelyRunning = Boolean(isStreaming) && rawStatus === "running";
 
   return (
     <div className="my-2 overflow-hidden rounded-xl border border-blue-500/25 bg-[var(--accent-soft)]/50 text-xs">
@@ -242,9 +249,13 @@ function RelayCard({ block }: { block: any }) {
         <div className="flex min-w-0 items-center gap-2">
           <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
           <span className="font-semibold text-[var(--fg-primary)]">委派给 @{toName}</span>
-          {status === "running" ? (
+          {isActivelyRunning ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-500">
               <Loader2 className="h-2.5 w-2.5 animate-spin" /> 协作中
+            </span>
+          ) : isInterruptedOrFailed ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+              已中断
             </span>
           ) : (
             <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--fg-muted)]">已回报</span>
@@ -268,17 +279,18 @@ function RelayCard({ block }: { block: any }) {
   );
 }
 
-function ToolCard({ block, compact }: { block: any; compact?: boolean }) {
+function ToolCard({ block, compact, isStreaming }: { block: any; compact?: boolean; isStreaming?: boolean }) {
   const [open, setOpen] = useState(false);
   const [copiedOut, setCopiedOut] = useState(false);
   const openStage = useAppStore((s) => s.openStage);
   const checkpoints = useAppStore((s) => s.checkpoints);
   const undoCheckpoint = useAppStore((s) => s.undoCheckpoint);
   const redoCheckpoint = useAppStore((s) => s.redoCheckpoint);
-  const status = block.status ?? "ok";
+  const rawStatus = block.status ?? "ok";
+  const status = !isStreaming && rawStatus === "running" ? "cancelled" : rawStatus;
 
   if (block.tool === "bot.ask") {
-    return <RelayCard block={block} />;
+    return <RelayCard block={block} isStreaming={isStreaming} />;
   }
 
   const cpId = block.checkpoint?.id as string | undefined;
@@ -322,6 +334,8 @@ function ToolCard({ block, compact }: { block: any; compact?: boolean }) {
         >
           {status === "running" ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+          ) : status === "cancelled" ? (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
           ) : status === "error" ? (
             <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
           ) : (
@@ -420,10 +434,12 @@ function ToolCard({ block, compact }: { block: any; compact?: boolean }) {
   );
 }
 
-/** 多个连续工具调用自动折叠为执行步骤摘要组，流式与落盘保持一致高度，避免结束时布局突跳 */
-function ToolGroup({ blocks }: { blocks: any[] }) {
-  const runningBlock = [...blocks].reverse().find((b) => b.status === "running");
-  const hasRunning = !!runningBlock;
+/** 多个连续工具调用自动折叠为执行步骤摘要组，流式与落盘保持一致高度；回合结束后强制停止残留旋转态 */
+function ToolGroup({ blocks, isStreaming }: { blocks: any[]; isStreaming?: boolean }) {
+  const rawRunningBlock = [...blocks].reverse().find((b) => b.status === "running");
+  const runningBlock = isStreaming ? rawRunningBlock : undefined;
+  const hasRunning = Boolean(isStreaming && runningBlock);
+  const interruptedCount = !isStreaming ? blocks.filter((b) => b.status === "running" || b.status === "cancelled").length : 0;
   const errorCount = blocks.filter((b) => b.status === "error").length;
   const [expanded, setExpanded] = useState(false);
   const cpBlocks = blocks.filter((b) => b.checkpoint);
@@ -433,7 +449,14 @@ function ToolGroup({ blocks }: { blocks: any[] }) {
   const runningSummary = runningBlock
     ? runningBlock.summary || summarizeToolArgs(String(runningBlock.tool ?? ""), runningBlock.args)
     : "";
-  const runningLabel = runningBlock ? `${runningBlock.tool}${runningSummary ? ` · ${runningSummary}` : ""}` : "";
+  const liveProgressRaw =
+    runningBlock && typeof (runningBlock.progress ?? runningBlock.result) === "string"
+      ? String(runningBlock.progress ?? runningBlock.result).trim()
+      : "";
+  const runningProgressTail = liveProgressRaw ? liveProgressRaw.split(/\r?\n/).pop()?.trim().slice(-110) ?? "" : "";
+  const runningLabel = runningBlock
+    ? `${runningBlock.tool}${runningSummary ? ` · ${runningSummary}` : ""}${runningProgressTail ? ` — ${runningProgressTail}` : ""}`
+    : "";
 
   return (
     <div className="my-2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]">
@@ -446,13 +469,17 @@ function ToolGroup({ blocks }: { blocks: any[] }) {
         <div className="flex min-w-0 items-center gap-2">
           {hasRunning ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-          ) : errorCount > 0 ? (
+          ) : errorCount > 0 || interruptedCount > 0 ? (
             <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
           ) : (
             <Layers className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
           )}
           <span className="shrink-0 font-medium text-[var(--fg-primary)]">
-            {hasRunning ? `正在执行（${blocks.length} 步）` : `已执行 ${blocks.length} 步工具操作`}
+            {hasRunning
+              ? `正在执行（${blocks.length} 步）`
+              : interruptedCount > 0
+                ? `已执行 ${blocks.length} 步（含中断）`
+                : `已执行 ${blocks.length} 步工具操作`}
           </span>
           {errorCount > 0 && (
             <span className="shrink-0 rounded-full bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-500">
@@ -483,7 +510,7 @@ function ToolGroup({ blocks }: { blocks: any[] }) {
       {expanded && (
         <div className="border-t border-[var(--border-subtle)]">
           {blocks.map((b, i) => (
-            <ToolCard key={b.callId || i} block={b} compact />
+            <ToolCard key={b.callId || i} block={b} compact isStreaming={isStreaming} />
           ))}
         </div>
       )}
@@ -992,7 +1019,7 @@ export function MessageBlocksView({
     <>
       {segments.map((seg, segIdx) => {
         if (seg.kind === "tool_group") {
-          return <ToolGroup key={seg.key} blocks={seg.blocks} />;
+          return <ToolGroup key={seg.key} blocks={seg.blocks} isStreaming={isStreaming} />;
         }
         if (seg.kind === "image_gallery") {
           const imgs = seg.blocks
@@ -1060,7 +1087,7 @@ export function MessageBlocksView({
           );
         }
         if (b.type === "tool_call") {
-          return <ToolCard key={seg.key} block={b} />;
+          return <ToolCard key={seg.key} block={b} isStreaming={isStreaming} />;
         }
         if (b.type === "secret") {
           return <SecretInputCard key={seg.key} block={b} sessionId={sessionId} msgId={msgId} />;
@@ -1333,7 +1360,34 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
   botColorByName?: Map<string, string>;
 }) {
   const pushToast = useAppStore((s) => s.pushToast);
-  const parsed = useMemo(() => items.map((it) => ({ ...it, info: parseDelegateRow(it.msg) })), [items]);
+  const bots = useAppStore((s) => s.bots);
+  const botStatuses = useAppStore((s) => s.botStatuses);
+  const streaming = useAppStore((s) => s.streaming);
+
+  const parsed = useMemo(() => {
+    return items.map((it) => {
+      const info = parseDelegateRow(it.msg);
+      if (info.phase === "sent") {
+        const sid = it.msg.sessionId;
+        const targetBot = bots.find((b) => b.name === info.to);
+        const targetState = targetBot ? botStatuses[targetBot.id]?.state : undefined;
+        const targetStillLive = targetState === "running" || targetState === "waiting";
+        const parentStillStreaming = Boolean(sid && streaming[sid]);
+        // 若父会话与被委派的子 Bot 均已停止运行，则历史残留的 sent 状态立即归一化为 cancelled（已中断），绝不永久假转圈
+        if (!targetStillLive && !parentStillStreaming) {
+          return {
+            ...it,
+            info: {
+              ...info,
+              phase: "cancelled" as DelegatePhase,
+              detail: info.detail || "运行已中断",
+            },
+          };
+        }
+      }
+      return { ...it, info };
+    });
+  }, [items, bots, botStatuses, streaming]);
   const hasSearchMatch = parsed.some((x) => x.searchState !== "none");
   const hasRunning = parsed.some((x) => x.info.phase === "sent");
   const [collapsed, setCollapsed] = useState(false);
@@ -1557,7 +1611,10 @@ export const MessageItem = React.memo(function MessageItem({
   senderBot,
   fallbackBot,
   prevUserText,
+  prevUserMsgId,
   onRegenerate,
+  onCleanRetry,
+  onContinueBreakpoint,
   onReusePrompt,
   onQuote,
   onPreviewImage,
@@ -1573,7 +1630,10 @@ export const MessageItem = React.memo(function MessageItem({
   senderBot?: BotItem | null;
   fallbackBot?: BotItem | null;
   prevUserText?: string;
+  prevUserMsgId?: number;
   onRegenerate?: (prompt: string) => void;
+  onCleanRetry?: (sessionId: string, assistantMsgId: number | undefined, prevUserMsgId: number | undefined, prompt: string) => void;
+  onContinueBreakpoint?: (sessionId: string, assistantMsgId: number | undefined, isErrorBubble: boolean) => void;
   onReusePrompt?: (prompt: string) => void;
   onQuote?: (text: string) => void;
   onPreviewImage?: (img: { src: string; alt: string; path?: string }) => void;
@@ -1810,7 +1870,7 @@ export const MessageItem = React.memo(function MessageItem({
           {!msg.meta?.partial && msg.meta?.interrupted && (
             <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
               <AlertTriangle className="h-2.5 w-2.5" />
-              上次运行中断（可点重答继续）
+              上次运行中断（已保留已完成进度，可一键从断点继续）
             </span>
           )}
           {timeLabel && <span className="font-mono text-[10.5px] text-[var(--fg-muted)] tabular-nums">{timeLabel}</span>}
@@ -1835,12 +1895,43 @@ export const MessageItem = React.memo(function MessageItem({
           sessionId={msg.sessionId}
           msgId={msg.id}
           isUser={isUser}
+          isStreaming={Boolean(msg.meta?.partial)}
           isLongUserMsg={isLongUserMsg}
           userExpanded={userExpanded}
           onToggleUserExpanded={() => setUserExpanded((v) => !v)}
           onPreviewImage={onPreviewImage}
           highlightQuery={highlightQuery}
         />
+
+        {/* 中断或调用失败的一键自愈操作条（断点续跑 / 原地干净重试，不重复堆叠用户气泡、不留报错污染上下文） */}
+        {!isUser && !msg.meta?.partial && (msg.meta?.interrupted || isErrorMsg) && (onContinueBreakpoint || (prevUserText && onCleanRetry)) && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-xs">
+            <span className="text-[11px] text-[var(--fg-muted)]">
+              {isErrorMsg ? "本轮调用遇到瞬态异常，可清理报错原地重试或从断点继续：" : "前序已落盘修改均已保留，可直接从断点接力完成："}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onContinueBreakpoint && (
+                <button
+                  type="button"
+                  onClick={() => onContinueBreakpoint(msg.sessionId, msg.id, isErrorMsg)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white transition-opacity hover:opacity-90"
+                >
+                  <span>▶ 从断点继续</span>
+                </button>
+              )}
+              {prevUserText && onCleanRetry && (
+                <button
+                  type="button"
+                  onClick={() => onCleanRetry(msg.sessionId, msg.id, prevUserMsgId, prevUserText)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--fg-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                >
+                  <RotateCw className="h-3 w-3" />
+                  <span>原地干净重试</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* 行动收据（Action Receipt）：仅在存在文件改动或可预览产物时显示，避免与上方工具折叠条重复显示「N 步执行」 */}
         {!isUser && (cpBlocks.length > 0 || artifact) && (
@@ -1995,11 +2086,17 @@ export const MessageItem = React.memo(function MessageItem({
             <span>转任务单</span>
           </button>
         )}
-        {!isUser && prevUserText && onRegenerate && (
+        {!isUser && prevUserText && (onCleanRetry || onRegenerate) && (
           <button
             type="button"
-            onClick={() => onRegenerate(prevUserText)}
-            title="按上一条指令重新生成"
+            onClick={() => {
+              if (onCleanRetry) {
+                onCleanRetry(msg.sessionId, msg.id, prevUserMsgId, prevUserText);
+              } else {
+                onRegenerate?.(prevUserText);
+              }
+            }}
+            title="清理当前回复并按上一条指令原地重新生成（不重复堆叠用户消息）"
             className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors hover:bg-[var(--bg-elevated)] hover:text-amber-500"
           >
             <RotateCw className="h-3 w-3" />

@@ -247,6 +247,93 @@ export function shrinkToolResults(turns: Array<{ role: string; content: string }
   return shrunk;
 }
 
+/**
+ * 240 轮长任务回合内滚动折叠（Mid-Turn Rolling Compaction）：
+ * 当 shrinkToolResults 截短单条输出后，累计回合残余仍超出 turnBudget（例如第 35~180 轮）时，
+ * 将最早的一半完整回合对折叠为 2 条协议合法的【本轮前序步骤滚动摘要】（assistant + user），
+ * 严格在 role === "assistant" 边界切分，绝不拆断任何原生 assistant(toolCalls) → tool(id) 配对！
+ * 返回被净移除的旧条目数（调用方据此平移 keepIdx）。
+ */
+export function compactOldToolRounds(
+  turns: Array<{ role: string; content: string; toolCalls?: Array<{ id?: string; name: string; args?: unknown }>; id?: string }>,
+  budget: number,
+  keepFrom: number,
+): number {
+  const estimateTurn = (t: { content?: string; toolCalls?: unknown }) =>
+    textTokens(t.content ?? "") + (t.toolCalls ? textTokens(JSON.stringify(t.toolCalls)) : 0);
+
+  const total = turns.reduce((n, t) => n + estimateTurn(t), 0);
+  if (total <= budget || keepFrom < 8 || turns.length < 10) return 0;
+
+  // 目标折叠前半段，但切分点 splitIdx 必须严格落在下一轮起点（role === "assistant"），确保后续 tool_calls / tool 成对完整保留
+  let target = Math.min(keepFrom, Math.max(4, Math.floor(keepFrom * 0.55)));
+  let splitIdx = -1;
+  for (let i = target; i >= 4; i--) {
+    if (turns[i]?.role === "assistant") {
+      splitIdx = i;
+      break;
+    }
+  }
+  if (splitIdx < 4) {
+    for (let i = target + 1; i < keepFrom; i++) {
+      if (turns[i]?.role === "assistant") {
+        splitIdx = i;
+        break;
+      }
+    }
+  }
+  if (splitIdx < 4) return 0;
+
+  const folded = turns.slice(0, splitIdx);
+  const prevDigestLines: string[] = [];
+  const stepBullets: string[] = [];
+
+  for (const item of folded) {
+    const c = (item.content ?? "").trim();
+    if (item.role === "user" && c.startsWith("【本轮已执行前序步骤滚动摘要】")) {
+      const body = c.replace(/^【本轮已执行前序步骤滚动摘要】\s*/, "").trim();
+      if (body) prevDigestLines.push(body);
+      continue;
+    }
+    if (item.role === "assistant") {
+      const callNotes = (item.toolCalls ?? [])
+        .map((tc) => {
+          const a = (tc.args && typeof tc.args === "object" ? tc.args : {}) as Record<string, unknown>;
+          const inner = (a.args && typeof a.args === "object" ? a.args : a) as Record<string, unknown>;
+          const toolName = typeof a.tool === "string" ? a.tool : tc.name;
+          const targetHint = String(inner.path ?? inner.command ?? inner.query ?? inner.task ?? inner.to ?? "").replace(/\s+/g, " ").trim().slice(0, 90);
+          return targetHint ? `${toolName}(${targetHint})` : toolName;
+        })
+        .filter(Boolean);
+      const textFirst = c.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("```"))?.trim().slice(0, 110) ?? "";
+      if (callNotes.length || textFirst) {
+        stepBullets.push(`- 动作: ${[callNotes.join(", "), textFirst].filter(Boolean).join(" | ")}`);
+      }
+    } else if (item.role === "tool" || (item.role === "user" && c.startsWith("[工具执行返回]"))) {
+      const clean = c.replace(/^\[工具执行返回\]\s*/, "").replace(/\s+/g, " ").trim().slice(0, 140);
+      if (clean) {
+        stepBullets.push(`  ↳ 结果: ${clean}`);
+      }
+    }
+  }
+
+  let mergedDigest = [...prevDigestLines, ...stepBullets].join("\n");
+  if (mergedDigest.length > 5200) {
+    mergedDigest = `${mergedDigest.slice(0, 1800)}\n…（更早中间步骤已归并）…\n${mergedDigest.slice(-3200)}`;
+  }
+
+  const summaryPair = [
+    { role: "assistant", content: "（已完成本轮前序阶段的多步巡检与执行，关键轨迹见下方摘要，现继续推进剩余步骤。）" },
+    {
+      role: "user",
+      content: `【本轮已执行前序步骤滚动摘要】\n${mergedDigest || "（前序工具调用已完成）"}\n\n请基于以上已完成事实直接推进后续步骤，切勿重复执行已成功的操作。`,
+    },
+  ];
+
+  turns.splice(0, splitIdx, ...summaryPair);
+  return splitIdx - summaryPair.length;
+}
+
 /** 记忆内容是不是对 bot 的做事要求（称呼、回答方式、必须 / 不要…） */
 export function looksLikeRule(content: string): boolean {
   return /称呼|叫我|每次|总是|一律|务必|必须|不要|别再|都要|都用|(回复|回答|输出|写).{0,8}(用|要|加|带|署名|不超过)/.test(content);

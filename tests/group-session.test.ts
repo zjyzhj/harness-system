@@ -372,14 +372,15 @@ describe("群聊：一段对话一轮接力", () => {
     expect(ticks.at(-1)?.total).toBe(2);
   });
 
-  test("一个群最多 6 个成员", () => {
-    const ids = ["m", "w", "c", "a", "b", "d"];
-    for (const id of ["a", "b", "d"]) store.saveBot(bot(id, id));
-    const room = groups.create("六人满", "user", ids);
-    expect(room.members).toHaveLength(6);
-    store.saveBot(bot("e", "e"));
-    expect(() => groups.join(room.id, "e")).toThrow(/最多 6/);
-    expect(() => groups.update(room.id, { members: [...ids, "e"] })).toThrow(/最多 6/);
+  test("一个群最多 16 个成员（支持多部门协同并防止无限膨胀）", () => {
+    const extraIds = Array.from({ length: 13 }, (_, i) => `x${i + 1}`);
+    for (const id of extraIds) store.saveBot(bot(id, id));
+    const ids = ["m", "w", "c", ...extraIds];
+    const room = groups.create("十六人满", "user", ids);
+    expect(room.members).toHaveLength(16);
+    store.saveBot(bot("overflow", "overflow"));
+    expect(() => groups.join(room.id, "overflow")).toThrow(/最多 16/);
+    expect(() => groups.update(room.id, { members: [...ids, "overflow"] })).toThrow(/最多 16/);
   });
 
   test("bot 回复交接不口语判断，只认显式点名", async () => {

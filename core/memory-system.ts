@@ -56,6 +56,46 @@ export class MemorySystem {
     this.memoRewriter = fn;
   }
 
+  /** 部门或群组重命名时，无损迁移对应作用域下的全部记忆条目与 MEMORY.md 总结（如 section:旧名 -> section:新名） */
+  renameNamespace(fromNs: string, toNs: string): number {
+    const src = fromNs.trim();
+    const dst = toNs.trim();
+    if (!src || !dst || src === dst) return 0;
+    const srcItems = this.mem[src];
+    if (!srcItems?.length) return 0;
+    const existing = this.mem[dst] ?? [];
+    const existingContents = new Set(existing.map((e) => e.content.trim()));
+    const merged = [...existing];
+    let moved = 0;
+    for (const item of srcItems) {
+      if (!existingContents.has(item.content.trim())) {
+        merged.push({ ...item, updatedAt: Date.now() });
+        existingContents.add(item.content.trim());
+        moved++;
+      }
+    }
+    this.mem[dst] = merged;
+    writeJsonAtomic(this.fileFor(dst), merged);
+    const oldMemo = this.memoFile(src);
+    const newMemo = this.memoFile(dst);
+    if (existsSync(oldMemo) && !existsSync(newMemo)) {
+      try {
+        mkdirSync(join(this.dir, nsFile(dst)), { recursive: true });
+        writeFileAtomic(newMemo, readFileSync(oldMemo, "utf8"));
+      } catch {
+        /* ignore */
+      }
+    }
+    delete this.mem[src];
+    try {
+      if (existsSync(this.fileFor(src))) rmSync(this.fileFor(src), { force: true });
+      if (existsSync(join(this.dir, nsFile(src)))) rmSync(join(this.dir, nsFile(src)), { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    return moved;
+  }
+
   // ---- 存储 ----
 
   private fileFor(ns: string) {

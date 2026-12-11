@@ -633,16 +633,22 @@ export const useAppStore = create<AppState>((set, get) => ({
         return;
       }
 
-      // 正在由本页 sendMessage 管理的单聊会话，由其 finally 一次性原子替换，避免中途重复拉取与闪动
+      const isSystemEvent = ev?.from === "system" || ev?.kind === "event";
+
+      // 正在由本页 sendMessage 管理的单聊会话：普通助手草稿由其 finally 一次性原子替换避免闪动；
+      // 但系统级委派留痕事件（协作委派 sent -> replied/failed/cancelled）必须实时同步刷新列表，且不清除主会话流式气泡！
       if (isActiveSend) {
+        if (isSystemEvent && sid && sid === get().activeSessionId) {
+          void get().refreshActiveMessages(sid, { clearStreaming: false });
+        }
         return;
       }
 
       const { activeSessionId, activeBotId } = get();
       if (sid && sid === activeSessionId) {
-        // 先拉取落盘消息再原子移除对应流式草稿，杜绝先消失再出现的空窗跳动
+        // 先拉取落盘消息再原子移除对应流式草稿（系统事件消息不清除 Bot 的活跃流式草稿）
         void get().refreshActiveMessages(sid, {
-          clearStreaming: !isPartial && !!ev?.from && ev.from !== "user",
+          clearStreaming: !isPartial && !isSystemEvent && !!ev?.from && ev.from !== "user",
           clearBotId: ev?.from,
         });
       } else if (sid && !isPartial && ev?.from && ev.from !== "user") {

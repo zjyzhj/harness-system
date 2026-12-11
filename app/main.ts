@@ -3,7 +3,8 @@
  * Tray(菜单栏) + 主控窗口 + 宠物窗口(无边框透明)
  * 核心逻辑全部在 core/（纯 TS），这里只做宿主桥接。
  */
-import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, Notification, screen, nativeImage, nativeTheme, shell, safeStorage, systemPreferences, desktopCapturer, globalShortcut } from "electron";
+import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, Notification, screen, nativeImage, nativeTheme, shell, safeStorage, systemPreferences, desktopCapturer, globalShortcut, powerSaveBlocker } from "electron";
+import { hasActiveShellForBot, getActiveShellCount, killAllActiveShells } from "../core/tool-executor";
 import { SecretStore } from "../core/secret-store";
 import { EnvStore } from "../core/env-store";
 import { FileCheckpointStore } from "../core/file-checkpoint";
@@ -1098,6 +1099,7 @@ const localDesktop = new LocalLinuxDesktopBackend({ home, resources: resourceLoc
 const desktopRouter = new DesktopRouter(hostDesktop, localDesktop);
 const issueBoard = new IssueBoard(home);
 const budgetGovernor = new BudgetGovernor(home);
+providers.setCrossProviderFallbackPolicy(() => budgetGovernor.get().autoFallbackProvider !== false);
 const dlpGuard = new DlpGuard();
 const dryRunStage = new DryRunStage();
 const wsSnapRootMain = join(home, "ws-snapshots");
@@ -1311,13 +1313,26 @@ consent.threadMode = (botId) => {
   const bot = store.getBot(botId);
   const sid = activeSession.get(botId);
   const session = sid ? store.getSession(sid) : null;
+  const isGroup = Boolean(sid?.startsWith("group-"));
+  let groupModeratorBotId: string | null = null;
+  if (isGroup && sid) {
+    const g = groups.list().find((item) => sid === `group-${item.id}` || sid.startsWith(`group-${item.id}-`));
+    if (g) {
+      groupModeratorBotId =
+        g.settings?.moderator ||
+        g.members.find((mId) => store.getBot(mId)?.isMaster) ||
+        g.members.find((mId) => store.getBot(mId)?.chiefOfStaff) ||
+        null;
+    }
+  }
   return resolveDelegatedThreadMode({
     botId,
     isUntrustedTemplate: Boolean(bot?.untrustedTemplate),
     isReadOnlyBoundary: Boolean(bot && isStrictReadOnlyBot(bot)),
     sessionPermissionMode: session?.permissionMode ?? null,
     sessionOwnerBotId: session?.botId ?? null,
-    isGroupSession: Boolean(sid?.startsWith("group-")),
+    isGroupSession: isGroup,
+    groupModeratorBotId,
     delegatedBy,
     getBotMode: (id) => consent.botPermissionMode(id),
   });
@@ -1627,6 +1642,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
         meta: { delegate: built.delegate },
       });
       trailMsgId = msg.id as number;
+      sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId, kind: "event" });
       return;
     }
     const prev = store.listMessages(trailSid).find((m) => m.id === id) || null;
@@ -1642,6 +1658,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       true,
     );
     trailMsgId = id;
+    sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId, kind: "event" });
   };
   let sentNote = `已交给 ${to.name}`;
   // E2：群里问到群外成员 → 工作进对方自己的线程（b2b），并写明「不在这个群里」
@@ -1737,7 +1754,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
     // 流式活跃 / 人工审批等待 / 浏览器接管 / Coding CLI 运行 / 嵌套下级委派（A→B→C）期间自动豁免续期
     const govCfg = budgetGovernor.get();
     const idleTimeoutMs = Math.max(60, govCfg.delegationIdleTimeoutSec || 180) * 1000;
-    const maxTimeoutMs = Math.max(5, govCfg.delegationMaxTimeoutMin || 30) * 60_000;
+    const maxTimeoutMs = Math.max(5, govCfg.delegationMaxTimeoutMin || 60) * 60_000;
     const childIso = delegationHub.register({
       runId: trailRunId,
       parentSessionId: parentActive,
@@ -1747,8 +1764,10 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       preview: message,
       idleTimeoutMs,
       maxTimeoutMs,
+      extendOnActiveProgress: true,
       isPaused: () => {
         if (delegationHub.hasActiveFrom(to.id)) return true;
+        if (hasActiveShellForBot(to.id)) return true;
         if (statuses.get(to.id)?.state === "waiting") return true;
         for (const c of pendingConsentMeta.values()) {
           if (c.botId === to.id || c.sessionId === sid) return true;
@@ -4099,11 +4118,24 @@ app.whenReady().then(() => {
       }
     }
     if (!mainWin || mainWin.isDestroyed()) {
+      // 严禁调用 showMessageBoxSync 同步冻死 Electron 主进程（会阻塞后台调度器与 IM 远程拍板）
       const choices = consentDecisionChoices(req);
       const ruleNote = req.suggestAllowRule ? `\n\n可写入规则：${req.suggestAllowRule}` : "";
       const detail = `与对话里的决策卡同一决定。\n能力：${capLabel}${ruleNote}\n\n${req.description}${req.reasons?.length ? `\n\n需要注意：${req.reasons.join("；")}` : ""}`;
-      const btn = dialog.showMessageBoxSync({ type: "question", title: `Harness · 等你决定 — ${name}`, message: `${name} ${consentHeadline(req)}`, detail, buttons: choices.map((c) => c.label), defaultId: choices.length - 1, cancelId: choices.length - 1, noLink: true });
-      return choices[btn]?.decision ?? "deny";
+      const raced = await Promise.race([
+        dialog.showMessageBox({
+          type: "question",
+          title: `Harness · 等你决定 — ${name}`,
+          message: `${name} ${consentHeadline(req)}`,
+          detail,
+          buttons: choices.map((c) => c.label),
+          defaultId: choices.length - 1,
+          cancelId: choices.length - 1,
+          noLink: true,
+        }).then((r) => choices[r.response]?.decision ?? "deny").catch(() => "deny" as ConsentDecision),
+        new Promise<ConsentDecision>((resolveTimeout) => setTimeout(() => resolveTimeout("deny"), 10 * 60_000)),
+      ]);
+      return raced;
     }
     const id = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const sessionId = activeSession.get(req.botId) ?? null;
@@ -4530,7 +4562,8 @@ app.whenReady().then(() => {
     const replySid = resolveRoutineTranscript(task);
     try {
       statuses.set(task.botId, { botId: task.botId, state: "running", lastRunAt: Date.now(), currentTask: task.name });
-      const limit = AbortSignal.timeout(15 * 60_000);
+      const routineMaxMin = Math.max(30, budgetGovernor.get().delegationMaxTimeoutMin || 60);
+      const limit = AbortSignal.timeout(routineMaxMin * 60_000);
       const basePrompt = `${task.prompt ?? task.name}\n\n（这是例行「${task.name}」，现在到点了。你的回复会直接显示在和用户的聊天里：直接对用户说要提醒的内容或任务结果，不要说「我来发通知」之类的过程话，也不用调用 notify，系统会自动弹通知。若确实没有新内容，只回复「没有新内容」。）`;
       // L4：单 bot 重复例行可附带上次结论
       const text = task.rememberLast && task.kind !== "once"
@@ -4540,7 +4573,7 @@ app.whenReady().then(() => {
         { bot, from: "scheduler", text, sessionId: sid, history: store.listMessages(sid).slice(-20) },
         { signal: limit, unattended: true },
       );
-      if (limit.aborted) throw new Error("运行超过 15 分钟，已停止");
+      if (limit.aborted) throw new Error(`运行超过 ${routineMaxMin} 分钟，已停止`);
       statuses.set(task.botId, { botId: task.botId, state: "idle", lastRunAt: Date.now() });
       const reply = stripRoutineToolNoise(r.text);
       if (isQuietRoutineReply(reply || r.text)) {
@@ -5478,7 +5511,14 @@ ipcMain.handle("chat:cancel", (_e, sessionId: string, opts?: { cascade?: boolean
   return { ok: true, cancelledChildren };
 });
 ipcMain.handle("chat:listDelegations", (_e, sessionId?: string) => delegationHub.list(sessionId));
-ipcMain.handle("chat:cancelDelegation", (_e, runId: string) => ({ ok: delegationHub.cancelOne(runId) }));
+ipcMain.handle("chat:cancelDelegation", (_e, runId: string) => {
+  const snap = delegationHub.list().find((d) => d.runId === runId);
+  const ok = delegationHub.cancelOne(runId);
+  if (ok && snap?.parentSessionId) {
+    sendUi("messages:new", { sessionId: snap.parentSessionId, from: "system", to: "user", kind: "event" });
+  }
+  return { ok };
+});
 
 /** 自动生成会话标题（避免聊了几十轮仍停在「新对话」；优先走分层路由快速模型，离线/CLI 也有确定性兜底） */
 async function autoTitleSession(sid: string, botId: string, question: string, answer: string) {
@@ -6617,6 +6657,8 @@ g12p2Api = registerG12P2Ipc({
   secrets,
   threadGate,
   resources: resourceLock,
+  memory,
+  consent,
   inboxList: () => collectInbox(),
   consentRespond: (id, decision) => {
     const wait = pendingConsent.get(id);
@@ -7046,13 +7088,49 @@ ipcMain.handle("computerUse:setEnabled", async (_e, on: boolean) => {
   return st;
 });
 
+let activeBoardLiveRunCount = 0;
+let activePowerSaveBlockerId: number | null = null;
+
+/** 无人值守防休眠协调器：只要有在途对话、子委派、看板任务、构建 Shell 或定时例行在跑，自动阻止 macOS App Nap / 空闲挂起；空闲后立即释放 */
+function reconcilePowerSaveBlocker(forceRelease = false) {
+  try {
+    const shouldHold =
+      !forceRelease &&
+      (inflight.size > 0 ||
+        delegationHub.list().length > 0 ||
+        activeBoardLiveRunCount > 0 ||
+        getActiveShellCount() > 0 ||
+        scheduler.hasInFlight());
+    if (shouldHold && (activePowerSaveBlockerId === null || !powerSaveBlocker.isStarted(activePowerSaveBlockerId))) {
+      activePowerSaveBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+    } else if (!shouldHold && activePowerSaveBlockerId !== null) {
+      if (powerSaveBlocker.isStarted(activePowerSaveBlockerId)) {
+        powerSaveBlocker.stop(activePowerSaveBlockerId);
+      }
+      activePowerSaveBlockerId = null;
+    }
+  } catch {
+    /* 测试或无 GUI 宿主环境安全忽略 */
+  }
+}
+
+const powerGuardInterval = setInterval(() => reconcilePowerSaveBlocker(false), 4000);
+powerGuardInterval.unref?.();
+
 app.on("window-all-closed", () => {});
 app.on("before-quit", () => {
+  clearInterval(powerGuardInterval);
+  reconcilePowerSaveBlocker(true);
   try { globalShortcut.unregisterAll(); } catch { /* */ }
+  for (const d of delegationHub.list()) {
+    delegationHub.cancelOne(d.runId, "app_quit");
+  }
+  killAllActiveShells();
   codingPresence.stopAll();
   browserPresence.stopAll();
   browserHost.stopAll();
   runtime.flushInflight();
+  try { store.clearStalePartialMessages(); } catch { /* */ }
 });
 registerBrowserCodingIpc({
   home,
@@ -7075,11 +7153,12 @@ const { dispatchIssue, dispatchIssueReview } = registerBoardDiscoveryIpc({
     const govCfg = budgetGovernor.get();
     return {
       idleTimeoutMs: Math.max(60, govCfg.delegationIdleTimeoutSec || 180) * 1000,
-      maxTimeoutMs: Math.max(5, govCfg.delegationMaxTimeoutMin || 30) * 60_000,
+      maxTimeoutMs: Math.max(5, govCfg.delegationMaxTimeoutMin || 60) * 60_000,
     };
   },
   isBotPaused: (botId, sid) => {
     if (delegationHub.hasActiveFrom(botId)) return true;
+    if (hasActiveShellForBot(botId)) return true;
     if (statuses.get(botId)?.state === "waiting") return true;
     for (const c of pendingConsentMeta.values()) {
       if (c.botId === botId || c.sessionId === sid) return true;
@@ -7095,6 +7174,15 @@ const { dispatchIssue, dispatchIssueReview } = registerBoardDiscoveryIpc({
       return true;
     }
     return false;
+  },
+  onLiveRunCountChanged: (cnt) => {
+    activeBoardLiveRunCount = cnt;
+    reconcilePowerSaveBlocker(false);
+  },
+  inheritWorktreeTrust: (bId, repoPath, worktreePath) => {
+    if (consent.isTrusted(bId) || consent.hasCliAgentPath(bId, repoPath)) {
+      consent.grantCliAgentPath(bId, worktreePath);
+    }
   },
   bindIssueExecutionContext: (botId, sid, creatorBotId) => {
     if (sid) {

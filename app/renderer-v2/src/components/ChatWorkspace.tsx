@@ -909,6 +909,32 @@ export function ChatWorkspace() {
     textareaRef.current?.focus();
   };
 
+  // 原地干净重试：先删掉报错/旧助手气泡及上一条重复用户气泡，再重新发送原指令，彻底杜绝消息重复堆叠与报错残留污染上下文
+  const handleCleanRetry = useCallback(
+    async (sessionId: string, assistantMsgId: number | undefined, prevUserMsgId: number | undefined, prompt: string) => {
+      if (!prompt.trim()) return;
+      if (assistantMsgId != null) {
+        await deleteMessage(sessionId, assistantMsgId).catch(() => {});
+      }
+      if (prevUserMsgId != null) {
+        await deleteMessage(sessionId, prevUserMsgId).catch(() => {});
+      }
+      void handleSendRef.current(prompt);
+    },
+    [deleteMessage],
+  );
+
+  // 一键从断点继续：若当前气泡是纯报错气泡则先清理该报错气泡，再发送结构化接力指令，无需用户手打「继续」
+  const handleContinueBreakpoint = useCallback(
+    async (sessionId: string, assistantMsgId: number | undefined, isErrorBubble: boolean) => {
+      if (isErrorBubble && assistantMsgId != null) {
+        await deleteMessage(sessionId, assistantMsgId).catch(() => {});
+      }
+      void handleSendRef.current("请基于上文已完成并落盘的进度，从刚才中断处直接继续推进剩余步骤，切勿重复已完成的工作。");
+    },
+    [deleteMessage],
+  );
+
   // 稳定回调，保障 React.memo(MessageItem) 在打字时不重渲染整条消息列表
   const handleRegenerate = useCallback((prompt: string) => {
     if (!prompt.trim()) return;
@@ -1360,27 +1386,63 @@ export function ChatWorkspace() {
   };
 
   const pendingConsents = consents.filter((c) => !activeSessionId || !c.sessionId || c.sessionId === activeSessionId);
-  // 后台其他会话（例如看板 issue-iss-* 异步任务）挂起的权限请求：以单行微胶囊提示，既不污染当前聊天流，又绝不静默卡死
-  const backgroundConsents = useMemo(
-    () => consents.filter((c) => Boolean(activeSessionId && c.sessionId && c.sessionId !== activeSessionId)),
-    [consents, activeSessionId],
+  // 严格按当前会话作用域隔离：仅展示由当前会话（originSessionId === activeSessionId）派生的后台子任务/子委派状态，绝不让其他无关看板旧工单串进新对话干扰用户
+  const sessionOwnedIssues = useMemo(
+    () =>
+      activeSessionId
+        ? issues.filter((i) => i.originSessionId === activeSessionId || i.sessionId === activeSessionId)
+        : [],
+    [issues, activeSessionId],
   );
+  const sessionChildSessionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of sessionOwnedIssues) {
+      if (it.sessionId) set.add(it.sessionId);
+    }
+    for (const d of activeDelegations) {
+      if (bot?.id) {
+        set.add(`b2b-${bot.id}-${d.toBotId}`);
+      }
+    }
+    return set;
+  }, [sessionOwnedIssues, activeDelegations, bot?.id]);
+  const sessionDelegatedBotIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of sessionOwnedIssues) {
+      if (it.assigneeBotId) set.add(it.assigneeBotId);
+      if (it.reviewerBotId) set.add(it.reviewerBotId);
+    }
+    for (const d of activeDelegations) {
+      set.add(d.toBotId);
+    }
+    return set;
+  }, [sessionOwnedIssues, activeDelegations]);
+  const backgroundConsents = useMemo(
+    () =>
+      consents.filter(
+        (c) =>
+          Boolean(activeSessionId && c.sessionId && c.sessionId !== activeSessionId) &&
+          (sessionChildSessionIds.has(c.sessionId!) || sessionDelegatedBotIds.has(c.botId)),
+      ),
+    [consents, activeSessionId, sessionChildSessionIds, sessionDelegatedBotIds],
+  );
+  // 正在由 AI 独立审阅官后台自动核查中（liveIssueRuns 活跃）的子任务绝不假报成「待人工验收」
   const reviewGateIssues = useMemo(
-    () => issues.filter((i) => i.status === "in_review"),
-    [issues],
+    () => sessionOwnedIssues.filter((i) => i.status === "in_review" && !liveIssueRuns[i.id]),
+    [sessionOwnedIssues, liveIssueRuns],
   );
   const blockedByReviewCount = useMemo(() => {
     if (reviewGateIssues.length === 0) return 0;
     const revIds = new Set(reviewGateIssues.map((r) => r.id));
-    return issues.filter((i) => i.status !== "done" && i.blockedBy.some((b) => revIds.has(b))).length;
-  }, [issues, reviewGateIssues]);
-  const backgroundLiveIssues = useMemo(
-    () =>
-      Object.values(liveIssueRuns).filter(
-        (r) => !activeSessionId || r.sessionId !== activeSessionId,
-      ),
-    [liveIssueRuns, activeSessionId],
-  );
+    return sessionOwnedIssues.filter((i) => i.status !== "done" && i.blockedBy.some((b) => revIds.has(b))).length;
+  }, [sessionOwnedIssues, reviewGateIssues]);
+  const backgroundLiveIssues = useMemo(() => {
+    if (!activeSessionId) return [];
+    const ownedIds = new Set(sessionOwnedIssues.map((i) => i.id));
+    return Object.values(liveIssueRuns).filter(
+      (r) => r.sessionId !== activeSessionId && ownedIds.has(r.issueId),
+    );
+  }, [liveIssueRuns, activeSessionId, sessionOwnedIssues]);
   // 若当前会话存在活跃流式草稿，过滤掉可能来自数据库 400ms 崩溃保护的尾部 partial 草稿，杜绝同条消息双份显示
   const displayMessages = useMemo(() => {
     if (!live || messages.length === 0) return messages;
@@ -1460,18 +1522,20 @@ export function ChatWorkspace() {
   }, [displayMessages, live?.blocks]);
   sessionImagesRef.current = sessionImages;
 
-  // 预先为每条助手消息计算上一条用户指令（稳定字符串，避免破坏 React.memo）
-  const prevUserTextByIndex = useMemo(() => {
-    const out = new Map<number, string>();
+  // 预先为每条助手消息计算上一条用户指令及消息 ID（支持零重复原地干净重试）
+  const prevUserByIndex = useMemo(() => {
+    const out = new Map<number, { text: string; msgId?: number }>();
     let lastUser = "";
+    let lastUserId: number | undefined;
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i]!;
       if (m.role === "user") {
         lastUser = Array.isArray(m.content)
           ? m.content.filter((b: any) => b.type === "text").map((b: any) => String(b.text ?? "")).join("\n")
           : String(m.content ?? "");
+        lastUserId = m.id;
       } else if (m.role === "assistant" && lastUser.trim()) {
-        out.set(i, lastUser);
+        out.set(i, { text: lastUser, msgId: lastUserId });
       }
     }
     return out;
@@ -2565,7 +2629,9 @@ export function ChatWorkspace() {
 
                 const { idx, msg: m } = seg;
                 const senderBot = m.role !== "user" ? botMap.get(m.from) ?? null : null;
-                const prevUserText = prevUserTextByIndex.get(idx);
+                const prevUserEntry = prevUserByIndex.get(idx);
+                const prevUserText = prevUserEntry?.text;
+                const prevUserMsgId = prevUserEntry?.msgId;
                 const isLatest = idx === displayMessages.length - 1 && !live;
                 const searchState =
                   findOpen && findQuery.trim()
@@ -2586,7 +2652,10 @@ export function ChatWorkspace() {
                       senderBot={senderBot}
                       fallbackBot={bot}
                       prevUserText={!isBusy ? prevUserText : undefined}
+                      prevUserMsgId={!isBusy ? prevUserMsgId : undefined}
                       onRegenerate={!isBusy ? handleRegenerate : undefined}
+                      onCleanRetry={!isBusy ? handleCleanRetry : undefined}
+                      onContinueBreakpoint={!isBusy ? handleContinueBreakpoint : undefined}
                       onReusePrompt={handleReusePrompt}
                       onQuote={handleQuote}
                       onPreviewImage={handlePreviewImage}

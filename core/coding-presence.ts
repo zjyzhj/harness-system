@@ -149,7 +149,7 @@ function faceWord(phase: PresencePhase, posture?: TerminalPosture): string {
   return "等下一句";
 }
 
-/** Coding CLI 这一轮是否已经回到可以打下一句的状态。只看屏幕尾巴，避免滚动区里残留的转圈把长任务永远判成进行中。 */
+/** Coding CLI 这一轮是否已经回到可以打下一句的状态。看屏幕尾部 8 行（兼容新版 Claude Code / Codex / Agy 在输入提示符下方带 1~3 行状态栏的布局），避免残留转圈误判或状态栏挡住提示符导致傻等 60 分钟。 */
 export function agentTurnSettled(screen: string): boolean {
   const text = screen
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
@@ -160,11 +160,22 @@ export function agentTurnSettled(screen: string): boolean {
   const last = tail.at(-1) ?? "";
   if (/esc to interrupt/i.test(recent) || /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(recent)) return false;
   if (/Add a follow-up/i.test(recent)) return true;
-  return /^[>❯]\s*$/.test(last);
+  if (/^[>❯]\s*$/.test(last)) return true;
+  // 兼容输入提示符下方带 TUI 底栏（如 bypass permissions / context % / INSERT / 快捷键提示）
+  const tailBottom4 = tail.slice(-4);
+  if (
+    tailBottom4.some((l) => /^[>❯]\s*$/.test(l)) &&
+    tailBottom4.slice(tailBottom4.findIndex((l) => /^[>❯]\s*$/.test(l)) + 1).every((l) =>
+      /^(?:[-─━═]+|.*(?:permissions|shift\+tab|context|tokens|model|\? for shortcuts|-- INSERT --|NORMAL).*)$/i.test(l),
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
-/** 打进常驻终端的一行上限。 */
-export const TERMINAL_LINE_MAX = 4000;
+/** 打进常驻终端的一行上限（放宽至 16000 字符，避免架构规格与验收清单被中途截断）。 */
+export const TERMINAL_LINE_MAX = 16000;
 
 function taskLine(raw: string): string {
   return raw.replace(/\s+/g, " ").trim().slice(0, TERMINAL_LINE_MAX);
@@ -710,11 +721,11 @@ export class CodingPresence {
         ? "到点了，终端还开着、任务可能还在跑。看下面的屏幕，要用 term.read 再看。"
         : "这一轮已经回到输入行。终端还开着。看下面的屏幕。不要说终端不在线。";
     return {
-      ok: !timedOut || session.alive,
+      ok: !timedOut && !cancelled && session.alive,
       cli: slot.cli as CliAgentResult["cli"],
       cwd: slot.cwd,
       output: this.screenBlock(slot, note),
-      exitCode: session.alive ? 0 : 1,
+      exitCode: !timedOut && !cancelled && session.alive ? 0 : 1,
       cancelled,
       timedOut,
       keptAlive: session.alive,

@@ -51,6 +51,7 @@ export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
     const bot = store.getBot(ev.botId) ?? store.listBots().find((b) => b.isMaster) ?? store.listBots()[0];
     if (!bot) return "本机还没有可用的 bot";
     store.ensureSession(ev.sessionId, bot.id, `${ev.kind.toUpperCase()} · ${ev.senderName || ev.chatId}`);
+    // 外部 IM 双向会话不传 unattended:true，确保 Ask 模式下依然向 IM 推送远程拍板卡（「允许 <id>」）而非静默越权执行或注入密钥
     const r = await runtime.handleStream(
       {
         bot,
@@ -59,7 +60,7 @@ export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
         sessionId: ev.sessionId,
         history: store.listMessages(ev.sessionId).filter((m) => m.kind !== "event").slice(-40),
       },
-      { onBlock: () => {}, unattended: true },
+      { onBlock: () => {} },
     );
     sendUi("messages:new", { sessionId: ev.sessionId, from: bot.id, to: "user" });
     return r.text;

@@ -81,9 +81,69 @@ export async function completeCli(
 ): Promise<string> {
   const cli = p.cliName ?? "claude";
   const prompt = buildPrompt(cli, user, system, history);
-  if (onDelta && STREAM_CAPABLE_CLIS.has(cli)) {
-    return streamCli(cli, p, prompt, system, onDelta, signal, onThinking);
+  const RETRY_DELAYS_MS = [1200, 2800];
+
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    let emittedTextChars = 0;
+    const trackedDelta = onDelta
+      ? (chunk: string) => {
+          if (chunk) emittedTextChars += chunk.length;
+          onDelta(chunk);
+        }
+      : undefined;
+
+    try {
+      if (trackedDelta && STREAM_CAPABLE_CLIS.has(cli)) {
+        return await streamCli(cli, p, prompt, system, trackedDelta, signal, onThinking);
+      }
+      return await runOnceCli(cli, p, prompt, system, trackedDelta, signal);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const canRetry =
+        attempt < RETRY_DELAYS_MS.length &&
+        !signal?.aborted &&
+        emittedTextChars === 0 &&
+        isTransientCliFailure(msg);
+      if (!canRetry) throw err;
+      await sleepAbortable(RETRY_DELAYS_MS[attempt]!, signal);
+      if (signal?.aborted) throw err;
+    }
   }
+  throw new Error(`${cli} CLI 调用失败`);
+}
+
+function isTransientCliFailure(msg: string): boolean {
+  if (/未安装|not found|ENOENT|not logged in|未登录|Invalid API|invalid_api_key|unknown model|不存在的模型|usage limit|Spend Limit|月度额度/i.test(msg)) {
+    return false;
+  }
+  return /返回为空|只写了开头就去调工具|429|500|502|503|504|529|rate.?limit|overloaded|timeout|timed out|ETIMEDOUT|ECONNRESET|EPIPE|socket hang up|network|temporarily unavailable|连接中断/i.test(
+    msg,
+  );
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function runOnceCli(
+  cli: CliName,
+  p: Provider,
+  prompt: string,
+  system: string | undefined,
+  onDelta: ((text: string) => void) | undefined,
+  signal: AbortSignal | undefined,
+): Promise<string> {
   const outDir = cli === "codex" ? mkdtempSync(join(tmpdir(), "harness-codex-")) : undefined;
   const outFile = outDir ? join(outDir, "last.txt") : undefined;
   try {
@@ -91,15 +151,18 @@ export async function completeCli(
     const env = mergeCliEnv(cli, p);
     const { agentBin } = await import("../coding-agents");
     const cmd = agentBin(cli) ?? resolveCliBin(CLI_BIN[cli] ?? cli);
-    const r = await runQuiet(cmd, args, { timeoutMs: 300_000, env, signal });
+    const r = await runQuiet(cmd, args, { timeoutMs: 420_000, env, signal });
     if (signal?.aborted) {
       throw new Error(`${cli} CLI 调用已超时或取消`);
     }
     if (r.code !== 0) {
-      throw new Error(formatCliError(cli, r.code, r.stderr.trim().slice(0, 300) || r.stdout.trim().slice(0, 300)));
+      throw new Error(formatCliError(cli, r.code, r.stderr.trim().slice(0, 400) || r.stdout.trim().slice(0, 400)));
     }
     const text = extractOutput(r.stdout, outFile);
-    if (!text) throw new Error(`${cli} CLI 返回为空`);
+    if (!text) {
+      const errDetail = r.stderr.trim().slice(0, 360);
+      throw new Error(errDetail ? formatCliError(cli, 0, errDetail) : `${cli} CLI 返回为空`);
+    }
     if (onDelta) onDelta(text);
     return text;
   } finally {
@@ -167,18 +230,28 @@ export function parseStreamLine(cli: string, line: string, acc: string): { delta
       if (status && status !== "SUCCESS" && status !== "OK") {
         return { error: String(r.error || r.message || r.response || `agy 状态: ${r.status}`) };
       }
-      return { result: typeof r.response === "string" ? r.response : undefined };
+      const resText =
+        typeof r.response === "string"
+          ? r.response
+          : typeof r.text === "string"
+            ? r.text
+            : typeof r.output === "string"
+              ? r.output
+              : undefined;
+      return { result: resText };
     }
     if (e.event === "step_update" && e.step_update) {
       const su = e.step_update;
       const thinkDelta = su.thinking_delta ?? su.thought_delta;
       if (typeof thinkDelta === "string" && thinkDelta) return { thinking: thinkDelta };
-      if (typeof su.text_delta === "string" && su.text_delta) return { delta: su.text_delta };
+      const textDelta = su.text_delta ?? su.response_delta ?? su.content_delta;
+      if (typeof textDelta === "string" && textDelta) return { delta: textDelta };
       if (su.step_type && !["user_input", "agent_response", "thinking", "thought"].includes(String(su.step_type))) {
         return { toolUse: true };
       }
+      return {};
     }
-    return {};
+    if (e.event) return {};
   }
   if (cli === "gemini" || cli === "qwen") {
     if (e.type === "error") return { error: String(e.message || e.error || `${cli} CLI 返回错误`) };
@@ -244,11 +317,18 @@ async function streamCli(
       return;
     }
     let buf = "", acc = "", err = "", result: string | undefined, failure: string | undefined;
-    let sawResult = false, sawTool = false, timedOut = false, timeoutKind: "idle" | "max" = "idle";
-    // 双时钟心跳超时：连续 180s 无任何输出才判定卡死；有流式输出自动续期，最高 30 分钟总上限
-    const STREAM_IDLE_MS = 180_000;
-    const STREAM_MAX_MS = 30 * 60_000;
+    const plainFallback: string[] = [];
+    let sawResult = false, sawTool = false, sawThinking = false, timedOut = false, timeoutKind: "idle" | "max" = "idle";
+    // 双时钟心跳超时：深度推理模型放宽至连续 300s 无任何输出才判定卡死；有流式输出自动续期，最高 45 分钟总上限
+    const STREAM_IDLE_MS = 300_000;
+    const STREAM_MAX_MS = 45 * 60_000;
     let idleTo: ReturnType<typeof setTimeout> | null = null;
+    const killHard = () => {
+      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+      setTimeout(() => {
+        try { if (!proc.killed) proc.kill("SIGKILL"); } catch { /* ignore */ }
+      }, 900);
+    };
     const clearAllTimers = () => {
       if (idleTo) { clearTimeout(idleTo); idleTo = null; }
       clearTimeout(maxTo);
@@ -258,20 +338,25 @@ async function streamCli(
       idleTo = setTimeout(() => {
         timedOut = true;
         timeoutKind = "idle";
-        proc.kill();
+        killHard();
       }, STREAM_IDLE_MS);
     };
     const maxTo = setTimeout(() => {
       timedOut = true;
       timeoutKind = "max";
-      proc.kill();
+      killHard();
     }, STREAM_MAX_MS);
     bumpIdle();
-    signal?.addEventListener("abort", () => { clearAllTimers(); proc.kill(); }, { once: true });
+    signal?.addEventListener("abort", () => { clearAllTimers(); killHard(); }, { once: true });
     const handle = (line: string) => {
-      if (!line.trim()) return;
-      const r = parseStreamLine(cli, line, acc);
-      if (r.thinking) onThinking?.(r.thinking);
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      if (!trimmed.startsWith("{")) {
+        if (plainFallback.length < 40) plainFallback.push(trimmed);
+        return;
+      }
+      const r = parseStreamLine(cli, trimmed, acc);
+      if (r.thinking) { sawThinking = true; onThinking?.(r.thinking); }
       if (r.toolUse) sawTool = true;
       if (r.delta) { acc += r.delta; onDelta(r.delta); }
       if (r.result !== undefined) { result = r.result; sawResult = true; }
@@ -286,61 +371,92 @@ async function streamCli(
     proc.stderr!.on("data", (d) => {
       bumpIdle();
       err += d.toString();
+      if (err.length > 64_000) err = err.slice(-32_000);
     });
     proc.on("error", (e) => { clearAllTimers(); reject(new Error(`${cli} CLI 启动失败: ${e.message}`)); });
     proc.on("close", (code) => {
       clearAllTimers();
       handle(buf);
-      // cursor 的 result 往往是干净全文；若流式快照拼坏了，以 result 为准并补上缺口
       const final = (result || acc || "").trim();
       const streamed = acc.trim();
+      const plainDiag = plainFallback.join("\n").trim();
       if (signal?.aborted) {
         resolve(final);
         return;
       }
-      // 超时或只写了开头就去调工具：半段不能当成写完的回复
+      // 超时或只写了开头就去调内置工具：半段绝不能当成完整回复
       if (timedOut || (!sawResult && sawTool)) {
         reject(new Error(timedOut
           ? timeoutKind === "max"
-            ? `${cli} 单轮运行已达 30 分钟上限，已安全中止。`
-            : `${cli} 连续 3 分钟无新输出（疑似卡死或连接中断），半段不会当成完整回复。`
+            ? `${cli} 单轮运行已达 45 分钟上限，已安全中止。`
+            : `${cli} 连续 5 分钟无新输出（疑似卡死或连接中断），半段不会当成完整回复。`
           : `${cli} 只写了开头就去调工具，正文没有写完。`));
         return;
       }
-      if (failure && !final) return reject(new Error(formatCliError(cli, undefined, failure.slice(0, 300))));
-      if (code !== 0 && !final) return reject(new Error(formatCliError(cli, code ?? undefined, err.trim().slice(0, 300))));
-      if (!final) return reject(new Error(`${cli} CLI 返回为空`));
+      // 显式报错或非 0 退出码：即使已流式吐了半句也必须抛错，防止残缺半句被误当成功回复落盘
+      if (failure) {
+        return reject(new Error(formatCliError(cli, code ?? undefined, failure.slice(0, 400))));
+      }
+      if (code !== 0 && code !== null) {
+        const detail = (err.trim() || plainDiag || final).slice(0, 400) || `退出码 ${code}`;
+        return reject(new Error(formatCliError(cli, code, detail)));
+      }
+      if (!final) {
+        const diag = (err.trim() || plainDiag).slice(0, 360);
+        if (diag) return reject(new Error(formatCliError(cli, code ?? 0, diag)));
+        return reject(new Error(`${cli} CLI 返回为空${sawThinking ? "（仅输出思考过程，未生成正文）" : ""}`));
+      }
       if (result && result.trim() && result.trim() !== streamed) {
         if (!streamed) onDelta(result.trim());
         else if (result.trim().startsWith(streamed)) onDelta(result.trim().slice(streamed.length));
-        // 分叉时上层仍拿 result；界面可能已有半段，会话落盘以 resolve 值为准由 runtime 用 r.text
       }
       resolve((result && result.trim()) ? result.trim() : final);
     });
   });
 }
 
-/** 对话用 cursor：纠正 CLI 默认人设，避免说 Ask/Agent、拒调 Harness 工具 */
+/** 对话用 cursor / agy：纠正 CLI 默认 Agent 人设，禁止在空临时目录里调内置 Shell/文件工具，强制作为纯对话脑输出正文或 Harness 工具块 */
 const CURSOR_CHAT_PREAMBLE =
   "你是 Harness Bot 的对话脑。这一轮必须把完整回复写在正文里，不要只写一句计划、下一步或「先去核对」就结束。" +
   "本软件没有 Cursor IDE 的 Ask/Agent 切换，不要提、不要让用户去切。" +
   "需要看目录、开终端、改用户工程时，按系统设定输出 Harness 工具块（fs.list / term.* / cli.agent 等）；空沙箱里的文件操作对用户工程无效。" +
   "cli.agent 会另起可写的 Coding CLI，那才是改仓库的正路。";
 
-/** CLI 是单轮调用：把最近历史折叠进 prompt；claude 有独立 system 参数，其余 CLI 把 system 也拼进去 */
+const AGY_CHAT_PREAMBLE =
+  "你当前作为 Harness Bot 的推理对话脑运行在空临时目录中，严禁调用你自带的内置文件/终端工具（空目录操作无效且会导致空响应）。" +
+  "一切读写工程、执行命令、派工协作均须在正文中按【系统设定】直接输出 Harness 工具块或完整中文结论；绝不要返回空白正文。";
+
+/** CLI 是单轮调用：把最近历史折叠进 prompt；claude 有独立 system 参数，其余 CLI 把 system 也拼进去（并保护 macOS ARG_MAX 上限） */
 function buildPrompt(cli: CliName, user: string, system?: string, history?: ChatMessage[]): string {
   const parts: string[] = [];
-  // cursor 系统提示保留头（角色/现状）+ 尾（工具块与规范），上限放宽至 14k 避免工具说明被硬砍
   const sys = system && cli === "cursor" && system.length > 14_000
     ? `${system.slice(0, 6500)}\n…（中间快照已压缩以加快 CLI 响应）\n${system.slice(-6500)}`
-    : system;
+    : system && system.length > 60_000
+      ? `${system.slice(0, 28_000)}\n…（系统上下文中间段已裁剪以防超出命令行参数上限）\n${system.slice(-28_000)}`
+      : system;
   if (cli === "cursor") parts.push(`[Harness]\n${CURSOR_CHAT_PREAMBLE}`);
+  else if (cli === "agy") parts.push(`[Harness]\n${AGY_CHAT_PREAMBLE}`);
   if (sys && cli !== "claude") parts.push(`[系统设定]\n${sys}`);
-  const histN = cli === "cursor" ? 12 : 14;
-  const hist = (history ?? []).slice(-histN).map((m) => `${m.role === "assistant" ? "助手" : "用户"}: ${contentText(m.content)}`);
-  if (hist.length) parts.push(`[对话历史]\n${hist.join("\n")}`);
-  if (!parts.length) return user;
-  parts.push(`[用户最新消息]\n${user}`);
+  const histN = cli === "cursor" ? 12 : 16;
+  const rawHist = (history ?? []).slice(-histN);
+  // 保护 CLI argv 总字节不超过安全预算（~140k 字符），优先完整保留最近几轮
+  let histBudget = 90_000;
+  const keptHist: string[] = [];
+  for (let i = rawHist.length - 1; i >= 0; i--) {
+    const m = rawHist[i]!;
+    let body = contentText(m.content);
+    if (body.length > 16_000) {
+      body = `${body.slice(0, 6000)}\n…（历史长消息中间段已折叠）…\n${body.slice(-8000)}`;
+    }
+    const line = `${m.role === "assistant" ? "助手" : "用户"}: ${body}`;
+    if (histBudget - line.length < 0 && keptHist.length >= 2) break;
+    histBudget -= line.length;
+    keptHist.unshift(line);
+  }
+  if (keptHist.length) parts.push(`[对话历史]\n${keptHist.join("\n")}`);
+  const safeUser = user.length > 60_000 ? `${user.slice(0, 28_000)}\n…\n${user.slice(-28_000)}` : user;
+  if (!parts.length) return safeUser;
+  parts.push(`[用户最新消息]\n${safeUser}`);
   return parts.join("\n\n");
 }
 

@@ -34,6 +34,28 @@ export interface WorkspaceSnapshotMeta {
 const SKIP_TOP_DIRS = new Set(["node_modules", "dist", "build", ".next", ".turbo"]);
 const isTempRestoreDir = (name: string) => name.startsWith(".harness-restore-tmp-");
 
+/** 若目标工作区位于外置磁盘（如 /Volumes/zjySD），优先在同卷建立 .harness-snapshots 载荷目录，使 APFS clonefile (cp -cR) 秒级零空间生效而非跨盘全量慢拷 */
+function resolveSameVolumePayloadDir(absWs: string, snapRoot: string, snapId: string): string {
+  const defaultPayload = join(snapRoot, snapId, "files");
+  try {
+    const wsDev = statSync(absWs).dev;
+    const rootDev = statSync(snapRoot).dev;
+    if (wsDev === rootDev) return defaultPayload;
+    const m = absWs.match(/^(\/Volumes\/[^/]+)(?:\/|$)/);
+    if (m?.[1] && existsSync(m[1])) {
+      const volSnapDir = join(m[1], ".harness-snapshots", snapId, "files");
+      mkdirSync(volSnapDir, { recursive: true });
+      if (statSync(volSnapDir).dev === wsDev) {
+        return volSnapDir;
+      }
+    }
+  } catch {
+    /* 外置卷根不可写时平滑回退默认快照目录 */
+  }
+  mkdirSync(defaultPayload, { recursive: true });
+  return defaultPayload;
+}
+
 export async function captureWorkspaceSnapshot(
   workspaceDir: string,
   snapRoot: string,
@@ -50,8 +72,8 @@ export async function captureWorkspaceSnapshot(
   mkdirSync(snapRoot, { recursive: true });
   const id = `wsnap_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
   const snapDir = join(snapRoot, id);
-  const payloadDir = join(snapDir, "files");
-  mkdirSync(payloadDir, { recursive: true });
+  mkdirSync(snapDir, { recursive: true });
+  const payloadDir = resolveSameVolumePayloadDir(absWs, snapRoot, id);
 
   const entries = readdirSync(absWs).filter((name) => !SKIP_TOP_DIRS.has(name) && !isTempRestoreDir(name));
   let cowUsed = false;
@@ -74,6 +96,7 @@ export async function captureWorkspaceSnapshot(
       copiedCount++;
     } else {
       // 失败即中止并清理半成品快照，杜绝残缺备份导致后续恢复丢数据
+      try { rmSync(payloadDir, { recursive: true, force: true }); } catch { /* ignore */ }
       try { rmSync(snapDir, { recursive: true, force: true }); } catch { /* ignore */ }
       return { ok: false, error: `快照 ${name} 失败：${stdRes.stderr || "复制中断"}` };
     }
@@ -176,6 +199,11 @@ export function listWorkspaceSnapshots(snapRoot: string): WorkspaceSnapshotMeta[
 export function pruneWorkspaceSnapshots(snapRoot: string, keep = 12): void {
   const all = listWorkspaceSnapshots(snapRoot);
   for (const old of all.slice(keep)) {
+    try {
+      if (old.snapshotPath && existsSync(old.snapshotPath)) {
+        rmSync(old.snapshotPath, { recursive: true, force: true });
+      }
+    } catch { /* ignore */ }
     try {
       rmSync(join(snapRoot, old.id), { recursive: true, force: true });
     } catch { /* ignore */ }

@@ -240,7 +240,7 @@ describe("群聊发言硬顶", () => {
     expect(stretchLimit({ turns: 4, maxTurns: 4 }, 12)).toBe(16);
     expect(stretchLimit({ turns: 2, maxTurns: 6 }, 12)).toBe(6);
   });
-  test("成员上限是 6", () => {
-    expect(GROUP_MAX_MEMBERS).toBe(6);
+  test("成员上限放宽至 16（支持多部门全员协同）", () => {
+    expect(GROUP_MAX_MEMBERS).toBe(16);
   });
 });

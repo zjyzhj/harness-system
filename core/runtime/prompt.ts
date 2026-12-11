@@ -238,7 +238,7 @@ export class PromptBuilder {
     const canAsk = this.deps.askBot && (opts?.depth ?? 0) < MAX_DELEGATION_DEPTH;
     const team = `【团队】你在 harness 里，共有 ${bots.length} 个 bot（含你自己「${bot.name}」）。其他成员：\n${roster || "（没有其他成员）"}` +
       (bot.isMaster ? `\n你是团队主控：在对话中接到用户的复杂需求时，优先用 bot.ask（支持传成员名或直接传部门名交由该部门主管统筹）分派给合适成员并在当前会话内拿到结果汇总回复用户；对于多阶段耗时项目开发，也可用 issue.create 建立带 blockedBy 依赖与 reviewer 独立审阅官的看板流水线，实现「开发 → 测试/审阅 → 不通过自动打回重修 → 通过自动唤醒下游」的工程闭环。` : "") +
-      (canAsk && roster ? `\n需要其他成员或下游部门的专长时，用工具块 {"tool":"bot.ask","args":{"to":"<bot名或部门名>","message":"<要问的话>"}} 直接委派，或用 bot.broadcast（可传 section 并发征询整个部门）拿到回复后再整合回答。` +
+      (canAsk && roster ? `\n需要其他成员或下游部门的专长时，用工具块 {"tool":"bot.ask","args":{"to":"<bot名或部门名>","message":"<要问的话>"}} 直接问它或委派，或用 bot.broadcast（可传 section 并发征询整个部门）拿到回复后再整合回答。` +
         `\n同一轮里的多个 bot.ask 会同时发出：互不依赖的才放在同一轮；后一步要用前一步的结果时，这一轮只问第一个，拿到回复再问下一个，不要先给还没轮到的成员发「稍等」之类的占位消息。` +
         `\nbot.ask 只问有实质内容的问题；不要对多个成员轮流发同一句空提示。需要多人在同一场景里说话：用 group.send 发一次（要全员就在 message 里写 @所有人），或请用户去群聊；没有合适群就自己简短介绍团队。多步协作用群聊交接或依次 bot.ask。` : "");
 

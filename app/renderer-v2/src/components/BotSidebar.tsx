@@ -45,6 +45,7 @@ export function BotSidebar() {
   const bots = useAppStore((s) => s.bots);
   const groups = useAppStore((s) => s.groups);
   const issues = useAppStore((s) => s.issues);
+  const liveIssueRuns = useAppStore((s) => s.liveIssueRuns);
   const consents = useAppStore((s) => s.consents);
   const inbox = useAppStore((s) => s.inbox);
   const b2bRelays = useAppStore((s) => s.b2bRelays);
@@ -64,12 +65,24 @@ export function BotSidebar() {
   const renameThread = useAppStore((s) => s.renameThread);
   const deleteThread = useAppStore((s) => s.deleteThread);
   const createBot = useAppStore((s) => s.createBot);
+  const refreshBots = useAppStore((s) => s.refreshBots);
   const createGroup = useAppStore((s) => s.createGroup);
   const refreshGroups = useAppStore((s) => s.refreshGroups);
   const setEditingBotId = useAppStore((s) => s.setEditingBotId);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [creating, setCreating] = useState(false);
+  const [creatingSection, setCreatingSection] = useState("");
+  const [groupsCollapsed, setGroupsCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("harness_groups_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [renamingDept, setRenamingDept] = useState<string | null>(null);
+  const [renameDeptVal, setRenameDeptVal] = useState("");
+  const [confirmDissolveDept, setConfirmDissolveDept] = useState<string | null>(null);
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [groupName, setGroupName] = useState("");
   const [groupMembers, setGroupMembers] = useState<string[]>([]);
@@ -97,7 +110,17 @@ export function BotSidebar() {
   const inboxCount =
     consents.length +
     inbox.needs.filter((n: any) => n?.kind !== "consent").length +
-    issues.filter((i) => i.status === "in_review").length;
+    issues.filter((i) => i.status === "in_review" && !liveIssueRuns[i.id]).length;
+
+  const toggleGroupsCollapsed = () => {
+    setGroupsCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("harness_groups_collapsed", next ? "1" : "0");
+      } catch { /* ignore */ }
+      return next;
+    });
+  };
 
   const toggleDept = (deptId: string) => {
     setCollapsedDepts((prev) => {
@@ -146,7 +169,13 @@ export function BotSidebar() {
     setBusyCreate(true);
     try {
       const created = await createBot(botPrompt);
+      const targetSec = creatingSection.trim();
+      if (created?.id && targetSec) {
+        await getBridge()?.bots.update(created.id, { section: targetSec }).catch(() => {});
+        await refreshBots();
+      }
       setBotPrompt("");
+      setCreatingSection("");
       setCreating(false);
       if (created?.id) await selectBot(created.id);
     } finally {
@@ -197,9 +226,17 @@ export function BotSidebar() {
         </button>
       </div>
 
-      {/* 一句话建 Bot 表单 */}
+      {/* 一句话建 Bot 表单（支持指定直属部门） */}
       {creating && (
         <form onSubmit={handleCreateBot} className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2.5">
+          {creatingSection && (
+            <div className="mb-1.5 flex items-center justify-between text-[10.5px] text-[var(--accent)]">
+              <span>将归入部门：{creatingSection}</span>
+              <button type="button" onClick={() => setCreatingSection("")} className="cursor-pointer text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
+                清除
+              </button>
+            </div>
+          )}
           <input
             autoFocus
             value={botPrompt}
@@ -272,18 +309,26 @@ export function BotSidebar() {
           </div>
         )}
 
-        {/* ③ 聚簇头像群组聊天区 */}
+        {/* ③ 聚簇头像群组聊天区（支持一键折叠，群多时不挤压下方部门与专员列表） */}
         <div className="mb-3">
           <div className="mb-1 flex items-center justify-between px-1.5">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--fg-muted)]">
+            <button
+              type="button"
+              onClick={toggleGroupsCollapsed}
+              className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-[var(--fg-muted)] transition-colors hover:text-[var(--fg-primary)]"
+            >
+              {groupsCollapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
               <Users className="h-3 w-3" />
-              群组聊天
+              <span>群组聊天</span>
               {groups.length > 0 && <span className="font-mono text-[10px]">{groups.length}</span>}
-            </span>
+            </button>
             <button
               type="button"
               disabled={bots.length < 2}
-              onClick={() => setCreatingGroup((v) => !v)}
+              onClick={() => {
+                if (groupsCollapsed) toggleGroupsCollapsed();
+                setCreatingGroup((v) => !v);
+              }}
               className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-40"
             >
               + 建群
@@ -322,6 +367,7 @@ export function BotSidebar() {
             </form>
           )}
 
+          {!groupsCollapsed && (
           <div className="space-y-0.5">
             {groups.map((g) => {
               const active = g.id === activeGroupId;
@@ -400,36 +446,121 @@ export function BotSidebar() {
               <div className="px-2 py-1 text-[11px] text-[var(--fg-muted)]">还没有群聊，点「+ 建群」拉起多 Bot 协作</div>
             )}
           </div>
+          )}
         </div>
 
-        {/* ④ 可折叠部门树 */}
+        {/* ④ 可折叠部门树（支持部门内快捷新建成员、部门重命名同步记忆与解散分组） */}
         {bots.length === 0 ? (
           <div className="px-3 py-5 text-center text-xs text-[var(--fg-muted)]">还没有智能体，点右上角新建</div>
         ) : (
           <div className="space-y-2">
             {deptClusters.map((dept) => {
               const collapsed = !!collapsedDepts[dept.id];
+              const isRenamingThis = !dept.isDefaultUnassigned && renamingDept === dept.name;
+              const isConfirmDissolve = !dept.isDefaultUnassigned && confirmDissolveDept === dept.name;
               return (
-                <div key={dept.id}>
-                  <button
-                    type="button"
-                    onClick={() => toggleDept(dept.id)}
-                    className="flex w-full cursor-pointer items-center justify-between rounded-lg px-1.5 py-1 text-[11px] font-semibold text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--fg-primary)]"
-                  >
-                    <span className="inline-flex min-w-0 items-center gap-1">
-                      {collapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
-                      <span className="truncate">{dept.name}</span>
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px]">
-                      {dept.activeCount > 0 && (
-                        <span className="inline-flex items-center gap-1 text-emerald-500">
-                          {dept.activeCount}
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                        </span>
-                      )}
-                      <span>{dept.bots.length}</span>
-                    </span>
-                  </button>
+                <div
+                  key={dept.id}
+                  onMouseLeave={() => {
+                    if (isConfirmDissolve) setConfirmDissolveDept(null);
+                  }}
+                >
+                  {isRenamingThis ? (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const next = renameDeptVal.trim();
+                        if (next && next !== dept.name) {
+                          await getBridge()?.sections?.rename(dept.name, next);
+                          await refreshBots();
+                          pushToast({ tone: "success", title: `已将部门重命名为「${next}」并同步部门记忆` });
+                        }
+                        setRenamingDept(null);
+                      }}
+                      className="flex items-center gap-1 px-1.5 py-1"
+                    >
+                      <input
+                        autoFocus
+                        value={renameDeptVal}
+                        onChange={(e) => setRenameDeptVal(e.target.value)}
+                        className="min-w-0 flex-1 rounded border border-[var(--accent)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] outline-none"
+                      />
+                      <button type="submit" className="cursor-pointer rounded p-0.5 text-emerald-500 hover:bg-emerald-500/10">
+                        <Check className="h-3 w-3" />
+                      </button>
+                      <button type="button" onClick={() => setRenamingDept(null)} className="cursor-pointer rounded p-0.5 text-[var(--fg-muted)]">
+                        <X className="h-3 w-3" />
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="group/dept flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-[11px] font-semibold text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--fg-primary)]">
+                      <button
+                        type="button"
+                        onClick={() => toggleDept(dept.id)}
+                        className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
+                      >
+                        {collapsed ? <ChevronRight className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
+                        <span className="truncate">{dept.name}</span>
+                      </button>
+                      <span className="flex shrink-0 items-center gap-1 font-mono text-[10.5px]">
+                        {!dept.isDefaultUnassigned && (
+                          <span className="hidden items-center gap-0.5 group-hover/dept:inline-flex">
+                            <button
+                              type="button"
+                              title={`在「${dept.name}」新建成员`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCreatingSection(dept.name);
+                                setCreating(true);
+                              }}
+                              className="cursor-pointer rounded p-0.5 text-[var(--fg-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent)]"
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="重命名部门"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRenameDeptVal(dept.name);
+                                setRenamingDept(dept.name);
+                              }}
+                              className="cursor-pointer rounded p-0.5 text-[var(--fg-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--fg-primary)]"
+                            >
+                              <Pencil className="h-2.5 w-2.5" />
+                            </button>
+                            <button
+                              type="button"
+                              title={isConfirmDissolve ? "再次点击解散该部门分组（成员保留）" : "解散部门分组（成员保留）"}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                if (!isConfirmDissolve) {
+                                  setConfirmDissolveDept(dept.name);
+                                  return;
+                                }
+                                setConfirmDissolveDept(null);
+                                await getBridge()?.sections?.remove(dept.name);
+                                await refreshBots();
+                                pushToast({ tone: "info", title: `已解散部门分组「${dept.name}」（原成员均保留）` });
+                              }}
+                              className={`cursor-pointer rounded px-1 py-0.5 text-[9.5px] ${
+                                isConfirmDissolve ? "bg-rose-600 font-sans text-white" : "text-[var(--fg-muted)] hover:text-rose-500"
+                              }`}
+                            >
+                              {isConfirmDissolve ? "解散?" : <X className="h-2.5 w-2.5" />}
+                            </button>
+                          </span>
+                        )}
+                        {dept.activeCount > 0 && (
+                          <span className="inline-flex items-center gap-1 text-emerald-500">
+                            {dept.activeCount}
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                          </span>
+                        )}
+                        <span>{dept.bots.length}</span>
+                      </span>
+                    </div>
+                  )}
 
                   {!collapsed && (
                     <div className="mt-0.5 space-y-0.5">

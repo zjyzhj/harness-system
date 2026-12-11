@@ -162,20 +162,20 @@ describe("DelegationIsolationHub & BlastRadius (Harness OS v5 M4)", () => {
     outer.cleanup();
   });
 
-  test("BudgetGovernor clamps configurable delegationIdleTimeoutSec (60..900) and delegationMaxTimeoutMin (5..120)", () => {
+  test("BudgetGovernor clamps configurable delegationIdleTimeoutSec (60..1800) and delegationMaxTimeoutMin (5..480)", () => {
     const dir = mkdtempSync(join(tmpdir(), "harness-gov-test-"));
     try {
       const gov = new BudgetGovernor(dir);
       expect(gov.get().delegationIdleTimeoutSec).toBe(180);
-      expect(gov.get().delegationMaxTimeoutMin).toBe(30);
+      expect(gov.get().delegationMaxTimeoutMin).toBe(60);
 
       const low = gov.update({ delegationIdleTimeoutSec: 5, delegationMaxTimeoutMin: 1 });
       expect(low.delegationIdleTimeoutSec).toBe(60);
       expect(low.delegationMaxTimeoutMin).toBe(5);
 
       const high = gov.update({ delegationIdleTimeoutSec: 9999, delegationMaxTimeoutMin: 999 });
-      expect(high.delegationIdleTimeoutSec).toBe(900);
-      expect(high.delegationMaxTimeoutMin).toBe(120);
+      expect(high.delegationIdleTimeoutSec).toBe(1800);
+      expect(high.delegationMaxTimeoutMin).toBe(480);
 
       const valid = gov.update({ delegationIdleTimeoutSec: 300, delegationMaxTimeoutMin: 60 });
       expect(valid.delegationIdleTimeoutSec).toBe(300);

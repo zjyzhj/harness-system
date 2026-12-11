@@ -60,12 +60,16 @@ export class Scheduler {
   private load() {
     const tasks = readJsonSafe<ScheduledTask[]>(this.file, []);
     this.tasks = Array.isArray(tasks) ? tasks : [];
-    // 进程重启后不可能还在跑；清掉残留的「running」，避免列表一直显示「正在执行」
+    // 进程重启后不可能还在跑；清掉残留的「running」，若为一次性任务自动恢复待执行避免崩溃丢单
     let dirty = false;
     for (const t of this.tasks) {
       if (t.lastResult === "running") {
         t.lastResult = "error";
         t.lastError = t.lastError || "上次试跑被中断";
+        if (t.kind === "once" && t.runPrompt && !t.enabled) {
+          t.enabled = true;
+          t.nextRunAt = Date.now() + 5_000;
+        }
         dirty = true;
       }
     }
@@ -73,6 +77,11 @@ export class Scheduler {
   }
   private persist() {
     writeJsonAtomic(this.file, this.tasks);
+  }
+
+  /** 当前是否有正在执行的定时例行（供防休眠锁感知） */
+  hasInFlight(): boolean {
+    return this.inFlight.size > 0;
   }
 
   list(): ScheduledTask[] {
@@ -272,16 +281,15 @@ export class Scheduler {
       this.pauseIfAway(now);
       // schedule===false：仅 Webhook 例行，到点不跑（对齐 Grok：定时与 Webhook 分家）
       const due = this.tasks.filter((t) => t.enabled && t.schedule !== false && t.nextRunAt && t.nextRunAt <= now && !this.inFlight.has(t.id));
-      for (const t of due) {
+      const runOneDue = async (t: ScheduledTask) => {
         if (this.rateLimitReason(t, now)) {
           const next = t.kind === "once" ? t.nextRunAt : nextCronTime(t.cron, now, t.timezone);
           this.recordLimited(t, now, next);
           if (t.kind === "once") this.update(t.id, { enabled: false });
-          continue;
+          return;
         }
         this.stampRun(t, now);
         if (t.kind === "once") {
-          // 一次性：先禁用，避免与 runNow / 下轮 tick 重入
           this.inFlight.add(t.id);
           this.update(t.id, {
             lastRunAt: now,
@@ -316,7 +324,7 @@ export class Scheduler {
           } finally {
             this.inFlight.delete(t.id);
           }
-          continue;
+          return;
         }
         this.inFlight.add(t.id);
         const next = nextCronTime(t.cron, now, t.timezone);
@@ -351,6 +359,20 @@ export class Scheduler {
         } finally {
           this.inFlight.delete(t.id);
         }
+      };
+
+      // 有限并发（上限 3）执行到期例行，防止单个长耗时例行堵死同整点的其他 Bot 例行任务
+      let cursor = 0;
+      const concurrency = Math.min(3, due.length);
+      if (concurrency > 0) {
+        await Promise.all(
+          Array.from({ length: concurrency }, async () => {
+            while (cursor < due.length) {
+              const item = due[cursor++];
+              if (item) await runOneDue(item);
+            }
+          }),
+        );
       }
     } finally {
       this.running = false;

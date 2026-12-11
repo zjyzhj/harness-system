@@ -48,6 +48,7 @@ interface GroupRoundTableBarProps {
  */
 export function GroupRoundTableBar({ group, sessionId, progress, onMention }: GroupRoundTableBarProps) {
   const bots = useAppStore((s) => s.bots);
+  const sendMessage = useAppStore((s) => s.sendMessage);
   const refreshGroups = useAppStore((s) => s.refreshGroups);
   const refreshIssues = useAppStore((s) => s.refreshIssues);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -298,14 +299,32 @@ export function GroupRoundTableBar({ group, sessionId, progress, onMention }: Gr
             </div>
           )}
 
-          {/* 实时接力能量遥测条 */}
+          {/* 实时接力能量遥测条（区分活跃运行态与满额暂停态，暂停态提供一键续聊按钮） */}
           {progress && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/35 bg-sky-500/12 px-3 py-1.5 text-[11px]">
-              <div className="flex items-center gap-2 font-medium text-sky-300">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px] ${
+                progress.state === "paused"
+                  ? "border-amber-400/40 bg-amber-500/12"
+                  : "border-sky-400/35 bg-sky-500/12"
+              }`}
+            >
+              <div className={`flex items-center gap-2 font-medium ${progress.state === "paused" ? "text-amber-300" : "text-sky-300"}`}>
+                {progress.state === "paused" ? (
+                  <span className="h-2 w-2 rounded-full bg-amber-400" />
+                ) : (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
                 <span>
-                  {currentMode === "parallel" ? "并发脑暴中" : currentMode === "debate" ? "评审辩论交锋中" : "圆桌接力中"}
-                  {progress.speaker ? ` · 当前发言：@${botMap.get(progress.speaker)?.name || progress.speaker}` : ""}
+                  {progress.state === "paused"
+                    ? "本段讨论轮次已满额暂停（待续聊）"
+                    : currentMode === "parallel"
+                      ? "并发脑暴中"
+                      : currentMode === "debate"
+                        ? "评审辩论交锋中"
+                        : "圆桌接力中"}
+                  {progress.speaker && progress.state !== "paused"
+                    ? ` · 当前发言：@${botMap.get(progress.speaker)?.name || progress.speaker}`
+                    : ""}
                 </span>
               </div>
               <div className="flex items-center gap-2 font-mono text-[10.5px] text-sky-200/80">
@@ -313,9 +332,19 @@ export function GroupRoundTableBar({ group, sessionId, progress, onMention }: Gr
                   <span className="rounded bg-black/25 px-1.5 py-0.5">第 {progress.turn}/{progress.max} 轮</span>
                 )}
                 {progress.next && progress.next.length > 0 && (
-                  <span>下一棒：{progress.next.map((id) => `@${botMap.get(id)?.name || id}`).join(" → ")}</span>
+                  <span>待接棒：{progress.next.map((id) => `@${botMap.get(id)?.name || id}`).join(" → ")}</span>
                 )}
-                <span className="text-sky-300">· 输入框发消息可实时插话</span>
+                {progress.state === "paused" ? (
+                  <button
+                    type="button"
+                    onClick={() => void sendMessage("请大家按刚才的交接顺序继续下一轮讨论并收敛结论。")}
+                    className="cursor-pointer rounded-lg bg-amber-500 px-2.5 py-0.5 font-sans text-[10.5px] font-semibold text-black hover:bg-amber-400"
+                  >
+                    ▶ 继续下一轮讨论
+                  </button>
+                ) : (
+                  <span className="text-sky-300">· 输入框发消息可实时插话</span>
+                )}
               </div>
             </div>
           )}
