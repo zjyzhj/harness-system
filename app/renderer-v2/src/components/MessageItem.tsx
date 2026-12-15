@@ -39,20 +39,25 @@ import {
   CheckSquare,
   ListChecks,
   ArrowUpRight,
+  ExternalLink,
 } from "lucide-react";
 import { highlightSearchHtml, renderSafeMarkdown } from "../lib/markdown";
+import { normalizeLocalFilePath } from "../lib/canvasArtifacts";
 import { getBridge, formatError } from "../lib/bridge";
 import { toggleSpeechPlayback } from "../lib/voiceRecorder";
+import { classifyRelayStatus } from "../lib/streamDraft";
 import { useAppStore, type ChatMsg, type ArtifactItem, type BotItem } from "../store/appStore";
 
 const MarkdownBlock = React.memo(function MarkdownBlock({
   text,
   highlightQuery,
+  cacheable = true,
 }: {
   text: string;
   highlightQuery?: string;
+  cacheable?: boolean;
 }) {
-  const baseHtml = useMemo(() => renderSafeMarkdown(text), [text]);
+  const baseHtml = useMemo(() => renderSafeMarkdown(text, { cache: cacheable }), [text, cacheable]);
   const html = useMemo(
     () => (highlightQuery ? highlightSearchHtml(baseHtml, highlightQuery) : baseHtml),
     [baseHtml, highlightQuery],
@@ -135,11 +140,23 @@ export function handleRichContentClick(
     return;
   }
   const target = el?.closest?.("a.app-ref-pill") as HTMLAnchorElement | null;
-  if (!target || !opts.onAppRef) return;
-  e.preventDefault();
-  const t = target.dataset.refType || "";
-  const id = target.dataset.refId || "";
-  if (t) opts.onAppRef(t, id);
+  if (target && opts.onAppRef) {
+    e.preventDefault();
+    const t = target.dataset.refType || "";
+    const id = target.dataset.refId || "";
+    if (t) opts.onAppRef(t, id);
+    return;
+  }
+  const fileLink = el?.closest?.('a[href^="file://"]') as HTMLAnchorElement | null;
+  if (fileLink) {
+    const href = fileLink.getAttribute("href") || "";
+    const localPath = normalizeLocalFilePath(href);
+    if (localPath) {
+      e.preventDefault();
+      if (opts.onAppRef) opts.onAppRef("file", localPath);
+      else useAppStore.getState().openFileInCanvas({ path: localPath });
+    }
+  }
 }
 
 /** 为工具调用提取人类可读的简短目标摘要（文件路径 / 命令 / URL / 关键词等） */
@@ -226,61 +243,234 @@ function extractArtifactFromText(text: string): ArtifactItem | null {
   return null;
 }
 
-function RelayCard({ block, isStreaming }: { block: any; isStreaming?: boolean }) {
+function resolveBotOrDeptTarget(bots: BotItem[], rawTarget: string): { bot: BotItem | null; viaDepartment: boolean } {
+  const clean = rawTarget.replace(/^@/, "").trim();
+  if (!clean) return { bot: null, viaDepartment: false };
+  const exact = bots.find((b) => b.name === clean || b.id === clean);
+  if (exact) return { bot: exact, viaDepartment: false };
+  const deptMembers = bots.filter(
+    (b) => (b.section || "").trim() === clean || (b.section || "").includes(clean) || clean.includes((b.section || "").trim() || "__none__"),
+  );
+  if (deptMembers.length > 0) {
+    const chief = deptMembers.find((b) => b.chiefOfStaff) ?? deptMembers[0]!;
+    return { bot: chief, viaDepartment: true };
+  }
+  const fuzzy = bots.find((b) => b.name.includes(clean) || clean.includes(b.name)) ?? null;
+  return { bot: fuzzy, viaDepartment: false };
+}
+
+function RelayCard({ block, sessionId, isStreaming }: { block: any; sessionId?: string; isStreaming?: boolean }) {
   const [open, setOpen] = useState(false);
-  const toName = block.args?.to || "协作成员";
-  const question = block.args?.message || "";
+  const bots = useAppStore((s) => s.bots);
+  const activeBotId = useAppStore((s) => s.activeBotId);
+  const b2bRelays = useAppStore((s) => s.b2bRelays);
+  const botStatuses = useAppStore((s) => s.botStatuses);
+  const selectSession = useAppStore((s) => s.selectSession);
+  const toName = String(block.args?.to || "协作成员").trim();
+  const question = String(block.args?.message || "").trim();
+  const contextText = String(block.args?.context || "").trim();
+  const expectText = String(block.args?.expect || "").trim();
   const rawStatus = block.status ?? "done";
   const outStr = String(block.output ?? block.result ?? "").trim();
-  const isInterruptedOrFailed =
-    (!isStreaming && rawStatus === "running") ||
-    rawStatus === "error" ||
-    rawStatus === "cancelled" ||
-    /^❌|（已取消）|（已停止）|（执行已停止|未完成/.test(outStr);
-  const isActivelyRunning = Boolean(isStreaming) && rawStatus === "running";
+  const relayState = classifyRelayStatus(rawStatus, outStr, isStreaming);
+  const isInterruptedOrFailed = relayState === "interrupted";
+  const isActivelyRunning = relayState === "running" || relayState === "queued";
+  const resolvedTarget = useMemo(() => resolveBotOrDeptTarget(bots, toName), [bots, toName]);
+  const targetBot = resolvedTarget.bot;
+  const b2bSessionId = activeBotId && targetBot && targetBot.id !== activeBotId ? `b2b-${activeBotId}-${targetBot.id}` : null;
+  const liveRelay = sessionId && targetBot ? b2bRelays[sessionId]?.[targetBot.id] : undefined;
+  const targetStatus = targetBot ? botStatuses[targetBot.id] : undefined;
+  const isQueued = relayState === "queued";
+
+  const collapsedLiveLine = useMemo(() => {
+    if (!isActivelyRunning) return "";
+    if (outStr) {
+      const lines = outStr.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length) return lines[lines.length - 1]!;
+    }
+    if (liveRelay?.currentTool) return `🔧 正在执行 ${liveRelay.currentTool}`;
+    if (liveRelay?.thinkingPreview) return `🧠 思考中：${liveRelay.thinkingPreview.slice(-90)}`;
+    if (liveRelay?.text) return `✍️ ${liveRelay.text.replace(/\s+/g, " ").trim().slice(-100)}`;
+    if (targetStatus?.currentTask) return targetStatus.currentTask;
+    return "";
+  }, [isActivelyRunning, outStr, liveRelay, targetStatus]);
 
   return (
     <div className="my-2 overflow-hidden rounded-xl border border-blue-500/25 bg-[var(--accent-soft)]/50 text-xs">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--accent-soft)]/60"
-      >
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex w-full items-center justify-between gap-2 px-3 py-2 transition-colors hover:bg-[var(--accent-soft)]/60">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+        >
           <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-          <span className="font-semibold text-[var(--fg-primary)]">委派给 @{toName}</span>
-          {isActivelyRunning ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-500">
+          <span className="truncate font-semibold text-[var(--fg-primary)]">
+            委派给 @{toName}
+            {resolvedTarget.viaDepartment && targetBot && targetBot.name !== toName
+              ? `（主管 @${targetBot.name} 接单）`
+              : ""}
+          </span>
+          {isQueued ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+              <Loader2 className="h-2.5 w-2.5 animate-spin" /> 排队等待旧任务
+            </span>
+          ) : isActivelyRunning ? (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-500">
               <Loader2 className="h-2.5 w-2.5 animate-spin" /> 协作中
             </span>
           ) : isInterruptedOrFailed ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
               已中断
             </span>
           ) : (
-            <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--fg-muted)]">已回报</span>
+            <span className="shrink-0 rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--fg-muted)]">已回报</span>
           )}
+        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {b2bSessionId && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void selectSession(b2bSessionId);
+              }}
+              title={`查看 @${targetBot?.name} 的协作执行详情`}
+              className="inline-flex cursor-pointer items-center gap-0.5 rounded-md border border-blue-500/30 bg-[var(--bg-surface)]/90 px-2 py-0.5 text-[10.5px] font-medium text-blue-600 transition-colors hover:bg-blue-500/10 dark:text-blue-400"
+            >
+              查看协作
+              <ChevronRight className="h-3 w-3" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-label={open ? "收起协作详情" : "展开协作详情"}
+            className="cursor-pointer rounded p-0.5 text-[var(--fg-muted)] hover:bg-[var(--bg-surface)]"
+          >
+            {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          </button>
         </div>
-        {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />}
-      </button>
-      {question && (
+      </div>
+      {question && !open && (
         <div className="truncate px-3 pb-2 text-[11px] text-[var(--fg-secondary)]" title={question}>
           任务：{question}
         </div>
       )}
-      {open && (block.output || block.result) && (
-        <div className="border-t border-blue-500/15 bg-[var(--bg-surface)] px-3 py-2 text-[11px] leading-relaxed text-[var(--fg-secondary)]">
-          <pre className="chat-nested-scroll max-h-52 overflow-auto whitespace-pre-wrap font-sans">
-            {String(block.output ?? block.result).slice(0, 3000)}
-          </pre>
+      {!open && isActivelyRunning && (collapsedLiveLine || (liveRelay?.tools.length ?? 0) > 0) && (
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-blue-500/10 bg-[var(--bg-surface)]/55 px-3 py-1.5 text-[10.5px] text-[var(--fg-muted)]">
+          {liveRelay?.currentTool && (
+            <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] text-emerald-500">
+              {liveRelay.currentTool}
+            </span>
+          )}
+          <span className="min-w-0 flex-1 truncate">{collapsedLiveLine || `已调 ${liveRelay?.tools.length ?? 0} 步工具…`}</span>
+        </div>
+      )}
+      {open && (
+        <div className="space-y-2 border-t border-blue-500/15 bg-[var(--bg-surface)] px-3 py-2.5 text-[11px] leading-relaxed text-[var(--fg-secondary)]">
+          {question && (
+            <div>
+              <div className="mb-0.5 text-[10px] font-semibold text-[var(--fg-muted)]">委派任务</div>
+              <div className="whitespace-pre-wrap break-words text-[var(--fg-primary)]">{question}</div>
+            </div>
+          )}
+          {contextText && (
+            <div>
+              <div className="mb-0.5 text-[10px] font-semibold text-[var(--fg-muted)]">交接背景</div>
+              <div className="whitespace-pre-wrap break-words text-[var(--fg-secondary)]">{contextText}</div>
+            </div>
+          )}
+          {expectText && (
+            <div>
+              <div className="mb-0.5 text-[10px] font-semibold text-[var(--fg-muted)]">期望产出</div>
+              <div className="whitespace-pre-wrap break-words text-[var(--fg-secondary)]">{expectText}</div>
+            </div>
+          )}
+          {isActivelyRunning ? (
+            <div className="rounded-lg border border-blue-500/20 bg-[var(--bg-canvas)]/70 p-2">
+              <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[10.5px] font-medium text-[var(--fg-primary)]">
+                <Loader2 className="h-3 w-3 animate-spin text-[var(--accent)]" />
+                <span>
+                  {outStr
+                    ? outStr
+                    : targetStatus?.state === "running"
+                      ? `@${toName} 正在执行（${targetStatus.currentTask || "处理中"}）…`
+                      : `正在等待 @${toName} 响应…`}
+                </span>
+              </div>
+              {liveRelay && (liveRelay.tools.length > 0 || (liveRelay.thinkingLen ?? 0) > 0 || liveRelay.text) && (
+                <div className="mt-1.5 space-y-1.5 border-t border-[var(--border-subtle)] pt-1.5">
+                  {liveRelay.tools.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[10px] text-[var(--fg-muted)]">已调工具：</span>
+                      {liveRelay.tools.slice(-8).map((toolName) => (
+                        <span
+                          key={toolName}
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                            liveRelay.currentTool === toolName
+                              ? "bg-emerald-500/15 text-emerald-500"
+                              : "bg-[var(--bg-elevated)] text-[var(--fg-muted)]"
+                          }`}
+                        >
+                          {toolName}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {(liveRelay.thinkingLen ?? 0) > 0 && !liveRelay.text && (
+                    <div className="text-[10.5px] text-[var(--fg-muted)]">
+                      深度思考中（已输出 {liveRelay.thinkingLen} 字）
+                      {liveRelay.thinkingPreview ? `：${liveRelay.thinkingPreview.slice(-120)}` : ""}
+                    </div>
+                  )}
+                  {liveRelay.text && (
+                    <pre className="chat-nested-scroll max-h-44 overflow-auto whitespace-pre-wrap font-sans text-[11px] text-[var(--fg-secondary)]">
+                      {liveRelay.text.slice(-1600)}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : outStr ? (
+            <div className="border-t border-[var(--border-subtle)] pt-2">
+              <div className="mb-1 text-[10px] font-semibold text-[var(--fg-muted)]">协作回执</div>
+              <pre className="chat-nested-scroll max-h-52 overflow-auto whitespace-pre-wrap font-sans">
+                {outStr.slice(0, 3000)}
+              </pre>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-2.5 py-2 text-[10.5px] text-amber-600 dark:text-amber-400">
+              {isInterruptedOrFailed
+                ? `本次委派在拿到最终回执前已中断；若 @${toName} 仍在后台独立执行或已有历史记录，请点击右上角「查看协作」核对。`
+                : "暂无回执内容。"}
+            </div>
+          )}
         </div>
       )}
     </div>
   );
 }
 
+function parsePendingWorktrees(text: string): Array<{ repo: string; path: string; branch: string }> {
+  const out: Array<{ repo: string; path: string; branch: string }> = [];
+  const re = /【待处理隔离分支\s+repo="([^"]+)"\s+path="([^"]+)"\s+branch="([^"]+)"】/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const repo = m[1]?.trim() || "";
+    const path = m[2]?.trim() || "";
+    const branch = m[3]?.trim() || "";
+    if (repo && branch && !out.some((x) => x.branch === branch && x.path === path)) {
+      out.push({ repo, path, branch });
+    }
+  }
+  return out;
+}
+
 function SubagentCard({ block, isStreaming }: { block: any; isStreaming?: boolean }) {
   const [open, setOpen] = useState(false);
+  const [wtBusyBranch, setWtBusyBranch] = useState<string | null>(null);
+  const [resolvedBranches, setResolvedBranches] = useState<Record<string, "merged" | "discarded">>({});
+  const pushToast = useAppStore((s) => s.pushToast);
   const isParallel = block.tool === "subagent.parallel";
   const rawStatus = block.status ?? "done";
   const outStr = String(block.output ?? block.result ?? "").trim();
@@ -289,14 +479,17 @@ function SubagentCard({ block, isStreaming }: { block: any; isStreaming?: boolea
     (!isStreaming && rawStatus === "running") ||
     rawStatus === "error" ||
     rawStatus === "cancelled" ||
-    /^❌|🛑/.test(outStr);
+    /^❌|🛑|⏱|⏹/.test(outStr);
+
+  const pendingWorktrees = useMemo(() => parsePendingWorktrees(outStr), [outStr]);
+  const autoMerged = outStr.includes("【Worktree 自动合流】");
 
   const mode = String(block.args?.mode ?? "explore");
   const parallelTasks: any[] = isParallel && Array.isArray(block.args?.tasks) ? block.args.tasks : [];
   const modeMeta = isParallel
     ? { label: `并行分身编排 (${parallelTasks.length} 路)`, badgeClass: "bg-indigo-500/15 text-indigo-500 border-indigo-500/30" }
     : mode === "cli_worker"
-    ? { label: "CLI 施工分身", badgeClass: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30" }
+    ? { label: "开源 SDK 施工分身", badgeClass: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30" }
     : mode === "verify"
     ? { label: "独立验收分身", badgeClass: "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30" }
     : mode === "oracle"
@@ -310,7 +503,9 @@ function SubagentCard({ block, isStreaming }: { block: any; isStreaming?: boolea
   const hasWorktree =
     Boolean(block.args?.isolateWorktree) ||
     parallelTasks.some((t) => t?.isolateWorktree || t?.mode === "cli_worker") ||
-    outStr.includes("隔离分支:");
+    outStr.includes("隔离分支:") ||
+    autoMerged ||
+    pendingWorktrees.length > 0;
 
   return (
     <div className="my-2 overflow-hidden rounded-xl border border-indigo-500/25 bg-indigo-500/[0.04] text-xs">
@@ -326,7 +521,7 @@ function SubagentCard({ block, isStreaming }: { block: any; isStreaming?: boolea
           </span>
           {hasWorktree && (
             <span className="shrink-0 rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-              Worktree 隔离
+              {autoMerged ? "Worktree 已合入主仓" : pendingWorktrees.length > 0 ? `待合并分支 (${pendingWorktrees.length})` : "Worktree 隔离"}
             </span>
           )}
           <span className="min-w-0 truncate font-medium text-[var(--fg-primary)]">{title}</span>
@@ -353,6 +548,96 @@ function SubagentCard({ block, isStreaming }: { block: any; isStreaming?: boolea
           {outStr.split(/\r?\n/).pop()}
         </div>
       )}
+      {pendingWorktrees.length > 0 && (
+        <div className="space-y-1.5 border-t border-amber-500/25 bg-amber-500/[0.06] px-3 py-2">
+          {pendingWorktrees.map((wt) => {
+            const state = resolvedBranches[wt.branch];
+            const busy = wtBusyBranch === wt.branch;
+            return (
+              <div key={`${wt.branch}-${wt.path}`} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <GitBranch className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  <span className="truncate font-mono text-[var(--fg-primary)]">{wt.branch}</span>
+                  {state === "merged" && (
+                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                      已合并回主工程
+                    </span>
+                  )}
+                  {state === "discarded" && (
+                    <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--fg-muted)]">
+                      已丢弃清理
+                    </span>
+                  )}
+                </div>
+                {!state && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setWtBusyBranch(wt.branch);
+                        try {
+                          const res = await getBridge()?.extreme.worktreeMerge?.({
+                            repoPath: wt.repo,
+                            worktreePath: wt.path,
+                            branch: wt.branch,
+                            cleanup: true,
+                          });
+                          if (res?.ok) {
+                            setResolvedBranches((prev) => ({ ...prev, [wt.branch]: "merged" }));
+                            pushToast({ tone: "success", title: res.summary || `已将 ${wt.branch} 合并回主工程` });
+                          } else {
+                            pushToast({ tone: "error", title: res?.error || "仍存在行级冲突，请先在隔离目录解决冲突" });
+                          }
+                        } finally {
+                          setWtBusyBranch(null);
+                        }
+                      }}
+                      className="cursor-pointer rounded-md bg-emerald-600 px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      {busy ? "处理中…" : "一键合并回主工程"}
+                    </button>
+                    {wt.path && (
+                      <button
+                        type="button"
+                        onClick={() => void getBridge()?.system.openPath(wt.path)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--fg-secondary)] hover:border-[var(--accent)]"
+                      >
+                        <FolderOpen className="h-3 w-3" /> 打开隔离目录
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setWtBusyBranch(wt.branch);
+                        try {
+                          const res = await getBridge()?.extreme.worktreeDiscard?.({
+                            repoPath: wt.repo,
+                            worktreePath: wt.path,
+                            branch: wt.branch,
+                          });
+                          if (res?.ok) {
+                            setResolvedBranches((prev) => ({ ...prev, [wt.branch]: "discarded" }));
+                            pushToast({ tone: "success", title: `已清理隔离分支 ${wt.branch}` });
+                          } else {
+                            pushToast({ tone: "error", title: res?.error || "清理失败" });
+                          }
+                        } finally {
+                          setWtBusyBranch(null);
+                        }
+                      }}
+                      className="cursor-pointer rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10.5px] text-rose-500 hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      丢弃清理
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
       {open && (
         <div className="space-y-2 border-t border-indigo-500/20 px-3 py-2.5">
           {isParallel && parallelTasks.length > 0 && (
@@ -369,7 +654,7 @@ function SubagentCard({ block, isStreaming }: { block: any; isStreaming?: boolea
           )}
           {outStr && (
             <pre className="chat-nested-scroll max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--fg-secondary)]">
-              {outStr.slice(0, 4000)}
+              {outStr.slice(0, 6000)}
             </pre>
           )}
         </div>
@@ -378,65 +663,160 @@ function SubagentCard({ block, isStreaming }: { block: any; isStreaming?: boolea
   );
 }
 
-function TodoLedgerCard({ block }: { block: any }) {
+function extractCardSteps(args: any): Array<{ title: string; status: string; note?: string; engine?: string }> {
+  if (!args || typeof args !== "object") return [];
+  let candidate: unknown = args.steps ?? args.todos ?? args.items ?? args.tasks ?? args.plan;
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        candidate = JSON.parse(trimmed);
+      } catch {
+        return [];
+      }
+    } else {
+      return [];
+    }
+  }
+  if (!Array.isArray(candidate)) return [];
+  const normStatus = (raw: unknown): string => {
+    const s = String(raw ?? "pending").trim().toLowerCase();
+    if (s === "completed" || s === "complete" || s === "finished" || s === "ok" || s === "success") return "done";
+    if (s === "running" || s === "active" || s === "doing" || s === "working" || s === "in-progress") return "in_progress";
+    if (s === "error" || s === "blocked" || s === "fail") return "failed";
+    if (s === "skip" || s === "cancelled" || s === "canceled") return "skipped";
+    return ["pending", "in_progress", "done", "skipped", "failed"].includes(s) ? s : "pending";
+  };
+  const out: Array<{ title: string; status: string; note?: string; engine?: string }> = [];
+  for (const item of candidate) {
+    if (typeof item === "string") {
+      const title = item.trim();
+      if (title) out.push({ title, status: "pending" });
+      continue;
+    }
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const title = String(rec.title ?? rec.text ?? rec.content ?? rec.task ?? rec.name ?? rec.step ?? "").trim();
+    if (!title) continue;
+    out.push({
+      title,
+      status: normStatus(rec.status ?? (rec.done === true ? "done" : undefined)),
+      ...(rec.note != null && String(rec.note).trim() ? { note: String(rec.note).trim() } : {}),
+      ...(rec.engine != null && String(rec.engine).trim() ? { engine: String(rec.engine).trim() } : {}),
+    });
+  }
+  return out;
+}
+
+function TodoLedgerCard({ block, isStreaming }: { block: any; isStreaming?: boolean }) {
   const [open, setOpen] = useState(false);
-  const steps: any[] = Array.isArray(block.args?.steps) ? block.args.steps : [];
-  const doneCount = steps.filter((s) => s?.status === "done" || s?.status === "skipped").length;
-  const activeStep = steps.find((s) => s?.status === "in_progress");
+  const steps = useMemo(() => extractCardSteps(block.args), [block.args]);
+  const doneCount = steps.filter((s) => s.status === "done" || s.status === "skipped").length;
+  const activeStep = steps.find((s) => s.status === "in_progress");
   const title = block.args?.title ? String(block.args.title).trim() : "结构化任务进度账本";
   const pct = steps.length > 0 ? Math.round((doneCount / steps.length) * 100) : 0;
+  const outStr = String(block.output ?? block.result ?? "").trim();
+  const isRunning = Boolean(isStreaming) && block.status === "running";
+  const isError = block.status === "error" || outStr.startsWith("❌");
+  const canExpand = steps.length > 0 || Boolean(outStr);
 
   return (
-    <div className="my-2 overflow-hidden rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] text-xs">
+    <div
+      className={`my-2 overflow-hidden rounded-xl border text-xs ${
+        isError
+          ? "border-amber-500/35 bg-amber-500/[0.06]"
+          : "border-emerald-500/25 bg-emerald-500/[0.04]"
+      }`}
+    >
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-emerald-500/[0.08]"
+        onClick={() => canExpand && setOpen((v) => !v)}
+        className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors ${
+          canExpand ? "cursor-pointer hover:bg-emerald-500/[0.08]" : "cursor-default"
+        }`}
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <ListChecks className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          {isError ? (
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+          ) : isRunning && steps.length === 0 ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-500" />
+          ) : (
+            <ListChecks className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          )}
           <span className="shrink-0 font-semibold text-[var(--fg-primary)]">{title}</span>
-          <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-            {doneCount}/{steps.length} ({pct}%)
-          </span>
+          {isError ? (
+            <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+              未写入（参数为空或无效）
+            </span>
+          ) : isRunning && steps.length === 0 ? (
+            <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+              更新中…
+            </span>
+          ) : (
+            <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+              {doneCount}/{steps.length} ({pct}%)
+            </span>
+          )}
           {activeStep && !open && (
             <span className="min-w-0 truncate text-[11px] text-[var(--fg-muted)]">
-              当前：{String(activeStep.title || "")}
+              当前：{activeStep.title}
+            </span>
+          )}
+          {!activeStep && isError && outStr && !open && (
+            <span className="min-w-0 truncate text-[11px] text-amber-600/90 dark:text-amber-400/90">
+              {outStr.replace(/^❌\s*/, "")}
             </span>
           )}
         </div>
-        {open ? <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" /> : <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />}
+        {canExpand && (open ? <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" /> : <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />)}
       </button>
       {open && steps.length > 0 && (
         <div className="space-y-1 border-t border-emerald-500/20 px-3 py-2">
           {steps.map((s, idx) => {
-            const st = String(s?.status || "pending");
+            const st = s.status || "pending";
             return (
               <div key={idx} className="flex items-start gap-2 text-[11.5px]">
                 <span className="mt-0.5 shrink-0 font-mono text-[11px]">
                   {st === "done" ? "✅" : st === "in_progress" ? "⏳" : st === "failed" ? "❌" : st === "skipped" ? "⏭️" : "⬜"}
                 </span>
                 <span className={st === "done" ? "text-[var(--fg-muted)] line-through" : "text-[var(--fg-primary)]"}>
-                  {String(s?.title ?? s?.text ?? "")}
-                  {s?.engine ? (
+                  {s.title}
+                  {s.engine ? (
                     <span className="ml-1.5 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)]">
-                      {String(s.engine)}
+                      {s.engine}
                     </span>
                   ) : null}
-                  {s?.note ? <span className="ml-1.5 text-[10.5px] text-[var(--fg-muted)]">— {String(s.note)}</span> : null}
+                  {s.note ? <span className="ml-1.5 text-[10.5px] text-[var(--fg-muted)]">— {s.note}</span> : null}
                 </span>
               </div>
             );
           })}
         </div>
       )}
+      {open && steps.length === 0 && outStr && (
+        <div className="border-t border-amber-500/20 bg-[var(--bg-surface)]/80 px-3 py-2 text-[11px] text-[var(--fg-secondary)] whitespace-pre-wrap">
+          {outStr}
+        </div>
+      )}
     </div>
   );
 }
 
-function ToolCard({ block, compact, isStreaming }: { block: any; compact?: boolean; isStreaming?: boolean }) {
+const FRIENDLY_TOOL_BADGE: Record<string, string> = {
+  "cli.agent": "编码引擎",
+  "bot.broadcast": "部门会诊",
+  "bash.run": "终端命令",
+  "worktree.merge": "合并分支",
+  "worktree.list": "分支列表",
+  "worktree.discard": "清理分支",
+  "router.status": "路由诊断",
+};
+
+function ToolCard({ block, compact, isStreaming, sessionId }: { block: any; compact?: boolean; isStreaming?: boolean; sessionId?: string }) {
   const [open, setOpen] = useState(false);
   const [copiedOut, setCopiedOut] = useState(false);
+  const [startedAtMs] = useState(() => Date.now());
+  const [liveSec, setLiveSec] = useState(0);
   const openStage = useAppStore((s) => s.openStage);
   const checkpoints = useAppStore((s) => s.checkpoints);
   const undoCheckpoint = useAppStore((s) => s.undoCheckpoint);
@@ -444,14 +824,22 @@ function ToolCard({ block, compact, isStreaming }: { block: any; compact?: boole
   const rawStatus = block.status ?? "ok";
   const status = !isStreaming && rawStatus === "running" ? "cancelled" : rawStatus;
 
+  React.useEffect(() => {
+    if (status !== "running") return;
+    const id = setInterval(() => {
+      setLiveSec(Math.max(0, (Date.now() - startedAtMs) / 1000));
+    }, 300);
+    return () => clearInterval(id);
+  }, [status, startedAtMs]);
+
   if (block.tool === "bot.ask") {
-    return <RelayCard block={block} isStreaming={isStreaming} />;
+    return <RelayCard block={block} sessionId={sessionId} isStreaming={isStreaming} />;
   }
   if (block.tool === "subagent.spawn" || block.tool === "subagent.parallel") {
     return <SubagentCard block={block} isStreaming={isStreaming} />;
   }
-  if (block.tool === "todo.write") {
-    return <TodoLedgerCard block={block} />;
+  if (block.tool === "todo.write" || block.tool === "plan.update") {
+    return <TodoLedgerCard block={block} isStreaming={isStreaming} />;
   }
 
   const cpId = block.checkpoint?.id as string | undefined;
@@ -503,10 +891,20 @@ function ToolCard({ block, compact, isStreaming }: { block: any; compact?: boole
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
           )}
           <Wrench className="h-3 w-3 shrink-0 text-[var(--fg-muted)]" />
+          {FRIENDLY_TOOL_BADGE[String(block.tool ?? "")] && (
+            <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent)]">
+              {FRIENDLY_TOOL_BADGE[String(block.tool ?? "")]}
+            </span>
+          )}
           <span className="shrink-0 font-mono font-medium text-[var(--fg-primary)]">{block.tool}</span>
           {targetSummary && (
             <span className="min-w-0 truncate font-mono text-[11px] text-[var(--fg-muted)]" title={targetSummary}>
               {targetSummary}
+            </span>
+          )}
+          {status === "running" && liveSec >= 0.4 && (
+            <span className="shrink-0 rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--accent)] tabular-nums">
+              {liveSec.toFixed(1)}s
             </span>
           )}
           {block.checkpoint && (
@@ -560,6 +958,21 @@ function ToolCard({ block, compact, isStreaming }: { block: any; compact?: boole
           </button>
         </div>
       </div>
+
+      {!open && status === "running" && toolOutput && String(toolOutput).trim() && (
+        <div className="space-y-0.5 border-t border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/75 px-3 py-1.5 font-mono text-[10.5px] leading-snug text-[var(--fg-muted)]">
+          {String(toolOutput)
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(-3)
+            .map((ln, idx) => (
+              <div key={idx} className="truncate">
+                {ln}
+              </div>
+            ))}
+        </div>
+      )}
 
       {open && (block.args || toolOutput) && (
         <div className="space-y-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 px-3 py-2 font-mono text-[11px] text-[var(--fg-secondary)]">
@@ -627,7 +1040,7 @@ function ToolGroup({ blocks, isStreaming }: { blocks: any[]; isStreaming?: boole
         aria-expanded={expanded}
         className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--bg-elevated)]/60"
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           {hasRunning ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
           ) : errorCount > 0 || interruptedCount > 0 ? (
@@ -1126,7 +1539,8 @@ function groupMessageBlocks(blocks: any[]): RenderSegment[] {
       b.tool !== "bot.ask" &&
       b.tool !== "subagent.spawn" &&
       b.tool !== "subagent.parallel" &&
-      b.tool !== "todo.write"
+      b.tool !== "todo.write" &&
+      b.tool !== "plan.update"
     ) {
       flushImages(idx);
       toolBuf.push(b);
@@ -1254,7 +1668,7 @@ export function MessageBlocksView({
           );
         }
         if (b.type === "tool_call") {
-          return <ToolCard key={seg.key} block={b} isStreaming={isStreaming} />;
+          return <ToolCard key={seg.key} block={b} sessionId={sessionId} isStreaming={isStreaming} />;
         }
         if (b.type === "secret") {
           return <SecretInputCard key={seg.key} block={b} sessionId={sessionId} msgId={msgId} />;
@@ -1331,8 +1745,16 @@ export function MessageBlocksView({
             >
               <button
                 type="button"
-                onClick={() => b.path && getBridge()?.system.openPath(b.path)}
-                title={b.path || b.name}
+                onClick={() => {
+                  if (!b.path) return;
+                  useAppStore.getState().openFileInCanvas({
+                    path: b.path,
+                    name: b.name || fname,
+                    textPath: b.textPath,
+                    size: b.size,
+                  });
+                }}
+                title={b.path ? `在右侧画布中打开：${b.path}` : b.name}
                 className="inline-flex cursor-pointer items-center gap-2 px-2.5 py-1.5 hover:opacity-90"
               >
                 <span
@@ -1345,18 +1767,32 @@ export function MessageBlocksView({
                 <span className="max-w-56 truncate font-mono">{fname}</span>
               </button>
               {b.path && (
-                <button
-                  type="button"
-                  onClick={() => getBridge()?.system.reveal(b.path)}
-                  title="在 Finder 中定位"
-                  className={`cursor-pointer border-l px-2 py-1.5 ${
-                    isUser
-                      ? "border-white/20 text-white/80 hover:bg-white/10 hover:text-white"
-                      : "border-[var(--border-subtle)] text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
-                  }`}
-                >
-                  <FolderOpen className="h-3 w-3" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => getBridge()?.system.openPath(b.path)}
+                    title="使用系统默认应用打开"
+                    className={`cursor-pointer border-l px-2 py-1.5 ${
+                      isUser
+                        ? "border-white/20 text-white/80 hover:bg-white/10 hover:text-white"
+                        : "border-[var(--border-subtle)] text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+                    }`}
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => getBridge()?.system.reveal(b.path)}
+                    title="在 Finder 中定位"
+                    className={`cursor-pointer border-l px-2 py-1.5 ${
+                      isUser
+                        ? "border-white/20 text-white/80 hover:bg-white/10 hover:text-white"
+                        : "border-[var(--border-subtle)] text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+                    }`}
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                  </button>
+                </>
               )}
             </span>
           );
@@ -1422,7 +1858,7 @@ export function MessageBlocksView({
           const isActiveStreamTail = isStreaming && segIdx === lastTextSegIdx;
           return (
             <div key={seg.key} className={isActiveStreamTail ? "stream-caret" : undefined}>
-              <MarkdownBlock text={String(b.text)} highlightQuery={highlightQuery} />
+              <MarkdownBlock text={String(b.text)} highlightQuery={highlightQuery} cacheable={!isActiveStreamTail} />
             </div>
           );
         }
@@ -1528,22 +1964,25 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
 }) {
   const pushToast = useAppStore((s) => s.pushToast);
   const bots = useAppStore((s) => s.bots);
+  const activeBotId = useAppStore((s) => s.activeBotId);
+  const selectSession = useAppStore((s) => s.selectSession);
   const botStatuses = useAppStore((s) => s.botStatuses);
   const streaming = useAppStore((s) => s.streaming);
 
   const parsed = useMemo(() => {
-    return items.map((it) => {
+    const baseRows = items.map((it) => {
       const info = parseDelegateRow(it.msg);
+      const targetBot = resolveBotOrDeptTarget(bots, info.to).bot;
       if (info.phase === "sent") {
         const sid = it.msg.sessionId;
-        const targetBot = bots.find((b) => b.name === info.to);
         const targetState = targetBot ? botStatuses[targetBot.id]?.state : undefined;
         const targetStillLive = targetState === "running" || targetState === "waiting";
         const parentStillStreaming = Boolean(sid && streaming[sid]);
-        // 若父会话与被委派的子 Bot 均已停止运行，则历史残留的 sent 状态立即归一化为 cancelled（已中断），绝不永久假转圈
         if (!targetStillLive && !parentStillStreaming) {
           return {
             ...it,
+            targetBot,
+            recoveredLater: false,
             info: {
               ...info,
               phase: "cancelled" as DelegatePhase,
@@ -1552,7 +1991,24 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
           };
         }
       }
-      return { ...it, info };
+      return { ...it, targetBot, recoveredLater: false, info };
+    });
+
+    // 若同组早期某次委派因单轮过长超时，但后续主控已自动拆解重试该成员并成功回复，则将早期那条标记为「已重试恢复」，不再顶着刺眼红色失败误导用户
+    return baseRows.map((row, rowIdx) => {
+      if (row.info.phase === "failed" || row.info.phase === "cancelled") {
+        const hasLaterSuccess = baseRows
+          .slice(rowIdx + 1)
+          .some(
+            (later) =>
+              later.info.phase === "replied" &&
+              (later.info.to === row.info.to || (row.targetBot && later.targetBot?.id === row.targetBot.id)),
+          );
+        if (hasLaterSuccess) {
+          return { ...row, recoveredLater: true };
+        }
+      }
+      return row;
     });
   }, [items, bots, botStatuses, streaming]);
   const hasSearchMatch = parsed.some((x) => x.searchState !== "none");
@@ -1566,15 +2022,17 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
   const counts = useMemo(() => {
     let ok = 0;
     let failed = 0;
+    let recovered = 0;
     let running = 0;
     let cancelled = 0;
     for (const x of parsed) {
       if (x.info.phase === "replied") ok++;
+      else if (x.recoveredLater) recovered++;
       else if (x.info.phase === "failed") failed++;
       else if (x.info.phase === "cancelled") cancelled++;
       else running++;
     }
-    return { ok, failed, running, cancelled };
+    return { ok, failed, recovered, running, cancelled };
   }, [parsed]);
 
   const firstTime = parsed[0]?.info.timeLabel || "";
@@ -1593,20 +2051,24 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
   };
 
   const renderRow = (entry: (typeof parsed)[number], standalone: boolean) => {
-    const { idx, info, searchState, highlightQuery } = entry;
-    const isFailed = info.phase === "failed";
+    const { idx, info, targetBot, recoveredLater, searchState, highlightQuery } = entry;
+    const isFailed = info.phase === "failed" && !recoveredLater;
     const isErrOpen = Boolean(expandedErrIdx[idx]) || (isFailed && searchState !== "none");
+    const b2bSid = activeBotId && targetBot && targetBot.id !== activeBotId ? `b2b-${activeBotId}-${targetBot.id}` : null;
+    const liveTaskText = info.phase === "sent" && targetBot ? botStatuses[targetBot.id]?.currentTask : undefined;
     const ring =
       searchState === "active"
         ? "msg-search-active"
         : searchState === "match"
         ? "ring-1 ring-inset ring-[var(--accent)]/60"
         : "";
-    const botColor = botColorByName?.get(info.to);
+    const botColor = botColorByName?.get(info.to) || targetBot?.avatar?.color;
 
     const statusIcon =
       info.phase === "replied" ? (
         <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />
+      ) : recoveredLater ? (
+        <RotateCw className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
       ) : info.phase === "failed" ? (
         <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500 dark:text-rose-400" />
       ) : info.phase === "cancelled" ? (
@@ -1618,11 +2080,13 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
     const statusText =
       info.phase === "replied"
         ? "已回复"
+        : recoveredLater
+        ? "已拆解重试并恢复"
         : info.phase === "failed"
         ? "失败"
         : info.phase === "cancelled"
         ? "已取消"
-        : "处理中…";
+        : liveTaskText || "处理中…";
 
     return (
       <div
@@ -1658,7 +2122,7 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
             className={`shrink-0 text-[11px] ${
               isFailed
                 ? "font-medium text-rose-600 dark:text-rose-400"
-                : info.phase === "cancelled"
+                : recoveredLater || info.phase === "cancelled"
                 ? "text-amber-600 dark:text-amber-400"
                 : info.phase === "sent"
                 ? "text-[var(--accent)]"
@@ -1673,6 +2137,18 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
             </span>
           )}
           <div className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[10.5px] tabular-nums">
+            {b2bSid && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void selectSession(b2bSid);
+                }}
+                className="cursor-pointer rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                查看现场
+              </button>
+            )}
             {info.duration && (
               <span className="rounded-md bg-[var(--bg-elevated)]/85 px-1.5 py-0.5 text-[var(--fg-secondary)]">
                 {info.duration}
@@ -1738,6 +2214,11 @@ export const DelegateTrailGroup = React.memo(function DelegateTrailGroup({
             {counts.ok > 0 && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
                 {counts.ok} 完成
+              </span>
+            )}
+            {counts.recovered > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 text-[10.5px] font-medium text-amber-600 dark:text-amber-400">
+                {counts.recovered} 已重试恢复
               </span>
             )}
             {counts.failed > 0 && (
@@ -1814,6 +2295,7 @@ export const MessageItem = React.memo(function MessageItem({
   const openStage = useAppStore((s) => s.openStage);
   const setActiveArtifact = useAppStore((s) => s.setActiveArtifact);
   const selectSession = useAppStore((s) => s.selectSession);
+  const setEditingBotId = useAppStore((s) => s.setEditingBotId);
   const refreshThreads = useAppStore((s) => s.refreshThreads);
   const refreshIssues = useAppStore((s) => s.refreshIssues);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -1824,7 +2306,12 @@ export const MessageItem = React.memo(function MessageItem({
 
   const isInbound = msg.from === "webhook" || msg.from === "inbound" || (!!msg.meta?.webhook && msg.role === "user");
   const isSystem = msg.role === "system" || msg.kind === "event" || msg.from === "system";
-  const isUser = msg.role === "user" && !isInbound && !isSystem;
+  const isBotDelegation =
+    msg.role === "user" &&
+    !isInbound &&
+    !isSystem &&
+    Boolean(msg.from && msg.from !== "user" && (msg.kind === "bot-to-bot" || Boolean(senderBot)));
+  const isUser = msg.role === "user" && !isInbound && !isSystem && !isBotDelegation;
 
   const blocks: any[] = useMemo(
     () => (Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.content ?? "") }]),
@@ -2004,6 +2491,12 @@ export const MessageItem = React.memo(function MessageItem({
                 {(resolvedBot?.name || msg.from || "A").slice(0, 1)}
               </span>
               <span className="font-semibold text-[var(--fg-primary)]">{resolvedBot?.name || msg.from || "智能体"}</span>
+              {isBotDelegation && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-500/15 px-2 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
+                  <GitBranch className="h-2.5 w-2.5" />
+                  协作委派
+                </span>
+              )}
               {resolvedBot?.role && (
                 <span className="hidden truncate rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--fg-muted)] sm:inline-block">
                   {resolvedBot.role}
@@ -2077,6 +2570,15 @@ export const MessageItem = React.memo(function MessageItem({
               {isErrorMsg ? "本轮调用遇到瞬态异常，可清理报错原地重试或从断点继续：" : "前序已落盘修改均已保留，可直接从断点接力完成："}
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
+              {isErrorMsg && (senderBot?.id || fallbackBot?.id) && (
+                <button
+                  type="button"
+                  onClick={() => setEditingBotId((senderBot?.id || fallbackBot?.id)!)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                >
+                  <span>切换模型 / CLI</span>
+                </button>
+              )}
               {onContinueBreakpoint && (
                 <button
                   type="button"

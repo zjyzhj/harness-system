@@ -2,8 +2,11 @@ import type { ChatMessage, ContentBlock, Provider } from "../types";
 import type { ProviderCenter } from "../provider-center";
 import type { Store } from "../store";
 import { resolveCloneMode, synthesizeSpeech, uploadVoiceClone, type SpeakInput } from "../adapters/tts";
+import { synthesizeSpeechDataUrl } from "../local-voice";
 import { buildPresenceSystemPrompt } from "./prompt";
+import { inferRealmEmotion, StreamingSentenceSplitter } from "./sentence-tts-queue";
 import type { RealmStore } from "./store";
+import type { RealmEmotionTag } from "../../shared/realm-hud";
 import {
   PRESENCE_CONSENT_STATEMENT,
   presenceSessionOwner,
@@ -241,5 +244,159 @@ export class RealmRuntime {
 
     this.realm.update(presenceId, {});
     return { sessionId: sid, userMsg, replyMsg, text: replyText, audioPath, audioError };
+  }
+
+  /**
+   * 灵境 2.0 · 流式全双工回合（支持实时字幕流、多模态摄像头/屏幕帧、句级并发 TTS 与 AbortSignal 瞬断）
+   * 若 Presence 已绑定克隆音色则优先用克隆 TTS；否则无缝降级到零配置本机神经语音，保证开箱即用。
+   */
+  async streamTurn(
+    presenceId: string,
+    input: {
+      text: string;
+      sessionId?: string;
+      images?: string[];
+      speak?: boolean;
+      signal?: AbortSignal;
+    },
+    hooks?: {
+      onTextDelta?: (delta: string) => void;
+      onSentence?: (sentence: string) => void;
+      onAudioChunk?: (chunk: { dataUrl: string; audioPath?: string; engine?: string }) => void;
+      onEmotion?: (emotion: RealmEmotionTag) => void;
+    },
+  ): Promise<RealmTurnResult> {
+    const p = this.realm.get(presenceId);
+    if (!p || p.archived) throw new Error("找不到该 Presence，或已封存");
+    const userText = input.text.trim();
+    if (!userText) throw new Error("请输入内容");
+
+    const owner = presenceSessionOwner(presenceId);
+    const sid = input.sessionId || `rs-${presenceId}-${Date.now().toString(36)}`;
+    this.store.ensureSession(sid, owner, p.name);
+
+    const userBlocks: ContentBlock[] = [{ type: "text", text: userText }];
+    for (const img of input.images ?? []) {
+      if (typeof img === "string" && img.startsWith("data:image/")) {
+        userBlocks.push({ type: "image", dataUrl: img });
+      }
+    }
+
+    this.store.addMessage({
+      sessionId: sid,
+      from: "user",
+      to: owner,
+      role: "user",
+      content: userBlocks.length > 1 ? userBlocks : userText,
+      kind: "chat",
+      createdAt: Date.now(),
+      meta: { realm: true, inline: userBlocks.length > 1 },
+    });
+    const userMsg = this.history(sid).at(-1)!;
+
+    const provider = this.providers.get(p.providerId) as Provider | undefined;
+    if (!provider) throw new Error("对话模型不可用，请在 Presence 设置里换一个");
+
+    const hist = this.history(sid).filter((m) => m.id !== userMsg.id).slice(-20);
+    const splitter = new StreamingSentenceSplitter();
+    const shouldSpeak = input.speak !== false;
+    const ttsTasks: Promise<void>[] = [];
+    let ttsChain = Promise.resolve();
+    let lastAudioPath: string | undefined;
+    let audioError: string | undefined;
+
+    const enqueueSentence = (sentence: string) => {
+      if (!sentence || input.signal?.aborted) return;
+      hooks?.onSentence?.(sentence);
+      if (!shouldSpeak) return;
+      // 并发发起合成，按句序有序回调 onAudioChunk，既低延迟又绝不乱序
+      const synthPromise = (async (): Promise<{ dataUrl?: string; audioPath?: string; engine?: string; error?: string }> => {
+        if (input.signal?.aborted) return {};
+        if (p.voice.status === "ready") {
+          try {
+            this.assertVoiceReady(p);
+            const { buf, format } = await synthesizeSpeech(this.ttsCfg(), this.speakOpts(p, sentence));
+            if (input.signal?.aborted) return {};
+            const saved = this.realm.saveSpeechAudio(presenceId, buf, format);
+            const mime = format === "wav" ? "audio/wav" : "audio/mpeg";
+            return {
+              dataUrl: `data:${mime};base64,${buf.toString("base64")}`,
+              audioPath: saved,
+              engine: "realm-clone-tts",
+            };
+          } catch (e) {
+            // 克隆 TTS 临时失败时自动降级到本机零配置语音，确保不哑火
+            audioError = e instanceof Error ? e.message : String(e);
+          }
+        }
+        const localRes = await synthesizeSpeechDataUrl(sentence, null);
+        if (localRes.ok && localRes.dataUrl) {
+          return { dataUrl: localRes.dataUrl, engine: localRes.engine };
+        }
+        return { error: localRes.error };
+      })();
+
+      ttsChain = ttsChain.then(async () => {
+        const res = await synthPromise;
+        if (input.signal?.aborted) return;
+        if (res.audioPath) lastAudioPath = res.audioPath;
+        if (res.dataUrl) {
+          hooks?.onAudioChunk?.({ dataUrl: res.dataUrl, audioPath: res.audioPath, engine: res.engine });
+        } else if (res.error) {
+          audioError = res.error;
+        }
+      });
+      ttsTasks.push(ttsChain);
+    };
+
+    const result = await this.providers.complete(provider, {
+      system: buildPresenceSystemPrompt(p),
+      user: userBlocks.length > 1 ? userBlocks : userText,
+      history: hist,
+      stream: true,
+      temperature: 0.7,
+      signal: input.signal,
+      _onChunk: (block) => {
+        if (block.type !== "text" || !block.text || input.signal?.aborted) return;
+        hooks?.onTextDelta?.(block.text);
+        for (const s of splitter.push(block.text)) enqueueSentence(s);
+      },
+    });
+
+    const replyText = (result.text || "").trim() || "……";
+    if (!input.signal?.aborted) {
+      for (const s of splitter.flush()) enqueueSentence(s);
+      hooks?.onEmotion?.(inferRealmEmotion(replyText));
+    }
+
+    await Promise.allSettled(ttsTasks);
+
+    const blocks: ContentBlock[] = [{ type: "text", text: replyText }];
+    if (lastAudioPath) {
+      blocks.push({ type: "audio", path: lastAudioPath, mime: lastAudioPath.endsWith(".wav") ? "audio/wav" : "audio/mpeg" });
+    }
+
+    this.store.addMessage({
+      sessionId: sid,
+      from: owner,
+      to: "user",
+      role: "assistant",
+      content: blocks,
+      kind: "chat",
+      createdAt: Date.now(),
+      meta: {
+        realm: true,
+        streamed: true,
+        audioPath: lastAudioPath,
+        providerId: p.providerId,
+        model: provider.model,
+        usage: result.usage
+          ? { input: result.usage.inputTokens ?? 0, output: result.usage.outputTokens ?? 0, calls: 1, cached: result.usage.cachedTokens }
+          : undefined,
+      },
+    });
+    const replyMsg = this.history(sid).at(-1)!;
+    this.realm.update(presenceId, {});
+    return { sessionId: sid, userMsg, replyMsg, text: replyText, audioPath: lastAudioPath, audioError };
   }
 }

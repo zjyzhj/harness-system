@@ -19,8 +19,8 @@ mkdirSync(dist, { recursive: true });
 rmSync(rendererDist, { recursive: true, force: true });
 mkdirSync(rendererDist, { recursive: true });
 
-// 主进程（CJS，external electron）
-await $`bun build ${join(root, "app/main.ts")} --outfile ${join(dist, "main.cjs")} --format cjs --target node --external electron --external @huggingface/transformers`.quiet();
+// 主进程（CJS，external electron 及三大官方 ESM Coding SDK，保持原生子进程与动态升级路径完整）
+await $`bun build ${join(root, "app/main.ts")} --outfile ${join(dist, "main.cjs")} --format cjs --target node --external electron --external @huggingface/transformers --external @opencode-ai/sdk --external opencode-ai --external @openai/codex-sdk --external @openai/codex --external @anthropic-ai/claude-agent-sdk`.quiet();
 // preload（CJS）
 await $`bun build ${join(root, "app/preload.ts")} --outfile ${join(dist, "preload.cjs")} --format cjs --target node --external electron`.quiet();
 // G21 插件隔离沙箱 Worker 入口（ESM，兼容打包态 Electron Node 24）
@@ -54,6 +54,11 @@ if (includeLegacyUi) {
       const src = join(rendererSrc, dir);
       if (existsSync(src)) cpSync(src, join(rendererDist, dir), { recursive: true });
     }
+  }
+  // 灵境 2.0 本地 MediaPipe WASM 运行时（随包内置，离线 0 网络依赖，供真 52 维面捕 / 21 关节手势 / 发丝级抠像使用）
+  const mpWasmSrc = join(root, "node_modules", "@mediapipe", "tasks-vision", "wasm");
+  if (existsSync(mpWasmSrc)) {
+    cpSync(mpWasmSrc, join(rendererDist, "mediapipe", "wasm"), { recursive: true });
   }
 }
 

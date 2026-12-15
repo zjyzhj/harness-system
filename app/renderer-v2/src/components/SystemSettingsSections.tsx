@@ -36,6 +36,8 @@ import { WebsiteLoginVaultCard } from "./WebsiteLoginVaultCard";
 interface TccSnapshot {
   accessibility?: boolean;
   screen?: boolean;
+  microphone?: boolean;
+  camera?: boolean;
   electronAppPath?: string;
   hint?: string;
 }
@@ -485,7 +487,7 @@ export function SectionSecurity() {
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
           {[
             {
               key: "accessibility",
@@ -500,6 +502,20 @@ export function SectionSecurity() {
               desc: "允许 AI 截取当前屏幕画面，用来看懂界面或报错弹窗（仅本机分析，不会后台录像）。",
               ok: tcc?.screen,
               pane: "screen",
+            },
+            {
+              key: "camera",
+              title: "摄像头（灵境）",
+              desc: "用于灵境全息视频同框、本地人像分层、面捕分身与激光圈选视觉问答（可随时物理熄灯）。",
+              ok: tcc?.camera,
+              pane: "camera",
+            },
+            {
+              key: "microphone",
+              title: "麦克风（实时语音）",
+              desc: "用于灵境全双工语音对话、本地离线 Whisper 转写与随时打断。",
+              ok: tcc?.microphone,
+              pane: "microphone",
             },
             {
               key: "automation",

@@ -62,6 +62,10 @@ export interface Bot {
   hidden?: boolean;
   /** 花名册分区名 / G12-S 部门名（如「工作」「个人」） */
   section?: string;
+  /** 通用执行角色定位（协调官 / 生产主力 / 独立终审官 / 按需专岗） */
+  roleKind?: "coordinator" | "producer" | "evaluator" | "specialist";
+  /** 按需激活触发标签（仅任务命中关键词时才允许唤醒，未命中 0ms 跳过避免空转） */
+  activationTags?: string[];
   /** G12-S：本部门 Chief（可看本部门故障、提议改配置） */
   chiefOfStaff?: boolean;
   /** G12-S：额外负责的部门名 */

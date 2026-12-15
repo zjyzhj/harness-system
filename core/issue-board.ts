@@ -39,6 +39,12 @@ export interface IssueItem {
   reviewRound?: number;
   /** 同仓库多任务并发开发时是否自动分配独立 Git Worktree 分支防踩踏 */
   autoWorktree?: boolean;
+  /** Paperclip Goal Ancestry：目标血统链（项目总目标 → 阶段目标 → 当前任务），防止子任务跑偏 */
+  goalAncestry?: string[];
+  /** Paperclip Atomic Checkout：当前持有执行权的运行 ID（防并发重复认领） */
+  lockedByRunId?: string;
+  lockedByBotId?: string;
+  lockedAt?: number;
   parentId?: string;
   blockedBy: string[];
   repoPath?: string;
@@ -206,7 +212,7 @@ export class IssueBoard {
     id: string,
     patch: Partial<Pick<
       IssueItem,
-      "title" | "description" | "priority" | "assigneeBotId" | "reviewerBotId" | "blockedBy" | "repoPath" | "worktreePath" | "worktreeBranch" | "sessionId" | "labels" | "requireReview" | "reviewRound" | "autoWorktree"
+      "title" | "description" | "priority" | "assigneeBotId" | "reviewerBotId" | "blockedBy" | "repoPath" | "worktreePath" | "worktreeBranch" | "sessionId" | "labels" | "requireReview" | "reviewRound" | "autoWorktree" | "goalAncestry"
     >> & { status?: IssueStatus },
   ): { ok: true; issue: IssueItem; unlocked: IssueItem[] } | { ok: false; error: string } {
     const it = this.get(id);
@@ -242,7 +248,15 @@ export class IssueBoard {
     if (patch.requireReview !== undefined) it.requireReview = Boolean(patch.requireReview);
     if (patch.reviewRound !== undefined) it.reviewRound = Math.max(0, Math.floor(patch.reviewRound));
     if (patch.autoWorktree !== undefined) it.autoWorktree = Boolean(patch.autoWorktree);
-    if (patch.status !== undefined) it.status = patch.status;
+    if (patch.goalAncestry !== undefined) it.goalAncestry = patch.goalAncestry.map((s) => String(s).trim()).filter(Boolean).slice(0, 6);
+    if (patch.status !== undefined) {
+      it.status = patch.status;
+      if (patch.status === "done" || patch.status === "blocked" || patch.status === "todo") {
+        it.lockedByRunId = undefined;
+        it.lockedByBotId = undefined;
+        it.lockedAt = undefined;
+      }
+    }
     it.updatedAt = Date.now();
 
     const unlocked: IssueItem[] = [];
@@ -377,6 +391,71 @@ export class IssueBoard {
       body: `批注打回修改：${opts.note?.trim() || "请根据反馈调整实现"}`,
     });
     return this.update(id, { status: "in_progress" });
+  }
+
+  /**
+   * Paperclip 原子任务认领（Atomic Checkout）：
+   * - 校验前置依赖已满足、状态在 expectedStatuses 内、且未被其他活跃 runId 锁定
+   * - 若已被并发认领，返回 409 Conflict，彻底杜绝多 Agent 重复干同一单
+   */
+  checkout(
+    id: string,
+    opts: {
+      botId: string;
+      runId: string;
+      expectedStatuses?: IssueStatus[];
+      leaseTtlMs?: number;
+    },
+  ):
+    | { ok: true; issue: IssueItem }
+    | { ok: false; status: 404 | 409 | 412; error: string; holderRunId?: string; holderBotId?: string } {
+    const it = this.get(id);
+    if (!it) return { ok: false, status: 404, error: `找不到任务 ${id}` };
+    const expected = opts.expectedStatuses ?? ["todo", "backlog", "in_review", "blocked", "in_progress"];
+    if (!expected.includes(it.status)) {
+      return { ok: false, status: 409, error: `任务 ${id} 当前状态为 ${it.status}，不在可认领集合内` };
+    }
+    const gate = this.canStart(id);
+    if (!gate.ok) {
+      return {
+        ok: false,
+        status: 412,
+        error: `任务 ${id} 被前置任务阻塞：${gate.blockers.map((b) => b.id).join("、")}`,
+      };
+    }
+    const now = Date.now();
+    const ttl = Math.max(30_000, opts.leaseTtlMs ?? 60 * 60_000);
+    const lockAlive = Boolean(it.lockedByRunId && it.lockedAt && now - it.lockedAt < ttl);
+    if (lockAlive && it.lockedByRunId !== opts.runId) {
+      return {
+        ok: false,
+        status: 409,
+        error: `409 Conflict：任务 ${id} 正由运行 ${it.lockedByRunId} 独占执行中，禁止重复认领`,
+        holderRunId: it.lockedByRunId,
+        holderBotId: it.lockedByBotId,
+      };
+    }
+    it.lockedByRunId = opts.runId;
+    it.lockedByBotId = opts.botId;
+    it.lockedAt = now;
+    it.assigneeBotId = opts.botId;
+    it.status = "in_progress";
+    it.updatedAt = now;
+    this.persist();
+    this.emit({ kind: "changed", issue: it });
+    return { ok: true, issue: it };
+  }
+
+  releaseCheckout(id: string, runId?: string): boolean {
+    const it = this.get(id);
+    if (!it || !it.lockedByRunId) return false;
+    if (runId && it.lockedByRunId !== runId) return false;
+    it.lockedByRunId = undefined;
+    it.lockedByBotId = undefined;
+    it.lockedAt = undefined;
+    it.updatedAt = Date.now();
+    this.persist();
+    return true;
   }
 
   remove(id: string): boolean {

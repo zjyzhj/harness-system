@@ -4,9 +4,10 @@
 import { ipcMain } from "electron";
 import { join } from "node:path";
 import type { BotRuntime } from "../../core/bot-runtime";
-import { DelegationIsolationHub } from "../../core/delegation-isolation";
+import { DelegationIsolationHub, isProgressQueryText, type DelegationSnapshot } from "../../core/delegation-isolation";
 import { isUmbrellaCoordinatorIssue, type IssueBoard, type IssueItem, type IssuePriority, type IssueStatus } from "../../core/issue-board";
 import type { DurableRunJournal } from "../../core/run-journal";
+import type { SelfEvolveLoop } from "../../core/self-evolve-loop";
 import { createWorktree, isGitRepo, listWorktrees, removeWorktree, worktreeDiffSummary, mergeWorktreeBranch } from "../../core/git-worktree";
 import { scanLocalRuntimes, type LocalModelCandidate } from "../../core/auto-discover";
 import type { ProviderCenter } from "../../core/provider-center";
@@ -33,6 +34,7 @@ export interface BoardDiscoveryIpcDeps {
   providers: ProviderCenter;
   getRuntime: () => BotRuntime;
   getRunJournal?: () => DurableRunJournal | null;
+  getSelfEvolve?: () => SelfEvolveLoop | null;
   /** 读取双时钟心跳超时配置（默认 180s 无输出僵死 / 45m 总硬顶） */
   getTimeoutConfig?: () => { idleTimeoutMs: number; maxTimeoutMs: number };
   /** 判断该 Bot 当前是否处于人工审批、浏览器接管、Coding CLI 活跃或下级委派等待（自动暂停无心跳计时） */
@@ -54,7 +56,25 @@ export interface BoardDiscoveryIpcDeps {
   onLiveRunCountChanged?: (activeCount: number) => void;
   /** 当看板自动创建了隔离 Git Worktree 时，同步继承源仓库目录信任，避免 Auto 模式在隔离目录意外弹窗 */
   inheritWorktreeTrust?: (botId: string, repoPath: string, worktreePath: string) => void;
+  /** 查询某父会话下正在运行的子 Bot 委派快照（用于实时进度秒回与定向子 Bot 纠偏） */
+  listDelegations?: (parentSessionId?: string) => DelegationSnapshot[];
+  /** 查询某 Bot 编码终端实时状态（用于进度快照展示 CLI 实时进展） */
+  getCodingSnapshot?: (botId: string) => { phase?: string; cwd?: string; lastActiveAt?: number; screenTail?: string; screen?: string } | null | undefined;
+  /** 判定某会话是否正在运行中（补足 runtime 之外的 inflight 判定） */
+  isSessionRunning?: (sessionId: string) => boolean;
   sendUi: (channel: string, payload: unknown) => void;
+}
+
+export { isProgressQueryText };
+
+function formatElapsedShort(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (min < 60) return `${min}m ${rem}s`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${min % 60}m`;
 }
 
 /** 从独立审阅官的自然语言/结构化结论中判定「通过」或「打回修改」（空输出或报错绝不误放行） */
@@ -392,6 +412,14 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
       return { ok: true, sessionId: it.sessionId };
     }
 
+    // Paperclip 原子任务认领（409 Conflict 防多 Agent 并发双写同一单）
+    const checkoutRunId = `iss-${issueId}-${Date.now()}`;
+    const checkoutRes = board.checkout(issueId, { botId: bot.id, runId: checkoutRunId });
+    if (!checkoutRes.ok) {
+      return { ok: false, error: checkoutRes.error };
+    }
+    it = checkoutRes.issue;
+
     // 同仓并发防踩踏：若开启了 autoWorktree，或检测到另一条正在执行的任务正操作同一 Git 仓库，自动分配隔离 Worktree 分支
     const candidateRepo = (it.repoPath || bot.agentCwd || "").trim();
     if (!it.worktreePath && candidateRepo) {
@@ -429,7 +457,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
 
     const timeoutCfg = deps.getTimeoutConfig?.() ?? { idleTimeoutMs: 180_000, maxTimeoutMs: 60 * 60_000 };
     const iso = boardWatchdog.register({
-      runId: `iss-${issueId}-${Date.now()}`,
+      runId: checkoutRunId,
       parentSessionId: it.originSessionId,
       fromBotId: it.createdByBotId || "board",
       toBotId: bot.id,
@@ -606,6 +634,7 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
         }
       } finally {
         iso.cleanup();
+        board.releaseCheckout(issueId, checkoutRunId);
         liveRuns.delete(issueId);
         deps.bindIssueExecutionContext?.(bot.id, null, it.createdByBotId);
         setBotStatus?.(bot.id, "idle");
@@ -810,18 +839,184 @@ export function registerBoardDiscoveryIpc(deps: BoardDiscoveryIpcDeps) {
   ipcMain.handle("worktree:list", (_e, repoPath: string) => listWorktrees(String(repoPath || "")));
   ipcMain.handle("worktree:isGit", (_e, dir: string) => isGitRepo(String(dir || "")));
 
-  // ---- Live Steering IPC ----
-  ipcMain.handle("chat:steer", (_e, sessionId: string, text: string) => {
-    const r = getRuntime().steer(String(sessionId || ""), String(text || ""));
-    if (r.ok) {
-      sendUi("chat:stream", {
-        type: "text",
-        text: `\n> 🧭 **已注入实时纠偏**：${String(text).trim()}\n`,
-        sessionId: String(sessionId),
-      });
-    }
-    return r;
-  });
+  // ---- Live Steering IPC（诚实状态反馈 + 进度秒查 + 委派子 Bot 直达纠偏） ----
+  ipcMain.handle(
+    "chat:steer",
+    (
+      _e,
+      sessionId: string,
+      text: string,
+      opts?: { target?: "auto" | "master" | "children" | string },
+    ) => {
+      const sid = String(sessionId || "").trim();
+      const clean = String(text || "").trim();
+      if (!sid || !clean) {
+        return { ok: false, queued: 0, error: "纠偏内容不能为空" };
+      }
+
+      const rt = getRuntime();
+      const masterAct = rt.getSessionActivity(sid);
+      const activeChildren = (deps.listDelegations?.(sid) ?? []).filter((d) => !!d.runId);
+      const isMasterRunning = masterAct.active || Boolean(deps.isSessionRunning?.(sid));
+
+      if (!isMasterRunning && activeChildren.length === 0) {
+        return {
+          ok: false,
+          queued: 0,
+          error: "当前会话已结束或未在运行，请直接发送消息",
+        };
+      }
+
+      const now = Date.now();
+      const target = String(opts?.target || "auto").trim() || "auto";
+
+      // 1) 纯进度查询（例如「进度」「怎么样了」「有没有工作」）：立刻返回实时进度快照，不再假装注入后死等
+      if (isProgressQueryText(clean)) {
+        const lines: string[] = [];
+        lines.push("\n> 📊 **实时进度快照**");
+        if (activeChildren.length > 0) {
+          lines.push(`> 主控当前正在等待 ${activeChildren.length} 个协作子任务返回：`);
+          for (const d of activeChildren) {
+            const elapsed = formatElapsedShort(now - d.startedAt);
+            const idleAgo = formatElapsedShort(now - d.lastActivityAt);
+            const childAct = d.childSessionId ? rt.getSessionActivity(d.childSessionId) : null;
+            const coding = deps.getCodingSnapshot?.(d.toBotId);
+            const toolLabel = d.currentTool || childAct?.currentTool?.tool || (coding && (coding.phase === "busy" || coding.phase === "starting") ? "coding.cli" : "");
+            const stepLabel = d.stepCount > 0 ? `已完成 ${d.stepCount} 步` : "推进中";
+            const statusBits = [
+              `已运行 ${elapsed}`,
+              stepLabel,
+              toolLabel ? `当前：\`${toolLabel}\`` : "模型思考/整理中",
+              `最近活跃 ${idleAgo} 前`,
+            ];
+            lines.push(`> - **@${d.toBotName}**：${statusBits.join(" · ")}`);
+            const latestSnippet = (
+              childAct?.currentTool?.latestProgress ||
+              d.lastActivityPreview ||
+              d.currentToolSummary ||
+              childAct?.currentTool?.summary ||
+              (coding?.screenTail ? coding.screenTail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-1)[0] : "") ||
+              ""
+            ).replace(/\s+/g, " ").trim();
+            if (latestSnippet) {
+              lines.push(`>   最新动态：${latestSnippet.slice(0, 140)}`);
+            }
+          }
+          lines.push("> 💡 可点击上方子任务胶囊直接进入对方协作会话看实况，或发送具体指令向子 Bot 纠偏。");
+        } else {
+          const ct = masterAct.currentTool;
+          const toolInfo = ct
+            ? `正在执行 \`${ct.tool}\`（已耗时 ${formatElapsedShort(now - ct.startedAt)}${ct.progressCount > 0 ? ` · 已推进 ${ct.progressCount} 条动态` : ""}）${ct.summary ? `：${ct.summary.slice(0, 80)}` : ""}`
+            : "模型正在思考/生成回复中";
+          lines.push(`> - **主控状态**：${toolInfo}`);
+          if (ct?.latestProgress) {
+            lines.push(`> - **实时进展**：${ct.latestProgress.slice(0, 140)}`);
+          }
+          if (masterAct.pendingSteers > 0) {
+            lines.push(`> - **待注入纠偏**：当前已有 ${masterAct.pendingSteers} 条指令等待本步完成后注入`);
+          }
+        }
+        lines.push("");
+        sendUi("chat:stream", {
+          type: "text",
+          text: lines.join("\n"),
+          sessionId: sid,
+        });
+        return {
+          ok: true,
+          queued: masterAct.pendingSteers,
+          mode: "status_snapshot" as const,
+          deliveredTo: activeChildren.length ? activeChildren.map((d) => `@${d.toBotName}`) : ["主控"],
+          message: "已返回实时进度快照",
+        };
+      }
+
+      // 2) 有活跃子委派且目标指向子 Bot（默认 auto / children / 指定 runId 或 childSessionId）
+      const matchingChildren =
+        target === "master"
+          ? []
+          : target === "auto" || target === "children"
+            ? activeChildren
+            : activeChildren.filter((d) => d.runId === target || d.childSessionId === target || d.toBotId === target);
+
+      const steerableChildren = matchingChildren.filter((d) => !!d.childSessionId);
+      if (steerableChildren.length > 0) {
+        let totalQueued = 0;
+        const names: string[] = [];
+        const toolNotes: string[] = [];
+        for (const child of steerableChildren) {
+          const cSid = child.childSessionId!;
+          const cr = rt.steer(cSid, clean);
+          if (cr.ok) {
+            totalQueued += cr.queued;
+            names.push(`@${child.toBotName}`);
+            deps.getSelfEvolve?.()?.recordCorrection({ botId: child.toBotId, kind: "steer", note: clean });
+            const cTool = child.currentTool || rt.getSessionActivity(cSid).currentTool?.tool;
+            if (cTool) toolNotes.push(`@${child.toBotName} 当前正执行 \`${cTool}\``);
+            sendUi("chat:stream", {
+              type: "text",
+              text: `\n> 🧭 **收到用户实时纠偏（本步完成后注入）**：${clean}\n`,
+              sessionId: cSid,
+              botId: child.toBotId,
+            });
+          }
+        }
+        // 同步记录一份给主控，确保子 Bot 返回后主控汇总口径与新指令保持一致
+        if (isMasterRunning && names.length > 0) {
+          rt.steer(
+            sid,
+            `[同步记录] 用户在委派执行期间已向 ${names.join("、")} 下达实时纠偏：「${clean}」。待子任务返回汇总时请一并遵循。`,
+          );
+        }
+        if (names.length > 0) {
+          const waitHint = toolNotes.length
+            ? `（${toolNotes.join("，")}，当前步骤结束后下一轮立即注入，不打断运行）`
+            : "（将在当前步骤完成后下一轮立即注入，不打断运行）";
+          sendUi("chat:stream", {
+            type: "text",
+            text: `\n> 🧭 **已向 ${names.join("、")} 排队实时纠偏**${waitHint}：${clean}\n`,
+            sessionId: sid,
+          });
+          return {
+            ok: true,
+            queued: totalQueued,
+            mode: isMasterRunning ? ("steered_both" as const) : ("steered_children" as const),
+            deliveredTo: names,
+            message: `已向 ${names.join("、")} 排队纠偏（当前步骤完成后生效）`,
+          };
+        }
+      }
+
+      // 3) 仅纠偏主控（或当前没有活跃子委派）
+      const r = rt.steer(sid, clean);
+      if (r.ok) {
+        const masterBotId = store.getSession(sid)?.botId;
+        if (masterBotId) {
+          deps.getSelfEvolve?.()?.recordCorrection({ botId: masterBotId, kind: "steer", note: clean });
+        }
+        const waitingNote =
+          activeChildren.length > 0
+            ? `（主控正等待 ${activeChildren.map((d) => `@${d.toBotName}`).join("、")} 返回，返回后立即注入主控）`
+            : masterAct.currentTool
+              ? `（当前正在执行 \`${masterAct.currentTool.tool}\`，本步完成后下一轮注入）`
+              : "（本轮模型输出完成后下一轮注入）";
+        sendUi("chat:stream", {
+          type: "text",
+          text: `\n> 🧭 **已暂存主控纠偏**${waitingNote}：${clean}\n`,
+          sessionId: sid,
+        });
+      }
+      return {
+        ...r,
+        mode: "steered_master" as const,
+        deliveredTo: ["主控"],
+        message:
+          activeChildren.length > 0
+            ? "已暂存主控纠偏（将在子 Bot 返回后注入主控）"
+            : "已排队主控纠偏（将在本步完成后注入）",
+      };
+    },
+  );
 
   // ---- 零配置本机模型 / CLI 自动发现 IPC ----
   ipcMain.handle("discovery:scan", () => scanLocalRuntimes());

@@ -30,6 +30,57 @@ export interface SessionTodoPlan {
 const VALID_STATUS = new Set<TodoStepStatus>(["pending", "in_progress", "done", "skipped", "failed"]);
 const MAX_STORED_SESSIONS = 120;
 
+export function normalizeTodoStepStatus(raw: unknown): TodoStepStatus {
+  const s = String(raw ?? "pending").trim().toLowerCase();
+  if (VALID_STATUS.has(s as TodoStepStatus)) return s as TodoStepStatus;
+  if (s === "completed" || s === "complete" || s === "finished" || s === "ok" || s === "success") return "done";
+  if (s === "running" || s === "active" || s === "doing" || s === "working" || s === "in-progress") return "in_progress";
+  if (s === "error" || s === "blocked" || s === "fail") return "failed";
+  if (s === "skip" || s === "cancelled" || s === "canceled") return "skipped";
+  return "pending";
+}
+
+/** 容错提取模型传入的 todo.write / plan.update 步骤数组（兼容 steps/todos/items/tasks 及字符串序列化） */
+export function extractTodoStepsInput(
+  args?: Record<string, unknown> | null,
+): Array<{ id?: string; title?: string; text?: string; status?: string; note?: string; engine?: string }> {
+  if (!args || typeof args !== "object") return [];
+  let candidate: unknown = args.steps ?? args.todos ?? args.items ?? args.tasks ?? args.plan;
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        candidate = JSON.parse(trimmed);
+      } catch {
+        return [];
+      }
+    } else {
+      return [];
+    }
+  }
+  if (!Array.isArray(candidate)) return [];
+  const out: Array<{ id?: string; title?: string; text?: string; status?: string; note?: string; engine?: string }> = [];
+  for (const item of candidate) {
+    if (typeof item === "string") {
+      const title = item.trim();
+      if (title) out.push({ title, status: "pending" });
+      continue;
+    }
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const title = String(rec.title ?? rec.text ?? rec.content ?? rec.task ?? rec.name ?? rec.step ?? "").trim();
+    if (!title) continue;
+    out.push({
+      ...(rec.id != null ? { id: String(rec.id) } : {}),
+      title,
+      status: normalizeTodoStepStatus(rec.status ?? (rec.done === true ? "done" : undefined)),
+      ...(rec.note != null ? { note: String(rec.note) } : {}),
+      ...(rec.engine != null ? { engine: String(rec.engine) } : {}),
+    });
+  }
+  return out;
+}
+
 export class SessionTodoLedger {
   private file?: string;
   private plans = new Map<string, SessionTodoPlan>();
@@ -77,8 +128,7 @@ export class SessionTodoLedger {
       .map((raw, idx) => {
         const title = String(raw?.title ?? raw?.text ?? "").trim().slice(0, 180);
         if (!title) return null;
-        const stRaw = String(raw?.status ?? "pending").trim() as TodoStepStatus;
-        const status: TodoStepStatus = VALID_STATUS.has(stRaw) ? stRaw : "pending";
+        const status: TodoStepStatus = normalizeTodoStepStatus(raw?.status);
         const note = raw?.note ? String(raw.note).trim().slice(0, 200) : undefined;
         const engine = raw?.engine ? String(raw.engine).trim().slice(0, 48) : undefined;
         return {
@@ -99,8 +149,11 @@ export class SessionTodoLedger {
       steps: normalized,
       updatedAt: Date.now(),
     };
-    this.plans.set(sid, plan);
-    this.persist();
+    // 绝不因空/畸形入参覆盖清空已有持久化账本
+    if (normalized.length > 0) {
+      this.plans.set(sid, plan);
+      this.persist();
+    }
     return plan;
   }
 

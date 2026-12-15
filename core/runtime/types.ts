@@ -43,14 +43,29 @@ export interface RuntimeDeps {
     remove(idOrName: string): Promise<{ removed: string } | { error: string }>;
   };
   /** bot 间通信：from 向名为 target 的 bot 提问并拿到回复；depth 与 callChain 防止循环委派 */
-  askBot?: (from: Bot, target: string, message: string, depth: number, parentSessionId?: string, signal?: AbortSignal, callChain?: string[]) => Promise<string>;
+  askBot?: (
+    from: Bot,
+    target: string,
+    message: string,
+    depth: number,
+    parentSessionId?: string,
+    signal?: AbortSignal,
+    callChain?: string[],
+    onProgress?: (note: string) => void,
+  ) => Promise<string>;
   tasks?: Pick<Scheduler, "create" | "listForBot" | "delete"> & Partial<Pick<Scheduler, "list">>;
   /** 软件里不归 runtime 管的现状：项目等（main 提供） */
   appFacts?: () => { projects: { name: string; instructions?: string }[] };
   groups?: GroupRegistry;
-  /** 以 from 的身份在软件里的群聊发言，群成员接力回应，返回他们的回复 */
-  groupPost?: (from: Bot, group: string, message: string, signal?: AbortSignal) => Promise<
-    { ok: true; group: string; replies: { name: string; text: string }[]; reason: string; joined?: boolean } | { ok: false; error: string }
+  /** 以 from 的身份在软件里的群聊发言：mode="notify" 0ms 纯动态广播（默认），mode="discuss" 才唤醒群成员讨论 */
+  groupPost?: (
+    from: Bot,
+    group: string,
+    message: string,
+    signal?: AbortSignal,
+    opts?: { mode?: "notify" | "discuss"; maxTurns?: number },
+  ) => Promise<
+    { ok: true; group: string; replies: { name: string; text: string }[]; reason: string; joined?: boolean; mode?: "notify" | "discuss" } | { ok: false; error: string }
   >;
   /** 确认系统通知能弹（必要时发一条并触发授权）；false = 没权限，到点只能在聊天里提醒 */
   notifyCheck?: (title: string, body: string) => Promise<boolean>;
@@ -70,6 +85,8 @@ export interface RuntimeDeps {
   // 桌宠不进 RuntimeDeps — 见 core/pet/sidecar.ts → attachPetEntertainment
   /** 演示→技能：录制本机工具轨迹（可选；无则 demo.* 不可用） */
   demo?: DemoSkillEngine;
+  /** 文件改动快照库（使 cli.agent / opencode-sdk 改码与 fs.write/edit 统一纳入右侧 Diff 与一键撤销） */
+  checkpoints?: import("../file-checkpoint").FileCheckpointStore;
   /** 本机保险库聚合（只读 list/contact；无则 vault.* 不可用） */
   vault?: Vault;
   /** 出站 Webhook 登记；有则开放 webhook.list / add / remove / post */
@@ -102,6 +119,18 @@ export interface RuntimeDeps {
   smartRouter?: import("../smart-router").SmartRouter;
   /** 会话级结构化任务进度账本（跨多轮与上下文压缩持久保持步骤状态） */
   todoLedger?: import("../turn-todo").SessionTodoLedger;
+  /** 通用交付契约库（MissionContract：单一真相源，Default-FAIL，自动投影到 Todo 与看板） */
+  missions?: import("../mission-contract").MissionContractStore;
+  /** 全局异步人工拍板收件箱（human.decision 一等公民工具后端） */
+  decisions?: import("../decision-inbox").DecisionInboxStore;
+  /** 新建异步拍板项时的即时 UI 通知回调 */
+  onDecisionCreated?: (item: import("../decision-inbox").HumanDecisionItem) => void;
+  /** 通用本地共享资源互斥锁（防设备/仓/浏览器并发踩踏） */
+  resourceLocks?: import("../resource-lock").ResourceLockManager;
+  /** 可选：通用多模态视觉验收器回调（对任意视觉/截图/海报/PDF 产物按 rubric 打分） */
+  evaluateVisual?: import("../verify-pipeline").VisualEvaluatorFn;
+  /** 群聊决议拉取回调（供 group.compile_to_mission 工具将群决议一键编入交付契约） */
+  getGroupDecisions?: (groupNameOrId: string) => { groupId: string; groupName: string; decisions: string[] } | null;
   /** 出站与工具返回 DLP 脱敏网关（防密钥泄漏给云端模型或外发渠道） */
   dlp?: import("../dlp-guard").DlpGuard;
   /** Dry-Run 影子演练真实暂存队列（支持 Diff 预览与一键批准执行） */
@@ -110,6 +139,14 @@ export interface RuntimeDeps {
   onDryRunStaged?: (item: import("../dry-run-stage").DryRunItem) => void;
   /** Shell / Coding CLI 执行前自动拍摄 APFS CoW 工作区快照 */
   onAutoSnapshot?: (workspaceDir: string, label: string) => Promise<void>;
+  /** 无头官方 SDK / 外部 Coding CLI 实时执行日志广播（同步刷新右侧「终端」可视化面板） */
+  onCodingOutput?: (ev: {
+    botId: string;
+    cwd: string;
+    program: { kind: "agent"; cli: string };
+    phase: "starting" | "busy" | "idle" | "exited";
+    screenTail: string;
+  }) => void;
   /** 今日累计 Token 用量查询（供预算熔断器实时校验） */
   getTodayTokens?: () => number;
   /** 每轮结束时上报这一轮的模型用量（主进程汇总成每日统计） */
@@ -181,4 +218,6 @@ export interface TurnCtx {
   snapshottedDirs?: Set<string>;
   /** 仅用于用户显式批准一条 Dry-Run 暂存项后跳过 Dry-Run 拦截执行 */
   bypassDryRun?: boolean;
+  /** 本轮最近一次未修复的编译/测试/验证失败（用于 todo.write 硬门禁防虚标 done） */
+  verifyFailure?: { tool: string; snippet: string } | null;
 }

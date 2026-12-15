@@ -12,7 +12,27 @@
 export type OrgConsentMode = "ask" | "auto" | "always";
 export type OrgComputerMode = "off" | "host" | "desktop-local" | "desktop-cloud";
 export type OrgReasoningMode = "auto" | "always" | "off";
+import { bindCapabilitiesForTask } from "./capability-binder";
+import type { DeliverableKind, MissionDomain, VerifyRecipeStep } from "./mission-contract";
+
 export type OrgVariantTier = "lite" | "balanced" | "enterprise";
+export type OrgExecutionHorizon = "quick" | "long_running" | "recurring";
+
+export interface OrgInitialContractDraft {
+  title: string;
+  goal: string;
+  domain: MissionDomain;
+  deliverables: Array<{
+    id: string;
+    title: string;
+    kind: DeliverableKind;
+    dependsOn?: string[];
+    rubric?: string[];
+    ownedPaths?: string[];
+    ownerRole?: string;
+    verifyRecipe?: VerifyRecipeStep[];
+  }>;
+}
 export type OrgMemberMergeStrategy = "create_new" | "reuse_align" | "reuse_keep";
 
 export interface OrgDepartmentSpec {
@@ -66,6 +86,13 @@ export interface OrgMemberDraft {
   isMaster?: boolean;
   chiefOfStaff?: boolean;
   managedSections?: string[];
+  /** 通用执行角色定位（协调官 / 生产主力 / 独立终审官 / 按需专岗） */
+  roleKind?: "coordinator" | "producer" | "evaluator" | "specialist";
+  /** 按需激活触发标签（未命中当前任务关键词时 0ms 跳过，杜绝无关专岗空转） */
+  activationTags?: string[];
+  /** 系统自动从本机环境发现并匹配的高相关 Skills / MCP */
+  boundSkills?: string[];
+  boundMcps?: string[];
   providerId?: string;
   modelHint?: string;
   reasoning: OrgReasoningMode;
@@ -148,6 +175,10 @@ export interface OrgBlueprintVariant {
   routines: OrgRoutineDraft[];
   pipelines: OrgPipelineDraft[];
   recommendedPlugins: string[];
+  /** AI 自动推理的运行形态（快战 / 长程无人值守 Autopilot / 周期常驻运营） */
+  executionHorizon?: OrgExecutionHorizon;
+  /** 随组织方案一并生成的首份可执行 MissionContract 契约草案（部署即可一键开工） */
+  initialContract?: OrgInitialContractDraft;
 }
 
 export interface OrgExistingBotSummary {
@@ -349,7 +380,7 @@ export function stripCompiledPromptHeader(rawBase: string): string {
     cur = cur
       .replace(/^你是「[^」\n]+」（[^）\n]+）。人设与工作风格：[^\n]*\n*/u, "")
       .replace(
-        /^(?:你是全局总主控，统筹跨部门任务拆解、派工与最终质量把关。|你是「[^」\n]*」部门主管（Chief），统筹本部门分工与异常复核。|你隶属「[^」\n]*」部门，专注在授权边界内交付高质量成果。)\n*/u,
+        /^(?:你是全局总主控，统筹跨部门任务拆解、派工与最终质量把关。|你是全局交付总控（ROI-First）[^\n]*|你是「[^」\n]*」部门主管（Chief）[^\n]*|你隶属「[^」\n]*」部门[^\n]*)\n*/u,
         "",
       )
       .trim();
@@ -403,10 +434,10 @@ export function compileMemberSystemPrompt(
   }
 
   const leadBadge = member.isMaster
-    ? "你是全局总主控，统筹跨部门任务拆解、派工与最终质量把关。"
+    ? "你是全局交付总控（ROI-First），统筹目标拆解、交付契约冻结与最终质量把关；严禁官僚空转、严禁碎片化派单、严禁强行唤醒与当前任务无关的专岗。"
     : member.chiefOfStaff
-      ? `你是「${member.section}」部门主管（Chief），统筹本部门分工与异常复核。`
-      : `你隶属「${member.section || "协作团队"}」部门，专注在授权边界内交付高质量成果。`;
+      ? `你是「${member.section}」部门主管（Chief），统筹本部门实质交付与质量复核。`
+      : `你隶属「${member.section || "协作团队"}」部门，专注在授权边界内一次高质量交付成果。`;
 
   const lines: string[] = [
     `你是「${member.name}」（${member.role}）。人设与工作风格：${member.persona}。`,
@@ -444,13 +475,17 @@ export function compileMemberSystemPrompt(
 
   const managed = uniqueStrings(member.managedSections ?? []);
   const handoffs = uniqueStrings(member.boundary.handoffTo ?? []);
-  if (managed.length > 0 || handoffs.length > 0) {
+  const actTags = uniqueStrings((member as OrgMemberDraft).activationTags ?? []);
+  if (managed.length > 0 || handoffs.length > 0 || actTags.length > 0) {
     lines.push("", "【跨岗协作与交接契约】");
     if (managed.length > 0) {
       lines.push(`- 管辖与协调部门：${managed.join("、")}`);
     }
+    if (actTags.length > 0) {
+      lines.push(`- 按需激活条件：仅当任务涉及【${actTags.join(" / ")}】时启用本专岗，无关任务直接跳过零空转`);
+    }
     if (handoffs.length > 0) {
-      lines.push(`- 上下游标准交接对象：${handoffs.join("、")}（跨出本岗边界事项请主动移交对应专岗，勿越权代劳）`);
+      lines.push(`- 上下游协作对象：${handoffs.join("、")}（按需协作：目标清晰的小改动直接闭环完成，仅实质超出本岗权限边界或需对抗验收时再一次性完整交接）`);
     }
   }
 
@@ -642,6 +677,38 @@ export function normalizeAiVariant(
         reasoningRaw === "always" || reasoningRaw === "off" || reasoningRaw === "auto" ? reasoningRaw : "auto";
 
       const iso = inferDefaultIsolations(isReviewer || readOnlyBoundary, readOnlyBoundary ? "off" : computer, env);
+      const rkRaw = String(rm.roleKind ?? "").trim();
+      const roleKind: OrgMemberDraft["roleKind"] =
+        rkRaw === "coordinator" || rkRaw === "producer" || rkRaw === "evaluator" || rkRaw === "specialist"
+          ? rkRaw
+          : rm.isMaster
+            ? "coordinator"
+            : isReviewer || readOnlyBoundary
+              ? "evaluator"
+              : undefined;
+      const activationTags = Array.isArray(rm.activationTags)
+        ? uniqueStrings(rm.activationTags.map((x) => String(x)), 12)
+        : undefined;
+      const autoBound = bindCapabilitiesForTask({
+        taskText: `${String(raw.title ?? "")} ${String(raw.summary ?? "")} ${String(rm.basePrompt ?? "")}`,
+        roleText: `${name} ${role}`,
+        readOnly: readOnlyBoundary,
+        disabledSkills: Array.isArray(rb.disabledSkills) ? rb.disabledSkills.map(String) : iso.disabledSkills,
+        disabledMcpServers: Array.isArray(rb.disabledMcpServers) ? rb.disabledMcpServers.map(String) : iso.disabledMcpServers,
+        inventory: {
+          skills: env?.skills,
+          mcpServers: (env?.mcpServers ?? []).map((m) => ({ id: m.id, name: m.name, enabled: m.enabled })),
+          installedClis: env?.installedClis,
+        },
+      });
+      const boundSkills = uniqueStrings([
+        ...(Array.isArray(rm.boundSkills) ? rm.boundSkills.map(String) : []),
+        ...autoBound.skills.map((s) => s.key),
+      ], 6);
+      const boundMcps = uniqueStrings([
+        ...(Array.isArray(rm.boundMcps) ? rm.boundMcps.map(String) : []),
+        ...autoBound.mcpServers.map((m) => m.id),
+      ], 6);
 
       return {
         id: slugifyId("mem", name, idx + 1),
@@ -650,6 +717,10 @@ export function normalizeAiVariant(
         role,
         persona: String(rm.persona ?? "专业严谨、边界清晰、结论先行").trim().slice(0, 80),
         section,
+        roleKind,
+        activationTags: activationTags?.length ? activationTags : undefined,
+        ...(boundSkills.length ? { boundSkills } : {}),
+        ...(boundMcps.length ? { boundMcps } : {}),
         isMaster: Boolean(rm.isMaster),
         chiefOfStaff: Boolean(rm.chiefOfStaff),
         managedSections: Array.isArray(rm.managedSections)
@@ -742,7 +813,7 @@ export function normalizeAiVariant(
         name,
         goal: String(rg.goal ?? "跨岗接力协同与质量把关").trim().slice(0, 160),
         memberNames: names,
-        maxTurns: Math.max(2, Math.min(30, Number(rg.maxTurns ?? 6) || 6)),
+        maxTurns: Math.max(2, Math.min(30, Number(rg.maxTurns ?? 4) || 4)),
       };
     })
     .filter((x): x is OrgGroupDraft => !!x);
@@ -825,6 +896,50 @@ export function normalizeAiVariant(
     String(raw.title ?? previousVariant?.title ?? "").trim().slice(0, 44) ||
     `${tier === "lite" ? "轻量" : tier === "enterprise" ? "全编制" : "标准"} AI 组织方案`;
 
+  const horizonRaw = String(raw.executionHorizon ?? previousVariant?.executionHorizon ?? "").trim();
+  const executionHorizon: OrgExecutionHorizon | undefined =
+    horizonRaw === "quick" || horizonRaw === "long_running" || horizonRaw === "recurring"
+      ? horizonRaw
+      : routines.length > 0 || pipelines.length > 0
+        ? "recurring"
+        : undefined;
+
+  let initialContract: OrgInitialContractDraft | undefined = previousVariant?.initialContract;
+  const rawInit = raw.initialContract && typeof raw.initialContract === "object" ? (raw.initialContract as Record<string, unknown>) : null;
+  if (rawInit && Array.isArray(rawInit.deliverables) && rawInit.deliverables.length > 0) {
+    const domRaw = String(rawInit.domain ?? "general").trim();
+    const domain: MissionDomain =
+      domRaw === "research" || domRaw === "content" || domRaw === "commerce" || domRaw === "audit" || domRaw === "ops" || domRaw === "coding"
+        ? domRaw
+        : "general";
+    const deliverables = (rawInit.deliverables as Array<Record<string, unknown>>)
+      .map((d, idx) => {
+        const dTitle = String(d?.title ?? "").trim().slice(0, 120);
+        if (!dTitle) return null;
+        const kRaw = String(d?.kind ?? (domain === "coding" ? "code" : domain === "research" ? "research" : "artifact"));
+        const kind: DeliverableKind =
+          kRaw === "code" || kRaw === "research" || kRaw === "action" || kRaw === "decision" ? kRaw : "artifact";
+        return {
+          id: String(d?.id ?? `D${idx + 1}`).trim() || `D${idx + 1}`,
+          title: dTitle,
+          kind,
+          ...(Array.isArray(d?.dependsOn) ? { dependsOn: uniqueStrings(d.dependsOn.map(String), 6) } : {}),
+          ...(Array.isArray(d?.rubric) ? { rubric: uniqueStrings(d.rubric.map(String), 6) } : {}),
+          ...(Array.isArray(d?.ownedPaths) ? { ownedPaths: uniqueStrings(d.ownedPaths.map(String), 6) } : {}),
+          ...(d?.ownerRole ? { ownerRole: String(d.ownerRole).trim() } : {}),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => !!x);
+    if (deliverables.length > 0) {
+      initialContract = {
+        title: String(rawInit.title ?? title).trim().slice(0, 80) || title,
+        goal: String(rawInit.goal ?? raw.summary ?? title).trim().slice(0, 320),
+        domain,
+        deliverables,
+      };
+    }
+  }
+
   const normalized: OrgBlueprintVariant = {
     id: previousVariant?.id ?? `var-${tier}-${variantIndex}`,
     tier,
@@ -842,6 +957,8 @@ export function normalizeAiVariant(
     recommendedPlugins: Array.isArray(raw.recommendedPlugins)
       ? uniqueStrings(raw.recommendedPlugins.map((x) => String(x)))
       : previousVariant?.recommendedPlugins ?? [],
+    ...(executionHorizon ? { executionHorizon } : {}),
+    ...(initialContract ? { initialContract } : {}),
   };
 
   return attachExistingBotMatches(normalized, env?.existingBots ?? [], { preserveUserChoices });
@@ -860,9 +977,11 @@ export function normalizeAiArchitectPayload(
     env?: OrgEnvironmentContext;
   },
 ): OrgArchitectResult | null {
-  const rawVars = Array.isArray(parsed.variants)
+  const rawVars: Array<Record<string, unknown>> = Array.isArray(parsed.variants) && parsed.variants.length > 0
     ? (parsed.variants as Array<Record<string, unknown>>)
-    : [];
+    : parsed.variant && typeof parsed.variant === "object"
+      ? [parsed.variant as Record<string, unknown>]
+      : [];
   const defaultTiers: OrgVariantTier[] = ["lite", "balanced", "enterprise"];
   const variants: OrgBlueprintVariant[] = [];
   const seenTiers = new Set<OrgVariantTier>();
@@ -1261,7 +1380,7 @@ export function extractPromptSections(prompt?: string): {
   const respMatch = raw.match(/【核心职责边界】([\s\S]*?)(?=\n【|$)/);
   const forbidMatch = raw.match(/【严禁越界红线】([\s\S]*?)(?=\n【|$)/);
   const gateMatch = raw.match(/【人工拍板与审批门禁】([\s\S]*?)(?=\n【|$)/);
-  const handoffBlockMatch = raw.match(/【跨岗协作与交接契约】([\s\S]*?)(?=\n【|$)/);
+  const handoffBlockMatch = raw.match(/【(?:跨岗|按需)协作与交接契约】([\s\S]*?)(?=\n【|$)/);
 
   const parseBullets = (block?: string) =>
     (block || "")
@@ -1272,7 +1391,7 @@ export function extractPromptSections(prompt?: string): {
 
   let handoffTo: string[] = [];
   if (handoffBlockMatch?.[1]) {
-    const lineMatch = handoffBlockMatch[1].match(/上下游标准交接对象：\s*([^\n（(]+)/);
+    const lineMatch = handoffBlockMatch[1].match(/上下游(?:标准交接|协作)对象：\s*([^\n（(]+)/);
     if (lineMatch?.[1]) {
       handoffTo = uniqueStrings(
         lineMatch[1]
@@ -1284,7 +1403,7 @@ export function extractPromptSections(prompt?: string): {
     }
   }
 
-  const rawHead = raw.split(/\n【(?:核心职责边界|严禁越界红线|人工拍板与审批门禁|跨岗协作与交接契约|强制安全边界补充)】/)[0]?.trim() || "";
+  const rawHead = raw.split(/\n【(?:核心职责边界|严禁越界红线|人工拍板与审批门禁|(?:跨岗|按需)协作与交接契约|强制安全边界补充)】/)[0]?.trim() || "";
   const baseCut = stripCompiledPromptHeader(rawHead);
   return {
     basePrompt: baseCut.slice(0, 1200),
@@ -1316,6 +1435,8 @@ export function buildVariantFromExistingWorkspace(input: {
     reasoning?: OrgReasoningMode;
     computer?: OrgComputerMode;
     readOnlyBoundary?: boolean;
+    roleKind?: OrgMemberDraft["roleKind"];
+    activationTags?: string[];
     agentCli?: string;
     agentCwd?: string;
     disabledSkills?: string[];
@@ -1405,6 +1526,8 @@ export function buildVariantFromExistingWorkspace(input: {
       persona: b.persona || "专业可靠",
       section: sec,
       unassignedSection,
+      roleKind: b.roleKind,
+      activationTags: b.activationTags?.length ? [...b.activationTags] : undefined,
       isMaster: Boolean(b.isMaster),
       chiefOfStaff: Boolean(b.chiefOfStaff),
       managedSections: b.managedSections ? [...b.managedSections] : undefined,
@@ -1744,6 +1867,19 @@ export function applyAiRefinePayload(
             unassignedSection: nextSec !== prev.section ? false : prev.unassignedSection,
             enabled: typeof rm.enabled === "boolean" ? rm.enabled : prev.enabled,
             isMaster: nextIsMaster,
+            roleKind:
+              rm.roleKind === "coordinator" || rm.roleKind === "producer" || rm.roleKind === "evaluator" || rm.roleKind === "specialist"
+                ? rm.roleKind
+                : prev.roleKind,
+            activationTags: Array.isArray(rm.activationTags)
+              ? uniqueStrings(rm.activationTags.map((x) => String(x)), 12)
+              : prev.activationTags,
+            boundSkills: Array.isArray(rm.boundSkills)
+              ? uniqueStrings(rm.boundSkills.map((x) => String(x)), 6)
+              : prev.boundSkills,
+            boundMcps: Array.isArray(rm.boundMcps)
+              ? uniqueStrings(rm.boundMcps.map((x) => String(x)), 6)
+              : prev.boundMcps,
             chiefOfStaff: typeof rm.chiefOfStaff === "boolean" ? rm.chiefOfStaff : prev.chiefOfStaff,
             managedSections: Array.isArray(rm.managedSections)
               ? uniqueStrings(rm.managedSections.map((x) => String(x)))

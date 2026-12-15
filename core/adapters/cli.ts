@@ -16,7 +16,7 @@ function cliWorkspaceDir(): string {
 export type CliName = BuiltinCliId | (string & {});
 
 const CLI_BIN: Record<string, string> = { ...CLI_BINS };
-const STREAM_CAPABLE_CLIS = new Set<string>(["claude", "cursor", "agy", "gemini", "qwen", "amp"]);
+const STREAM_CAPABLE_CLIS = new Set<string>(["claude", "codex", "cursor", "agy", "gemini", "qwen", "opencode", "amp"]);
 
 export interface CliCapability {
   installed: boolean;
@@ -70,6 +70,30 @@ async function cliAccount(name: CliName): Promise<string | undefined> {
  * 模型只取 provider.model：留空即沿用 CLI 本地配置（~/.codex/config.toml、claude/cursor 登录态等），
  * 不使用 bot.model，避免把 API 类模型名错误地塞给 CLI。
  */
+/** 剥离 OS spawn 禁止的 NUL 字节（\0），物理根治 ERR_INVALID_ARG_VALUE 进程启动崩溃 */
+export function sanitizeCliArg(s: string): string {
+  return s.includes("\0") ? s.replace(/\0/g, "") : s;
+}
+
+export function sanitizeCliArgs(args: string[]): string[] {
+  return args.map(sanitizeCliArg);
+}
+
+/** 从 CLI stream-json 行提取会话句柄（供 Clean-Exit Adaptive --resume 复用） */
+export function extractStreamSessionId(line: string): string | undefined {
+  if (!line.startsWith("{")) return undefined;
+  try {
+    const e = JSON.parse(line) as Record<string, unknown>;
+    for (const k of ["session_id", "sessionId", "sessionID", "conversation_id", "conversationId"]) {
+      const v = e[k];
+      if (typeof v === "string" && v.trim().length >= 4) return v.trim();
+    }
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+const ADAPTIVE_RESUME_CHAT_CLIS = new Set<string>(["cursor", "agy"]);
+
 export async function completeCli(
   p: Provider,
   user: string,
@@ -78,9 +102,12 @@ export async function completeCli(
   onDelta?: (text: string) => void,
   signal?: AbortSignal,
   onThinking?: (text: string) => void,
+  opts?: { resumeId?: string; onSessionId?: (id: string) => void },
 ): Promise<string> {
   const cli = p.cliName ?? "claude";
-  const prompt = buildPrompt(cli, user, system, history);
+  const fullPrompt = buildPrompt(cli, user, system, history);
+  const canAdaptiveResume = Boolean(opts?.resumeId && ADAPTIVE_RESUME_CHAT_CLIS.has(cli) && onDelta && STREAM_CAPABLE_CLIS.has(cli));
+  let activeResumeId = canAdaptiveResume ? opts!.resumeId : undefined;
   const RETRY_DELAYS_MS = [1200, 2800];
 
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
@@ -94,10 +121,22 @@ export async function completeCli(
 
     try {
       if (trackedDelta && STREAM_CAPABLE_CLIS.has(cli)) {
-        return await streamCli(cli, p, prompt, system, trackedDelta, signal, onThinking);
+        // Clean-Exit Adaptive Resume：仅在拿到上轮自然退出会话号时发送轻量增量正文，失败未吐字则自动无感回退全量提示词
+        const promptForCall = activeResumeId
+          ? `[继续本轮工具循环 · 沿用已有系统设定与前文上下文]\n${sanitizeCliArg(user).slice(0, 60_000)}`
+          : fullPrompt;
+        return await streamCli(cli, p, promptForCall, system, trackedDelta, signal, onThinking, {
+          resumeId: activeResumeId,
+          onSessionId: opts?.onSessionId,
+        });
       }
-      return await runOnceCli(cli, p, prompt, system, trackedDelta, signal);
+      return await runOnceCli(cli, p, fullPrompt, system, trackedDelta, signal);
     } catch (err) {
+      // 若自适应 --resume 失败且尚未吐出任何可见正文，立即清掉 resumeId 零延迟回退全量安全提示词
+      if (activeResumeId && emittedTextChars === 0 && !signal?.aborted) {
+        activeResumeId = undefined;
+        continue;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const canRetry =
         attempt < RETRY_DELAYS_MS.length &&
@@ -173,11 +212,34 @@ async function runOnceCli(
 /**
  * claude / cursor-agent / agy / gemini / qwen / amp 流式：stream-json 逐行解析文本增量。
  */
-export function streamCliArgs(cli: string, prompt: string, system?: string, model?: string): string[] {
+export function streamCliArgs(cli: string, prompt: string, system?: string, model?: string, resumeId?: string): string[] {
+  if (cli === "codex") {
+    return [
+      "exec",
+      "--json",
+      "--skip-git-repo-check",
+      "--sandbox",
+      "read-only",
+      "-c",
+      "mcp_servers={}",
+      ...(model ? ["-m", model] : []),
+      prompt,
+    ];
+  }
+  if (cli === "opencode") {
+    return [
+      "run",
+      "--format",
+      "json",
+      ...(model ? ["-m", model] : []),
+      prompt,
+    ];
+  }
   if (cli === "agy") {
     return [
       "--output-format", "stream-json",
       "--disable-slash-commands",
+      ...(resumeId ? ["--resume", resumeId] : []),
       ...(model ? ["--model", model] : []),
       "-p", prompt,
     ];
@@ -202,6 +264,7 @@ export function streamCliArgs(cli: string, prompt: string, system?: string, mode
       "-p", "--output-format", "stream-json", "--stream-partial-output",
       "--mode", "ask",
       "--trust", "--sandbox", "enabled", "--workspace", cliWorkspaceDir(),
+      ...(resumeId ? ["--resume", resumeId] : []),
       ...(model ? ["--model", model] : []),
       prompt,
     ];
@@ -220,6 +283,48 @@ export function streamCliArgs(cli: string, prompt: string, system?: string, mode
 export function parseStreamLine(cli: string, line: string, acc: string): { delta?: string; result?: string; error?: string; thinking?: string; toolUse?: boolean } {
   let e: any;
   try { e = JSON.parse(line); } catch { return {}; }
+  if (cli === "codex") {
+    if (e.type === "error" || e.type === "turn.failed") {
+      return { error: String(e.message || e.error?.message || "codex CLI 返回错误") };
+    }
+    if (e.type === "item.completed" && e.item && typeof e.item === "object") {
+      const it = e.item as Record<string, unknown>;
+      if (it.type === "reasoning" && typeof it.text === "string" && it.text) {
+        return { thinking: it.text };
+      }
+      if (it.type === "agent_message" && typeof it.text === "string" && it.text) {
+        return { delta: acc ? `\n${it.text}` : it.text };
+      }
+      if (it.type === "command_execution" || it.type === "mcp_tool_call" || it.type === "file_change") {
+        return { toolUse: true };
+      }
+    }
+    if (e.type === "turn.completed") {
+      return acc ? { result: acc } : {};
+    }
+    return {};
+  }
+  if (cli === "opencode") {
+    if (e.type === "error") {
+      return { error: String(e.error?.data?.message || e.error?.message || e.message || "opencode CLI 返回错误") };
+    }
+    if (e.type === "reasoning" && typeof e.part?.text === "string" && e.part.text) {
+      return { thinking: e.part.text };
+    }
+    if (e.type === "text" && typeof e.part?.text === "string" && e.part.text) {
+      const txt = String(e.part.text);
+      if (acc && txt === acc) return {};
+      if (acc && txt.startsWith(acc)) return { delta: txt.slice(acc.length) };
+      return { delta: txt };
+    }
+    if (e.type === "tool_use" || e.type === "tool") {
+      return { toolUse: true };
+    }
+    if (e.type === "step_finish") {
+      return acc ? { result: acc } : {};
+    }
+    return {};
+  }
   if (cli === "agy") {
     if (e.event === "error") {
       return { error: String(e.error || e.message || "agy CLI 返回错误") };
@@ -272,8 +377,12 @@ export function parseStreamLine(cli: string, line: string, acc: string): { delta
   }
   if (cli === "claude") {
     const d = e.type === "stream_event" ? e.event : null;
-    if (d?.type === "content_block_delta" && d.delta?.type === "text_delta" && d.delta.text) return { delta: d.delta.text };
-    return {};
+    if (d?.type === "content_block_delta") {
+      if (d.delta?.type === "text_delta" && d.delta.text) return { delta: d.delta.text };
+      if (d.delta?.type === "thinking_delta" && d.delta.thinking) return { thinking: d.delta.thinking };
+      return {};
+    }
+    if (e.type !== "assistant") return {};
   }
   if (e.type === "assistant") {
     const parts = e.message?.content ?? [];
@@ -299,8 +408,9 @@ async function streamCli(
   onDelta: (t: string) => void,
   signal?: AbortSignal,
   onThinking?: (t: string) => void,
+  resumeOpts?: { resumeId?: string; onSessionId?: (id: string) => void },
 ): Promise<string> {
-  const args = streamCliArgs(cli, prompt, system, p.model);
+  const args = sanitizeCliArgs(streamCliArgs(cli, prompt, system, p.model, resumeOpts?.resumeId));
   const env = mergeCliEnv(cli, p);
   const { agentBin } = await import("../coding-agents");
   const cmd = agentBin(cli) ?? resolveCliBin(CLI_BIN[cli] ?? cli);
@@ -310,7 +420,7 @@ async function streamCli(
       proc = spawn(cmd, args, {
         stdio: ["ignore", "pipe", "pipe"],
         env,
-        cwd: cli === "cursor" || cli === "agy" ? cliWorkspaceDir() : undefined,
+        cwd: cliWorkspaceDir(),
       });
     } catch (e) {
       reject(new Error(`${cli} CLI 启动失败: ${e}`));
@@ -355,6 +465,8 @@ async function streamCli(
         if (plainFallback.length < 40) plainFallback.push(trimmed);
         return;
       }
+      const sidFound = extractStreamSessionId(trimmed);
+      if (sidFound) resumeOpts?.onSessionId?.(sidFound);
       const r = parseStreamLine(cli, trimmed, acc);
       if (r.thinking) { sawThinking = true; onThinking?.(r.thinking); }
       if (r.toolUse) sawTool = true;
@@ -426,16 +538,58 @@ const AGY_CHAT_PREAMBLE =
   "你当前作为 Harness Bot 的推理对话脑运行在空临时目录中，严禁调用你自带的内置文件/终端工具（空目录操作无效且会导致空响应）。" +
   "一切读写工程、执行命令、派工协作均须在正文中按【系统设定】直接输出 Harness 工具块或完整中文结论；绝不要返回空白正文。";
 
+/**
+ * 语义优先级保底的系统提示词预算裁剪：
+ * - 绝不暴力拦腰砍断中间段（避免误删岗位红线、记忆规范与工具契约）
+ * - 超限时优先压缩次要低优先级区块（【软件现状】→【团队】长花名册→【已配置的环境】）
+ */
+export function trimSystemPromptForCli(system: string, cli: CliName): string {
+  const maxChars = cli === "cursor" ? 32_000 : 60_000;
+  if (system.length <= maxChars) return system;
+
+  // 按顶层【...】段落切分并按优先级瘦身，永远保底【核心职责边界】【严禁越界红线】【可用工具与技能】【交互原则】【结构化任务进度账本】
+  const LOW_PRIORITY_CAPS: Array<{ headerRe: RegExp; cap: number }> = [
+    { headerRe: /^【软件现状】/, cap: 1200 },
+    { headerRe: /^【团队】/, cap: 2600 },
+    { headerRe: /^【已配置的环境】/, cap: 2400 },
+    { headerRe: /^【技能】/, cap: 2000 },
+    { headerRe: /^【MCP /, cap: 2200 },
+  ];
+
+  const blocks = system.split(/\n(?=\【)/);
+  const trimmedBlocks = blocks.slice();
+  let curLen = system.length;
+
+  for (const { headerRe, cap } of LOW_PRIORITY_CAPS) {
+    if (curLen <= maxChars) break;
+    for (let i = 0; i < trimmedBlocks.length; i++) {
+      const blk = trimmedBlocks[i]!;
+      if (!headerRe.test(blk) || blk.length <= cap) continue;
+      const headLen = Math.floor(cap * 0.65);
+      const tailLen = Math.max(200, cap - headLen);
+      const next = `${blk.slice(0, headLen)}\n…（此非核心区块已按预算折叠，需详情可调 app.state）…\n${blk.slice(-tailLen)}`;
+      curLen -= blk.length - next.length;
+      trimmedBlocks[i] = next;
+      if (curLen <= maxChars) break;
+    }
+  }
+
+  const joined = trimmedBlocks.join("\n");
+  if (joined.length <= maxChars) return joined;
+  // 极端情况仍超预算：优先保留开头角色红线与末尾工具/交互原则
+  const headKeep = Math.floor(maxChars * 0.45);
+  const tailKeep = maxChars - headKeep - 60;
+  return `${joined.slice(0, headKeep)}\n…（超长上下文中间次要段已折叠）…\n${joined.slice(-tailKeep)}`;
+}
+
 /** CLI 是单轮调用：把最近历史折叠进 prompt；claude 有独立 system 参数，其余 CLI 把 system 也拼进去（并保护 macOS ARG_MAX 上限） */
 function buildPrompt(cli: CliName, user: string, system?: string, history?: ChatMessage[]): string {
   const parts: string[] = [];
-  const sys = system && cli === "cursor" && system.length > 14_000
-    ? `${system.slice(0, 6500)}\n…（中间快照已压缩以加快 CLI 响应）\n${system.slice(-6500)}`
-    : system && system.length > 60_000
-      ? `${system.slice(0, 28_000)}\n…（系统上下文中间段已裁剪以防超出命令行参数上限）\n${system.slice(-28_000)}`
-      : system;
+  const sys = system ? trimSystemPromptForCli(system, cli) : system;
   if (cli === "cursor") parts.push(`[Harness]\n${CURSOR_CHAT_PREAMBLE}`);
-  else if (cli === "agy") parts.push(`[Harness]\n${AGY_CHAT_PREAMBLE}`);
+  else if (cli === "agy" || cli === "codex" || cli === "gemini" || cli === "qwen" || cli === "opencode" || cli === "amp") {
+    parts.push(`[Harness]\n${AGY_CHAT_PREAMBLE}`);
+  }
   if (sys && cli !== "claude") parts.push(`[系统设定]\n${sys}`);
   const histN = cli === "cursor" ? 12 : 16;
   const rawHist = (history ?? []).slice(-histN);
@@ -463,10 +617,21 @@ function buildPrompt(cli: CliName, user: string, system?: string, history?: Chat
 /** 额度耗尽等：提示本机登录态与换号方式（软件不缓存 Cursor 账号） */
 export function formatCliError(cli: string, code: number | undefined, detail: string): string {
   const head = code == null ? `${cli} CLI 调用失败` : `${cli} CLI 调用失败(${code})`;
-  const tip = /usage limit|ActionRequiredError|Spend Limit|月度|额度/i.test(detail)
-    ? "\n本软件不存 Cursor 登录，每次现调本机 cursor-agent。IDE 换号 ≠ CLI 换号：终端执行 `cursor-agent logout` → `cursor-agent login`，再用 `cursor-agent status` 确认邮箱；或把 bot 模型切到 API（如 DeepSeek）。"
-    : "";
-  return `${head}: ${detail}${tip}`;
+  const tips: string[] = [];
+  if (/usage limit|ActionRequiredError|Spend Limit|月度|额度|quota|rate.?limit|429/i.test(detail)) {
+    if (cli === "cursor") {
+      tips.push("Cursor CLI 额度或登录提示：终端执行 `cursor-agent logout` → `cursor-agent login` 换号，或点击下方「切换模型 / CLI」改用其他已就绪引擎。");
+    } else {
+      tips.push(`当前 ${cli} CLI 触发额度或速率上限：可点击下方「切换模型 / CLI」切到其他已登录 CLI 或 Base URL API 模型继续工作。`);
+    }
+  } else if (/not logged in|未登录|login|unauthorized|authentication|401|403/i.test(detail)) {
+    const loginCmd =
+      cli === "cursor" ? "cursor-agent login" : cli === "claude" ? "claude login" : cli === "codex" ? "codex login" : `${cli} login`;
+    tips.push(`本机 ${cli} CLI 尚未登录或凭证已过期：请在系统终端运行 \`${loginCmd}\` 完成登录，或点击下方「切换模型 / CLI」。`);
+  } else if (/timeout|timed out|ETIMEDOUT|无新输出|fetch failed|ECONNRESET|network/i.test(detail)) {
+    tips.push("网络连接或响应超时：若开启了 Clash / Surge 等代理软件（尤其 TUN 模式），请检查节点连通性后点「原地干净重试」，或临时切换其他模型。");
+  }
+  return tips.length ? `${head}: ${detail}\n💡 ${tips.join(" ")}` : `${head}: ${detail}`;
 }
 
 /**
@@ -638,7 +803,7 @@ function runQuiet(
         for (const k of STRIP_CLI_ENV) delete env[k];
       }
       const isolatedCwd = cmd === CLI_BIN.cursor || cmd.endsWith(`/${CLI_BIN.cursor}`) || cmd === CLI_BIN.agy || cmd.endsWith(`/${CLI_BIN.agy}`);
-      proc = spawn(cmd, args, {
+      proc = spawn(cmd, sanitizeCliArgs(args), {
         stdio: ["ignore", "pipe", "pipe"],
         env,
         cwd: isolatedCwd ? cliWorkspaceDir() : undefined,

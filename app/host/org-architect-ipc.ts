@@ -23,6 +23,7 @@ import {
   type OrgVariantTier,
 } from "../../core/org-architect";
 import { probeCodingAgents } from "../../core/coding-agents";
+import { analyzeOrgHealth, type BotRuntimeTelemetry } from "../../core/org-optimizer";
 import type { BudgetGovernor } from "../../core/budget-governor";
 import type { ConsentCenter } from "../../core/consent-center";
 import type { EventPipelineManager } from "../../core/event-pipelines";
@@ -47,6 +48,7 @@ export interface OrgArchitectIpcDeps {
   pluginKernel?: PluginKernel;
   allMcpServers: () => McpServerConfig[];
   governor?: BudgetGovernor;
+  getTelemetry?: () => BotRuntimeTelemetry[];
   sendUi?: (channel: string, payload: unknown) => void;
 }
 
@@ -82,6 +84,7 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
     pluginKernel,
     allMcpServers,
     governor,
+    getTelemetry,
     sendUi,
   } = deps;
 
@@ -339,6 +342,8 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
         reasoning: b.reasoning,
         computer: b.computer,
         readOnlyBoundary: b.readOnlyBoundary,
+        roleKind: b.roleKind,
+        activationTags: b.activationTags,
         agentCli: b.agentCli,
         agentCwd: b.agentCwd,
         disabledSkills: b.disabledSkills,
@@ -522,6 +527,10 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
     };
   });
 
+  ipcMain.handle("orgArchitect:diagnose", () => {
+    return analyzeOrgHealth(store.listBots(), getTelemetry?.() ?? []);
+  });
+
   ipcMain.handle(
     "orgArchitect:generate",
     async (
@@ -532,6 +541,7 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
         preferredTier?: OrgVariantTier;
         strictIsolation?: boolean;
         providerId?: string;
+        allTiers?: boolean;
       },
     ): Promise<OrgArchitectResult> => {
       const scenario = String(scenarioInput || "").trim();
@@ -561,27 +571,47 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
           .map((b) => `${b.name}(${b.role}${b.section ? `,${b.section}` : ""}${b.isMaster ? ",主控" : ""})`)
           .join("；") || "暂无";
 
-      const systemPrompt = `你是 Harness OS 多智能体组织架构师。
+      const skillSummary =
+        (env.skills ?? [])
+          .slice(0, 14)
+          .map((s) => s.key)
+          .join(", ") || "无";
+      const allTiersMode = opts?.allTiers === true;
+      const tierRequirement = allTiersMode
+        ? `- 必须紧扣用户具体业务场景，给出 3 套差异化梯度方案：tier="lite"(2~3人精干铁三角，默认高产出推荐)、tier="balanced"(3~4人制衡)、tier="enterprise"(5~6人跨部门全编制)。`
+        : `- 【极速最优单方案模式】：只输出最适合本场景的 1 套最优活编制方案（variants 仅 1 项，速度提升 3 倍），优先复用【现有智能体】与【本机技能/MCP】，并一并产出首份可执行 initialContract 交付契约草案！`;
+
+      const systemPrompt = `你是 Harness OS v5 智能活组织架构师（100% 通用多智能体操作系统）。
 【硬性执行约束】
 - 严禁调用任何工具（不要读文件、不要执行命令、不要联网搜索、不要反问用户）！
-- 直接一次性输出严格合法的紧凑 JSON（不要任何前后解释文字），文字尽量精炼高密度（每条职责/红线 15~30 字以内），以最快速度输出完整方案。
-- 必须紧扣用户具体业务场景，给出 3 套差异化梯度方案：tier="lite"(2人精简)、tier="balanced"(3~4人推荐制衡)、tier="enterprise"(5~6人跨部门全编制)。
+- 直接一次性输出严格合法的紧凑 JSON（不要任何前后解释文字），文字精炼高密度（每条职责/红线 15~30 字以内），以最快速度输出完整方案。
+${tierRequirement}
+- 【意图自动推理（零配置智能）】：
+  1) 自动判断任务周期 executionHorizon："quick"（单次短交付）| "long_running"（大项目/多阶段/需 Autopilot Clean-Room 跨里程碑无人值守）| "recurring"（周期运营/巡检）；
+  2) 从本机已有 Skills / MCP 中为每个岗位自动挑选最匹配的 boundSkills / boundMcps（绝不编造不存在的技能名）；
+  3) 同时生成 initialContract（含 2~5 项可客观验收的 deliverables，带 dependsOn、rubric 质量红线与 ownedPaths），让用户「部署即一键开工」。
+- 【高产出反官僚铁律（全行业通用）】：
+  1) 禁止叠床架屋生成多个职能重叠的纯审阅/质检/红队岗：精干/标准方案只保留 1 个「独立质检与合规终审官」（roleKind="evaluator", readOnlyBoundary=true）；
+  2) 任何窄领域专岗必须设 roleKind="specialist" 并填写 activationTags（触发关键词数组），确保无关任务 0ms 自动跳过不空转；
+  3) 主控（roleKind="coordinator"）改为 ROI 结果导向（冻结交付契约 → 交主力一次成型 → 1 次独立终审翻绿），绝不写「严禁直接干小事/必须经过全部部门」；
+  4) 群聊默认 maxTurns=4（日常 0ms notify 广播，仅争议才限 1 轮讨论）。
 - 执行与独立审阅/合规/风控必须分权：
-  1) 独立审阅/合规/安全/法务/风控岗必须设 readOnlyBoundary=true、consentMode="ask"、computer="off"（物理禁止改写源码）；
-  2) 编码/测试/数据处理执行岗设 readOnlyBoundary=false、consentMode="auto"；
-  3) computer 字段仅代表宿主机桌面屏幕键鼠 GUI 操控，绝大多数岗位（包括普通代码研发岗）一律设 computer="off"（省 Token 防误触），仅明确需要点击操作 macOS 桌面图形软件的岗位才设 computer="host"。
+  1) 独立审阅/合规/安全/法务/风控岗设 roleKind="evaluator"、readOnlyBoundary=true、consentMode="ask"、computer="off"；
+  2) 核心生产/调研/运营/编码执行岗设 roleKind="producer"、readOnlyBoundary=false、consentMode="auto"；
+  3) computer 仅代表宿主机桌面键鼠 GUI，绝大多数岗位设 computer="off"。
 
 输出 JSON 结构：
 {
   "domainLabel": "场景领域短标题",
   "recommendedTier": "lite"|"balanced"|"enterprise",
-  "rationale": "1句核心拆分与边界理由",
+  "rationale": "1句核心拆分、复用与周期判断理由",
   "variants": [
     {
       "tier": "lite"|"balanced"|"enterprise",
       "title": "方案名",
-      "badge": "如 3部门 · 4成员",
+      "badge": "如 2部门 · 3成员 · 长程巡航",
       "summary": "1句适用场景与优势",
+      "executionHorizon": "quick"|"long_running"|"recurring",
       "departments": [{"name":"部门名","mission":"1句使命","boundaryNote":"1句权限边界"}],
       "members": [
         {
@@ -589,6 +619,10 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
           "role": "头衔",
           "persona": "简短风格词",
           "section": "所属部门名",
+          "roleKind": "coordinator"|"producer"|"evaluator"|"specialist",
+          "activationTags": ["仅窄专岗填触发关键词，否则空数组"],
+          "boundSkills": ["可选：从本机Skills挑最匹配的key"],
+          "boundMcps": ["可选：从本机MCP挑最匹配的id"],
           "isMaster": false,
           "chiefOfStaff": false,
           "managedSections": [],
@@ -607,19 +641,27 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
           }
         }
       ],
-      "groups": [{"name":"协同群名","goal":"群目标","memberNames":["成员1","成员2"],"maxTurns":6}],
+      "groups": [{"name":"协同群名","goal":"群目标","memberNames":["成员1","成员2"],"maxTurns":4}],
       "routines": [{"name":"可选例行名","botName":"成员名","cron":"0 9 * * 1-5","prompt":"简短巡检指令"}],
       "pipelines": [],
-      "recommendedPlugins": ["@harness/context-guard"]
+      "recommendedPlugins": ["@harness/context-guard"],
+      "initialContract": {
+        "title": "首份交付契约标题",
+        "goal": "1句可验收终极目标",
+        "domain": "general"|"research"|"content"|"commerce"|"audit"|"ops"|"coding",
+        "deliverables": [
+          {"id":"D1","title":"可验收交付项","kind":"artifact"|"research"|"code","dependsOn":[],"rubric":["客观验收标准1"],"ownedPaths":[]}
+        ]
+      }
     }
   ]
 }`;
 
       const userPrompt = [
-        `请直接输出纯 JSON（严禁调用任何工具），为以下场景定制 3 套多智能体部门与边界搭配方案：`,
+        `请直接输出纯 JSON（严禁调用任何工具），为以下场景定制${allTiersMode ? " 3 套" : " 1 套最优"}多智能体活组织与首份交付契约草案：`,
         `【场景描述】${scenario.slice(0, 1400)}`,
-        `【本机环境】CLI: ${cliSummary} | 插件: ${pluginSummary} | MCP: ${mcpSummary}`,
-        `【现有智能体】${existingBotSummary}`,
+        `【本机环境】CLI: ${cliSummary} | Skills: ${skillSummary} | 插件: ${pluginSummary} | MCP: ${mcpSummary}`,
+        `【现有智能体（优先复用）】${existingBotSummary}`,
         opts?.preferredCwd ? `【绑定目录】${opts.preferredCwd}` : "",
         opts?.strictIsolation ? `【严格隔离】全员默认 consentMode="ask"，非必要一律 computer="off"。` : "",
       ]
@@ -675,11 +717,11 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
         preserveUserChoices: true,
       });
 
-      const systemPrompt = `你是 Harness OS 多智能体组织架构师。
+      const systemPrompt = `你是 Harness OS v5 多智能体组织架构师。
 【硬性执行约束】
 - 严禁调用任何工具（不要读文件、不要执行命令、不要搜索、不要反问用户），直接一次性输出严格合法的紧凑 JSON！
-- 为保证毫秒/秒级响应并杜绝大型团队漏人，请优先输出【增量变更补丁 patch】（只写本次新增、修改或停用的部门/岗位/群聊/例行/流水线，未改动的现役成员无需重复输出，引擎会自动无损合并）！
-- 物理边界原则：独立审阅/风控/法务/合规岗设 readOnlyBoundary=true、consentMode="ask"、computer="off"；执行研发岗设 readOnlyBoundary=false；computer 仅用于桌面屏幕键鼠操控（普通岗位保持 "off"）。
+- 优先输出【增量变更补丁 patch】（只写本次新增、修改或停用的部门/岗位/群聊/例行/流水线，引擎会自动无损合并）！
+- 必须完整保留并按需优化 roleKind（coordinator|producer|evaluator|specialist）与 activationTags（窄专岗唤醒词）；独立审阅/风控/法务/合规岗设 roleKind="evaluator"、readOnlyBoundary=true、consentMode="ask"、computer="off"；群聊默认 maxTurns=4。
 
 输出 JSON 结构（推荐使用 patch 增量模式）：
 {
@@ -698,6 +740,8 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
         "role": "头衔",
         "persona": "风格词",
         "section": "所属部门名",
+        "roleKind": "coordinator"|"producer"|"evaluator"|"specialist",
+        "activationTags": ["窄专岗触发词，否则省略"],
         "isMaster": false,
         "chiefOfStaff": false,
         "managedSections": [],
@@ -742,6 +786,8 @@ export function registerOrgArchitectIpc(deps: OrgArchitectIpcDeps) {
           enabled: m.enabled,
           role: m.role,
           section: m.section,
+          roleKind: m.roleKind,
+          activationTags: m.activationTags?.length ? m.activationTags : undefined,
           isMaster: m.isMaster || undefined,
           chiefOfStaff: m.chiefOfStaff || undefined,
           managedSections: m.managedSections?.length ? m.managedSections : undefined,

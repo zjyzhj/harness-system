@@ -3,7 +3,7 @@
  * 遵循 Calm by Default：克制低音量、短包络、可全局一键静音。
  */
 
-export type SoundKind = "tick" | "dispatch" | "chime" | "approve" | "alert";
+export type SoundKind = "tick" | "dispatch" | "chime" | "approve" | "alert" | "holoOpen" | "pinchLock" | "bargeIn";
 
 let audioCtx: AudioContext | null = null;
 
@@ -111,5 +111,52 @@ export function playSound(kind: SoundKind, enabled = true): void {
     osc.connect(master);
     osc.start(now);
     osc.stop(now + 0.24);
+    return;
+  }
+
+  if (kind === "holoOpen") {
+    const freqs = [440, 659.25, 880];
+    freqs.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = "sine";
+      const t0 = now + idx * 0.032;
+      osc.frequency.setValueAtTime(f, t0);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(0.022, t0 + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.19);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t0);
+      osc.stop(t0 + 0.21);
+    });
+    return;
+  }
+
+  if (kind === "pinchLock") {
+    const osc = ctx.createOscillator();
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(920, now);
+    osc.frequency.exponentialRampToValueAtTime(1240, now + 0.045);
+    master.gain.setValueAtTime(0.0001, now);
+    master.gain.linearRampToValueAtTime(0.024, now + 0.006);
+    master.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
+    osc.connect(master);
+    osc.start(now);
+    osc.stop(now + 0.065);
+    return;
+  }
+
+  if (kind === "bargeIn") {
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(620, now);
+    osc.frequency.exponentialRampToValueAtTime(280, now + 0.09);
+    master.gain.setValueAtTime(0.0001, now);
+    master.gain.linearRampToValueAtTime(0.028, now + 0.008);
+    master.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
+    osc.connect(master);
+    osc.start(now);
+    osc.stop(now + 0.12);
   }
 }

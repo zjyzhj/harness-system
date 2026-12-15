@@ -750,4 +750,40 @@ export class PluginMarketplace {
       sizeBytes: buf.byteLength,
     };
   }
+
+  /**
+   * 启动时幂等平滑同步内置官方插件：
+   * 仅对 source==="official" 且磁盘源码未被用户手工修改过、且内置版本/摘要已升级的插件原地刷新，
+   * 绝不覆盖用户二开或手动改过的代码，并严格保留原启用/停用状态与本地配置/存储。
+   */
+  async syncOfficialBuiltins(): Promise<string[]> {
+    const updated: string[] = [];
+    const byId = new Map(OFFICIAL_PLUGIN_BUNDLES.map((b) => [b.manifest.id, b]));
+    for (const installed of this.opts.kernel.list()) {
+      if (installed.source !== "official") continue;
+      const bundle = byId.get(installed.id);
+      if (!bundle) continue;
+      if (installed.sha256 === bundle.entry.sha256 && installed.manifest.version === bundle.manifest.version) {
+        continue;
+      }
+      // 仅当磁盘源码仍与上次官方安装摘要一致时自动平滑升级，避免覆盖用户手工改动
+      try {
+        if (installed.sha256) {
+          const diskFiles = this.opts.kernel.readPluginFiles(installed.id);
+          if (computeFilesSha256(diskFiles) !== installed.sha256) continue;
+        }
+      } catch {
+        continue;
+      }
+      const wasEnabled = installed.enabled;
+      const res = await this.install(bundle.manifest.id, { approvePermissions: true }).catch(() => ({ ok: false }));
+      if (res.ok) {
+        if (!wasEnabled) {
+          await this.opts.kernel.setEnabled(installed.id, false).catch(() => {});
+        }
+        updated.push(installed.id);
+      }
+    }
+    return updated;
+  }
 }

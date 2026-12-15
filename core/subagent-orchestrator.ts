@@ -10,14 +10,14 @@
  *      在同仓多任务并行（subagent.parallel）时自动创建独立 Git Worktree 分支并发施工，并附带真实 Git Diff 核验报告。
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { Bot, Provider } from "./types";
 import type { CompletionResult, WireTurn } from "./adapters/openai-compat";
 import { supportsNativeTools } from "./adapters/openai-compat";
 import { isStrictReadOnlyBot } from "./bot-permission-profile";
-import { createWorktree, isGitRepo } from "./git-worktree";
+import { createWorktree, isGitRepo, mergeWorktreeBranch, removeWorktree } from "./git-worktree";
 import { summarizeRepoChanges } from "./repo-summary";
 import type { SmartRouter } from "./smart-router";
 import type { ProviderCenter } from "./provider-center";
@@ -35,9 +35,13 @@ export interface SubagentTaskSpec {
   cli?: string;
   /** cli_worker 是否在独立 Git Worktree 分支中隔离施工（同仓并行时自动开启） */
   isolateWorktree?: boolean;
+  /** cli_worker 隔离分支完工后是否自动无冲突合入主工程并回收临时目录（默认 true；有冲突时自动保留分支不污染主仓） */
+  autoMerge?: boolean;
   /** verify 模式可选自定义验收命令（不传则按工程类型自动推导 typecheck/test/build） */
   command?: string;
 }
+
+export type WorktreeMergeStatus = "merged" | "no_changes" | "conflict" | "retained";
 
 export interface SubagentTaskResult {
   id: string;
@@ -46,8 +50,11 @@ export interface SubagentTaskResult {
   ok: boolean;
   engineUsed: string;
   cwd?: string;
+  baseRepo?: string;
   worktreePath?: string;
   worktreeBranch?: string;
+  mergeStatus?: WorktreeMergeStatus;
+  mergeNote?: string;
   durationMs: number;
   summary: string;
   repoChanges?: string;
@@ -72,8 +79,15 @@ export interface SubagentOrchestratorDeps {
   getAirGapMode: () => boolean;
   getSmartTierEnabled: () => boolean;
   getMaxParallel: () => number;
+  getTierPins?: () => {
+    fastProviderId?: string;
+    codingProviderId?: string;
+    oracleProviderId?: string;
+  };
   getWorktreeBaseDir: () => string;
   resolveDefaultCwd: (bot: Bot, explicitCwd?: string) => string;
+  /** 当源仓库已获目录信任或 Bot 处于受信任模式时，让新建的隔离 Worktree 自动继承免弹窗信任 */
+  inheritWorktreeTrust?: (bot: Bot, baseRepo: string, worktreePath: string) => void;
   /** 复用父运行时只读工具执行器（带完整路径权限、DLP 与审计） */
   runReadOnlyTool: (
     bot: Bot,
@@ -116,6 +130,64 @@ export function inferVerifyCommand(cwd: string): string | null {
   return null;
 }
 
+/** 零成本（<3ms）提取目标仓库顶层+二级目录骨架与技术栈特征，让 Explore/Oracle 分身第 0 轮即看清工程全局 */
+export function buildRepoSkeletonSnapshot(cwd: string): string {
+  if (!cwd || !existsSync(cwd)) return "";
+  const SKIP = new Set([
+    ".git", "node_modules", "dist", "build", ".next", ".nuxt", ".turbo",
+    "DerivedData", "Pods", "target", "__pycache__", ".venv", "venv", "coverage", ".cache",
+  ]);
+  try {
+    const topEntries = readdirSync(cwd, { withFileTypes: true })
+      .filter((e) => !SKIP.has(e.name) && !e.name.startsWith(".DS_Store"))
+      .slice(0, 36);
+    const treeLines: string[] = [];
+    for (const ent of topEntries) {
+      if (ent.isDirectory()) {
+        let subNames: string[] = [];
+        try {
+          subNames = readdirSync(join(cwd, ent.name))
+            .filter((n) => !SKIP.has(n) && !n.startsWith("."))
+            .slice(0, 10);
+        } catch {
+          /* ignore */
+        }
+        treeLines.push(`- ${ent.name}/${subNames.length ? ` (${subNames.join(", ")})` : ""}`);
+      } else {
+        treeLines.push(`- ${ent.name}`);
+      }
+    }
+    const stackHints: string[] = [];
+    const pkgPath = join(cwd, "package.json");
+    if (existsSync(pkgPath) && statSync(pkgPath).size < 64_000) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: string; scripts?: Record<string, string> };
+        const scripts = Object.keys(pkg.scripts ?? {}).slice(0, 8);
+        stackHints.push(`Node/TS 工程${pkg.name ? ` (${pkg.name})` : ""}${scripts.length ? ` · scripts: ${scripts.join(", ")}` : ""}`);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (existsSync(join(cwd, "Package.swift"))) stackHints.push("Swift Package 工程 (Package.swift)");
+    if (topEntries.some((e) => e.name.endsWith(".xcodeproj") || e.name.endsWith(".xcworkspace"))) {
+      stackHints.push("Apple Xcode iOS/macOS 工程");
+    }
+    if (existsSync(join(cwd, "Cargo.toml"))) stackHints.push("Rust Cargo 工程");
+    if (existsSync(join(cwd, "go.mod"))) stackHints.push("Go Module 工程");
+    if (existsSync(join(cwd, "pyproject.toml"))) stackHints.push("Python 工程 (pyproject.toml)");
+
+    return [
+      `【工程骨架地图（预扫描 · ${cwd}）】`,
+      stackHints.length ? `技术栈特征：${stackHints.join(" | ")}` : "",
+      treeLines.join("\n"),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  } catch {
+    return "";
+  }
+}
+
 export class SubagentOrchestrator {
   constructor(private deps: SubagentOrchestratorDeps) {}
 
@@ -125,6 +197,7 @@ export class SubagentOrchestrator {
     spec: SubagentTaskSpec,
     turn: TurnCtx,
     slotIndex = 0,
+    internalOpts?: { deferAutoMerge?: boolean },
   ): Promise<SubagentTaskResult> {
     const t0 = Date.now();
     const id = spec.id?.trim() || `sub-${Date.now().toString(36)}-${slotIndex + 1}`;
@@ -160,7 +233,11 @@ export class SubagentOrchestrator {
     }
 
     if (mode === "cli_worker") {
-      return this.runCliWorker(parentBot, { ...spec, id, title, mode, task }, turn, t0, slotIndex);
+      const workerRes = await this.runCliWorker(parentBot, { ...spec, id, title, mode, task }, turn, t0, slotIndex);
+      if (!internalOpts?.deferAutoMerge && workerRes.worktreePath && workerRes.worktreeBranch && workerRes.baseRepo) {
+        return this.reconcileWorktreeResult(workerRes, spec.autoMerge !== false, turn);
+      }
+      return workerRes;
     }
 
     if (mode === "verify") {
@@ -223,20 +300,35 @@ export class SubagentOrchestrator {
           summary: "（已取消）",
         } satisfies SubagentTaskResult;
       }
-      const res = await this.spawnOne(parentBot, spec, {
-        ...turn,
-        onToolProgress: (subNote) => {
-          turn.onToolProgress?.(
-            `⚡ 分身 [${idx + 1}/${prepared.length} · ${spec.title || spec.mode}]：${subNote.slice(0, 160)}`,
-          );
+      const res = await this.spawnOne(
+        parentBot,
+        spec,
+        {
+          ...turn,
+          onToolProgress: (subNote) => {
+            turn.onToolProgress?.(
+              `⚡ 分身 [${idx + 1}/${prepared.length} · ${spec.title || spec.mode}]：${subNote.slice(0, 160)}`,
+            );
+          },
         },
-      }, idx);
+        idx,
+        { deferAutoMerge: true },
+      );
       finishedCount += 1;
       turn.onToolProgress?.(
         `✅ 并行分身进度 ${finishedCount}/${prepared.length}：[${res.mode}] ${res.title} (${(res.durationMs / 1000).toFixed(1)}s)`,
       );
       return res;
     });
+
+    // 所有并行分身执行完毕后，按序把隔离 Git Worktree 分支安全合流回用户主仓库（无冲突自动合入并清理临时目录，有冲突安全保留分支不脏主仓）
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i]!;
+      const spec = prepared[i]!;
+      if (r.worktreePath && r.worktreeBranch && r.baseRepo) {
+        results[i] = await this.reconcileWorktreeResult(r, spec.autoMerge !== false, turn);
+      }
+    }
 
     const okCount = results.filter((r) => r.ok).length;
     const formatted = this.formatBatchReport(results, okCount);
@@ -256,8 +348,10 @@ export class SubagentOrchestrator {
   ): Promise<SubagentTaskResult> {
     const tier = spec.mode === "oracle" ? "oracle" : "fast";
     const candidates = this.deps.providers.list();
+    const pins = this.deps.getTierPins?.();
     const routed = this.deps.smartRouter.routeModelForTier(tier, candidates, {
       preferredId: tier === "oracle" ? undefined : parentBot.providerId || undefined,
+      pinnedTierProviderId: tier === "oracle" ? pins?.oracleProviderId : pins?.fastProviderId,
       airGapMode: this.deps.getAirGapMode(),
       enableSmartTierRouting: this.deps.getSmartTierEnabled(),
     });
@@ -309,7 +403,14 @@ export class SubagentOrchestrator {
 
     const tail: WireTurn[] = [];
     const exchange: Array<{ role: "user" | "assistant"; content: string }> = [];
-    const initialUser = `【分身任务】${spec.task}${cwd ? `\n【默认检索路径】${cwd}` : ""}`;
+    const skeleton = cwd ? buildRepoSkeletonSnapshot(cwd) : "";
+    const initialUser = [
+      `【分身任务】${spec.task}`,
+      cwd ? `【默认检索路径】${cwd}` : "",
+      skeleton,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     let finalReply = "";
 
     try {
@@ -387,10 +488,12 @@ export class SubagentOrchestrator {
                 output: `❌ 只读分身（${spec.mode}）禁止调用非只读工具 ${c.tool}，仅允许使用 ${Array.from(READONLY_SUBAGENT_TOOLS).join(", ")}`,
               };
             }
-            const injectedArgs =
+            const baseInjected =
               cwd && (c.tool === "fs.glob" || c.tool === "fs.search" || c.tool === "fs.list") && !c.args.path
                 ? { ...c.args, path: cwd }
                 : c.args;
+            const injectedArgs =
+              cwd && c.tool.startsWith("fs.") ? { ...baseInjected, extraRoots: [cwd] } : baseInjected;
             const out = await this.deps.runReadOnlyTool(parentBot, c.tool, injectedArgs, turn);
             return { call: c, output: out.output.slice(0, 4500) };
           }),
@@ -493,6 +596,7 @@ export class SubagentOrchestrator {
         targetCwd = wt.worktreePath;
         worktreePath = wt.worktreePath;
         worktreeBranch = wt.branch;
+        this.deps.inheritWorktreeTrust?.(parentBot, baseCwd, wt.worktreePath);
         turn.onToolProgress?.(`🌿 已创建独立 Git Worktree 隔离分支 ${wt.branch} → ${wt.worktreePath}`);
       }
     }
@@ -518,11 +622,70 @@ export class SubagentOrchestrator {
       ok: job.ok,
       engineUsed: job.cliUsed ? `cli:${job.cliUsed}` : "cli:auto",
       cwd: job.cwd ?? targetCwd,
+      baseRepo: baseCwd,
       ...(worktreePath ? { worktreePath } : {}),
       ...(worktreeBranch ? { worktreeBranch } : {}),
       ...(repoChanges ? { repoChanges } : {}),
       durationMs: Date.now() - t0,
       summary: job.output.slice(0, 3600),
+    };
+  }
+
+  /** 将隔离 Worktree 中的改动自动安全合流回用户主仓库（无冲突自动合入+清理目录；有冲突安全中止保留分支供一键处理） */
+  private async reconcileWorktreeResult(
+    res: SubagentTaskResult,
+    autoMerge: boolean,
+    turn: TurnCtx,
+  ): Promise<SubagentTaskResult> {
+    if (!res.worktreePath || !res.worktreeBranch || !res.baseRepo) return res;
+    if (!res.ok) {
+      // 执行失败时若隔离目录无任何实质文件修改则自动清理垃圾工作树，有半成品修改则保留供排查
+      const hasChanges = Boolean(res.repoChanges && !res.repoChanges.includes("没有新的文件改动"));
+      if (!hasChanges) {
+        await removeWorktree(res.baseRepo, res.worktreePath, { deleteBranch: true, branch: res.worktreeBranch }).catch(() => null);
+        return { ...res, worktreePath: undefined, worktreeBranch: undefined };
+      }
+      return {
+        ...res,
+        mergeStatus: "retained",
+        mergeNote: `分身执行未完全成功，已保留隔离分支 ${res.worktreeBranch} 供检查`,
+      };
+    }
+
+    if (!autoMerge) {
+      return {
+        ...res,
+        mergeStatus: "retained",
+        mergeNote: `已按 autoMerge=false 保留独立分支 ${res.worktreeBranch} 待确认合入`,
+      };
+    }
+
+    turn.onToolProgress?.(`🔀 正在将隔离分支 ${res.worktreeBranch} 安全合入主工程 ${res.baseRepo}…`);
+    const merged = await mergeWorktreeBranch(res.baseRepo, res.worktreePath, res.worktreeBranch, {
+      commitMessage: `feat(subagent): ${res.title}`,
+      cleanup: true,
+      autoStashMain: true,
+    }).catch((e) => ({
+      ok: false,
+      commits: 0,
+      conflict: false,
+      summary: undefined,
+      error: e instanceof Error ? e.message : String(e),
+    }));
+
+    if (merged.ok) {
+      const status: WorktreeMergeStatus = (merged.commits ?? 0) > 0 ? "merged" : "no_changes";
+      return {
+        ...res,
+        mergeStatus: status,
+        mergeNote: merged.summary || `已将 ${res.worktreeBranch} 无冲突合入主工程并回收隔离目录`,
+      };
+    }
+
+    return {
+      ...res,
+      mergeStatus: "conflict",
+      mergeNote: merged.error || `分支 ${res.worktreeBranch} 与主工程存在冲突，已安全中止合并并保留隔离目录`,
     };
   }
 
@@ -580,6 +743,7 @@ export class SubagentOrchestrator {
 
     // 日志冗长或报错时，用极速路由模型在独立上下文压缩提炼精确报错定位，绝不把数千行堆栈灌入主会话
     const routed = this.deps.smartRouter.routeModelForTier("fast", this.deps.providers.list(), {
+      pinnedTierProviderId: this.deps.getTierPins?.()?.fastProviderId,
       airGapMode: this.deps.getAirGapMode(),
       enableSmartTierRouting: this.deps.getSmartTierEnabled(),
     });
@@ -631,15 +795,33 @@ export class SubagentOrchestrator {
         : res.mode === "oracle"
         ? "🧠 Oracle 会诊分身"
         : "🔍 Explore 探路分身";
+    const wtState =
+      res.mergeStatus === "merged"
+        ? `🔀 已合入主工程并清理 (${res.worktreeBranch})`
+        : res.mergeStatus === "no_changes"
+        ? `无新增提交·已清理隔离目录`
+        : res.mergeStatus === "conflict"
+        ? `⚠️ 合并冲突待处理: ${res.worktreeBranch}`
+        : res.worktreeBranch
+        ? `隔离分支: ${res.worktreeBranch} (${res.worktreePath})`
+        : res.cwd
+        ? `目录: ${res.cwd}`
+        : "";
     const meta = [
       `${modeLabel}「${res.title}」`,
       `引擎: ${res.engineUsed}`,
       `耗时: ${(res.durationMs / 1000).toFixed(1)}s`,
-      res.worktreeBranch ? `隔离分支: ${res.worktreeBranch} (${res.worktreePath})` : res.cwd ? `目录: ${res.cwd}` : "",
+      wtState,
     ]
       .filter(Boolean)
       .join(" · ");
-    return `【${meta}】\n${res.summary}${res.repoChanges && !res.summary.includes("【仓库改动】") ? `\n\n${res.repoChanges}` : ""}`;
+    const mergeBanner =
+      res.mergeStatus === "merged"
+        ? `\n✅ 【Worktree 自动合流】${res.mergeNote}`
+        : res.mergeStatus === "conflict" || res.mergeStatus === "retained"
+        ? `\n⚠️ 【待处理隔离分支 repo="${res.baseRepo || ""}" path="${res.worktreePath || ""}" branch="${res.worktreeBranch || ""}"】\n${res.mergeNote || ""}`
+        : "";
+    return `【${meta}】${mergeBanner}\n${res.summary}${res.repoChanges && !res.summary.includes("【仓库改动】") ? `\n\n${res.repoChanges}` : ""}`;
   }
 
   private formatBatchReport(results: SubagentTaskResult[], okCount: number): string {

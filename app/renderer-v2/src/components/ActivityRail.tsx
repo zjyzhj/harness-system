@@ -15,6 +15,7 @@ import {
   Keyboard,
   Focus,
   Cat,
+  Aperture,
 } from "lucide-react";
 import { useAppStore, type SpaceId, type ThemeMode } from "../store/appStore";
 import { playSound } from "../lib/soundscape";
@@ -24,6 +25,7 @@ const NAV_ITEMS: Array<{ id: SpaceId; label: string; shortcut: string; Icon: Rea
   { id: "inbox", label: "收件箱", shortcut: "⌘I", Icon: Inbox },
   { id: "board", label: "任务板", shortcut: "⌘B", Icon: KanbanSquare },
   { id: "chat", label: "对话", shortcut: "⌘1", Icon: MessageSquare },
+  { id: "realm", label: "灵境", shortcut: "⌘5", Icon: Aperture },
   { id: "automation", label: "自动化", shortcut: "⌘2", Icon: Zap },
   { id: "assets", label: "资产", shortcut: "⌘3", Icon: FolderKanban },
   { id: "capabilities", label: "能力", shortcut: "⌘4", Icon: Blocks },
@@ -45,6 +47,9 @@ export function ActivityRail() {
     (s) => s.consents.length + s.inbox.needs.filter((n: any) => n?.kind !== "consent").length,
   );
   const reviewIssuesCount = useAppStore((s) => s.issues.filter((i) => i.status === "in_review").length);
+  const chatUnreadCount = useAppStore((s) =>
+    Object.values(s.unreadSessions).reduce((sum, entry) => sum + (entry?.count ?? 0), 0),
+  );
   const hubSection = useAppStore((s) => s.hubSection);
   const activePetsCount = useAppStore((s) => s.bots.filter((b) => b.petEnabled).length);
 
@@ -64,13 +69,26 @@ export function ActivityRail() {
         {NAV_ITEMS.map(({ id, label, shortcut, Icon }) => {
           const active = space === id;
           const badge =
-            id === "inbox" ? needsCount + reviewIssuesCount : id === "board" ? reviewIssuesCount : 0;
+            id === "chat"
+              ? !active
+                ? chatUnreadCount
+                : 0
+              : id === "inbox"
+                ? needsCount + reviewIssuesCount
+                : id === "board"
+                  ? reviewIssuesCount
+                  : 0;
+          const isUnreadBadge = id === "chat";
           return (
             <button
               key={id}
               type="button"
               onClick={() => setSpace(id)}
-              title={`${label}（${shortcut}）`}
+              title={
+                isUnreadBadge && badge > 0
+                  ? `${label}（${shortcut} · ${badge} 条未读新消息）`
+                  : `${label}（${shortcut}）`
+              }
               aria-label={label}
               aria-pressed={active}
               className={`relative flex h-12 w-12 cursor-pointer flex-col items-center justify-center rounded-xl transition-all duration-200 ${
@@ -85,8 +103,12 @@ export function ActivityRail() {
               <Icon className={`h-[18px] w-[18px] ${active ? "text-[var(--holo-cyan)] drop-shadow-[0_0_8px_var(--accent-glow)]" : ""}`} />
               <span className="mt-1 text-[10px] font-medium leading-none">{label}</span>
               {badge > 0 && (
-                <span className="absolute right-1.5 top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 font-mono text-[9px] font-bold text-black">
-                  {badge > 9 ? "9+" : badge}
+                <span
+                  className={`absolute right-1.5 top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-[9px] font-bold ${
+                    isUnreadBadge ? "bg-rose-500 text-white" : "bg-amber-500 text-black"
+                  }`}
+                >
+                  {badge > 99 ? "99+" : badge > 9 && !isUnreadBadge ? "9+" : badge}
                 </span>
               )}
             </button>

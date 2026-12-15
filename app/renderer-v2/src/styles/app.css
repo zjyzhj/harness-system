@@ -314,6 +314,14 @@ html[data-density="comfortable"] {
   background-clip: content-box;
 }
 
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* 统一微动效系统（150–220ms） */
 @keyframes fade-slide-up {
   from {
@@ -896,4 +904,64 @@ html[data-density="comfortable"] {
   margin: 0.9rem 0;
   border: 0;
   border-top: 1px solid var(--border-subtle);
+}
+
+
+/* ---- 灵境 2.0 · J.A.R.V.I.S. 全息空间玻璃与人因智能展平 ---- */
+.realm-glass {
+  background: rgba(10, 16, 28, 0.84);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  border: 1px solid rgba(148, 197, 255, 0.22);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.14) inset,
+    0 20px 48px -12px rgba(0, 0, 0, 0.72),
+    0 0 24px -8px rgba(56, 189, 248, 0.18);
+  transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.realm-glass:hover,
+.realm-glass:focus-within {
+  border-color: rgba(125, 211, 252, 0.44);
+}
+
+.realm-capsule {
+  background: rgba(9, 14, 24, 0.86);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  border: 1px solid rgba(148, 197, 255, 0.2);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.12) inset,
+    0 16px 40px -8px rgba(0, 0, 0, 0.75);
+}
+
+.realm-wing-left {
+  transform: rotateY(3.5deg);
+}
+
+.realm-wing-right {
+  transform: rotateY(-3.5deg);
+}
+
+.realm-wing-left:hover,
+.realm-wing-right:hover,
+.realm-wing-right:focus-within,
+.realm-wing-flat {
+  transform: rotateY(0deg) translateZ(0) !important;
+}
+
+@keyframes realm-barge-pulse {
+  0% { opacity: 0.65; }
+  100% { opacity: 0; }
+}
+
+.realm-barge-flash {
+  animation: realm-barge-pulse 450ms ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .realm-wing-left,
+  .realm-wing-right {
+    transform: none !important;
+  }
 }

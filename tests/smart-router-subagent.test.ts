@@ -374,6 +374,42 @@ describe("SubagentOrchestrator & SessionTodoLedger（瞬态分身上下文隔离
       const reloadedLedger = new SessionTodoLedger(home);
       expect(reloadedLedger.get("sess-todo")?.steps.length).toBe(3);
 
+      // 传入别名键（todos）+ 状态别名（completed/running）能容错归一化，且空/畸形调用绝不清空已有账本
+      const aliasOut = await (rt as any).executeTool(
+        engineer,
+        {
+          callId: "todo-alias",
+          tool: "todo.write",
+          args: {
+            todos: JSON.stringify([
+              { text: "建仓", status: "completed" },
+              { task: "编码", status: "running" },
+            ]),
+          },
+        },
+        "",
+        0,
+        "sess-todo",
+      );
+      expect(aliasOut.output).toContain("完成 1/2");
+      expect(reloadedLedger.get("sess-todo")?.steps.length).toBe(3); // 旧实例未 reload
+      const reloadedAfterAlias = new SessionTodoLedger(home);
+      expect(reloadedAfterAlias.get("sess-todo")?.steps.map((s) => `${s.title}:${s.status}`)).toEqual([
+        "建仓:done",
+        "编码:in_progress",
+      ]);
+
+      const badWriteOut = await (rt as any).executeTool(
+        engineer,
+        { callId: "todo-bad", tool: "todo.write", args: {} },
+        "",
+        0,
+        "sess-todo",
+      );
+      expect(badWriteOut.output).toContain("❌");
+      const reloadedAfterBad = new SessionTodoLedger(home);
+      expect(reloadedAfterBad.get("sess-todo")?.steps.length).toBe(2);
+
       // 全部核销为 done 后，volatileContext 自动静默不浪费上下文 Token
       await (rt as any).executeTool(
         engineer,

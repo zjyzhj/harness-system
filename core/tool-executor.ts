@@ -167,6 +167,15 @@ export class ToolExecutor {
         Array.isArray(args.writeRoots) ? args.writeRoots.map(String).filter(Boolean) : [],
         !!(args.replaceAll ?? args.replace_all),
         snapCtx,
+        Array.isArray(args.edits)
+          ? (args.edits as Array<Record<string, unknown>>)
+              .filter((e) => e && typeof e === "object")
+              .map((e) => ({
+                old: String(e.old ?? e.old_string ?? e.target ?? ""),
+                new: String(e.new ?? e.new_string ?? e.replacement ?? ""),
+                replaceAll: Boolean(e.replaceAll ?? e.replace_all),
+              }))
+          : undefined,
       );
       case "fs.list": return this.fsList(String(args.path ?? "."), extraRoots, {
         botId: String(args.botId ?? "user"),
@@ -290,7 +299,17 @@ export class ToolExecutor {
     const { abs: normAbs, real: abs } = this.resolveFsPath(p);
     await this.assertSensitiveRead(normAbs, abs, "fs.read", opts);
     if (!existsSync(abs)) throw new Error(`文件不存在: ${abs}`);
-    const data = readFileSync(abs, "utf8");
+    const rawBuf = readFileSync(abs);
+    // 二进制文件保护：防止把 PNG / Mach-O / SQLite 的 NUL 字节读进对话上下文炸崩外部 CLI spawn
+    const probeLen = Math.min(rawBuf.length, 4096);
+    let nulCount = 0;
+    for (let i = 0; i < probeLen; i++) {
+      if (rawBuf[i] === 0) nulCount++;
+    }
+    if (nulCount > 0) {
+      return `（二进制文件，大小 ${rawBuf.length} 字节，不可用 fs.read 文本读取：${abs}）`;
+    }
+    const data = rawBuf.toString("utf8").replace(/\0/g, "");
     const hasLineRange = Number.isFinite(opts?.startLine) || Number.isFinite(opts?.endLine) || opts?.lineNumbers;
     if (hasLineRange) {
       const lines = data.split(/\r?\n/);
@@ -333,7 +352,102 @@ export class ToolExecutor {
     return `已写入 ${abs}（${content.length} 字符）`;
   }
 
-  /** 局部替换或整文件覆盖；默认要求 old 唯一匹配防误改，replaceAll=true 时替换全部 */
+  /**
+   * 单段替换：先精确匹配，失败时按行尾空白/缩进容错唯一匹配（避免因空格/CRLF 漂移导致原生编辑失败）。
+   */
+  private applySingleEdit(
+    cur: string,
+    oldStr: string,
+    newStr: string,
+    replaceAll: boolean,
+  ): { next: string; count: number; fuzzy: boolean } {
+    if (!oldStr) throw new Error("fs.edit 的 old 不能为空");
+    if (cur.includes(oldStr)) {
+      const parts = cur.split(oldStr);
+      const count = parts.length - 1;
+      if (count > 1 && !replaceAll) {
+        const hitLines: number[] = [];
+        let pos = 0;
+        for (let i = 0; i < count && hitLines.length < 8; i++) {
+          pos = cur.indexOf(oldStr, pos);
+          if (pos < 0) break;
+          hitLines.push(cur.slice(0, pos).split(/\r?\n/).length);
+          pos += oldStr.length;
+        }
+        throw new Error(`找到 ${count} 处相同片段（第 ${hitLines.join("、")} 行）。请补充前后上下文使匹配唯一，或显式传 replaceAll: true`);
+      }
+      return { next: parts.join(newStr), count, fuzzy: false };
+    }
+
+    // 空白/换行容错匹配（先按行尾 trimEnd，再按整行 trim；单行片段要求去空白后长度 >= 8 防止误替换）
+    const eol = cur.includes("\r\n") ? "\r\n" : "\n";
+    const fileLines = cur.split(/\r?\n/);
+    const oldLines = oldStr.replace(/\r\n/g, "\n").split("\n");
+    const newLines = newStr.replace(/\r\n/g, "\n").split("\n");
+    const nonEmptyOld = oldLines.some((l) => l.trim().length > 0);
+    if (!nonEmptyOld || oldLines.length > fileLines.length) {
+      throw new Error(`找不到要替换的原文片段（${Math.min(oldStr.length, 80)} 字）`);
+    }
+
+    const findMatches = (mode: "trimEnd" | "trim"): number[] => {
+      if (mode === "trim" && oldLines.length === 1 && oldLines[0]!.trim().length < 8) return [];
+      const norm = (s: string) => (mode === "trimEnd" ? s.trimEnd() : s.trim());
+      const targetNorm = oldLines.map(norm);
+      const hits: number[] = [];
+      for (let i = 0; i <= fileLines.length - oldLines.length; i++) {
+        let ok = true;
+        for (let j = 0; j < oldLines.length; j++) {
+          if (norm(fileLines[i + j]!) !== targetNorm[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) hits.push(i);
+      }
+      return hits;
+    };
+
+    let mode: "trimEnd" | "trim" = "trimEnd";
+    let hits = findMatches("trimEnd");
+    if (hits.length === 0) {
+      mode = "trim";
+      hits = findMatches("trim");
+    }
+    if (hits.length === 0) {
+      throw new Error(`找不到要替换的原文片段（${Math.min(oldStr.length, 80)} 字）`);
+    }
+    if (hits.length > 1 && !replaceAll) {
+      const lineNums = hits.slice(0, 8).map((idx) => idx + 1);
+      throw new Error(`空白容错匹配到 ${hits.length} 处相似片段（第 ${lineNums.join("、")} 行）。请补充前后上下文使匹配唯一，或显式传 replaceAll: true`);
+    }
+
+    const applyAt = (lines: string[], startIdx: number): string[] => {
+      let rep = newLines;
+      if (mode === "trim") {
+        // 保持目标文件首行缩进基准，避免模糊匹配后缩进错位
+        const fileIndent = (lines[startIdx]?.match(/^[ \t]*/) ?? [""])[0]!;
+        const oldIndent = (oldLines[0]?.match(/^[ \t]*/) ?? [""])[0]!;
+        if (fileIndent !== oldIndent) {
+          rep = newLines.map((ln) => {
+            if (!ln.trim()) return ln;
+            if (oldIndent && ln.startsWith(oldIndent)) return fileIndent + ln.slice(oldIndent.length);
+            return fileIndent + ln.trimStart();
+          });
+        }
+      }
+      return [...lines.slice(0, startIdx), ...rep, ...lines.slice(startIdx + oldLines.length)];
+    };
+
+    let updated = fileLines;
+    // 倒序替换保证索引不偏移
+    const targets = replaceAll ? [...hits].reverse() : [hits[0]!];
+    for (const idx of targets) {
+      updated = applyAt(updated, idx);
+    }
+    return { next: updated.join(eol), count: targets.length, fuzzy: true };
+  }
+
+  /** 局部替换、多段原子批量替换（edits）或整文件覆盖；默认要求唯一匹配防误改 */
   private fsEdit(
     p: string,
     oldStr: string | undefined,
@@ -342,6 +456,7 @@ export class ToolExecutor {
     writeRoots: string[] = [],
     replaceAll = false,
     snapCtx?: { botId?: string; sessionId?: string; meta?: { checkpoint?: FileCheckpointMeta } },
+    edits?: Array<{ old: string; new: string; replaceAll?: boolean }>,
   ): string {
     const abs = this.assertWritable(p, writeRoots);
     if (content != null) {
@@ -352,29 +467,36 @@ export class ToolExecutor {
       if (cp && snapCtx?.meta) snapCtx.meta.checkpoint = cp;
       return `已覆盖写入 ${abs}（${content.length} 字符）`;
     }
-    if (oldStr == null || newStr == null) throw new Error("fs.edit 需要 old+new（局部替换）或 content（整文件覆盖）");
-    if (!oldStr) throw new Error("fs.edit 的 old 不能为空");
     if (!existsSync(abs)) throw new Error(`文件不存在: ${abs}`);
     const cur = readFileSync(abs, "utf8");
-    if (!cur.includes(oldStr)) throw new Error(`找不到要替换的原文片段（${Math.min(oldStr.length, 80)} 字）`);
-    const parts = cur.split(oldStr);
-    const count = parts.length - 1;
-    if (count > 1 && !replaceAll) {
-      const hitLines: number[] = [];
-      let pos = 0;
-      for (let i = 0; i < count && hitLines.length < 8; i++) {
-        pos = cur.indexOf(oldStr, pos);
-        if (pos < 0) break;
-        hitLines.push(cur.slice(0, pos).split(/\r?\n/).length);
-        pos += oldStr.length;
+
+    if (edits && edits.length > 0) {
+      let next = cur;
+      let totalCount = 0;
+      let fuzzyHits = 0;
+      for (let i = 0; i < edits.length; i++) {
+        const item = edits[i]!;
+        try {
+          const res = this.applySingleEdit(next, item.old, item.new, Boolean(item.replaceAll ?? replaceAll));
+          next = res.next;
+          totalCount += res.count;
+          if (res.fuzzy) fuzzyHits += 1;
+        } catch (err) {
+          throw new Error(`第 ${i + 1}/${edits.length} 段编辑失败（文件未改动）：${err instanceof Error ? err.message : String(err)}`);
+        }
       }
-      throw new Error(`找到 ${count} 处相同片段（第 ${hitLines.join("、")} 行）。请补充前后上下文使匹配唯一，或显式传 replaceAll: true`);
+      writeFileSync(abs, next, "utf8");
+      const cp = this.checkpoints?.capture({ path: abs, tool: "fs.edit", botId: snapCtx?.botId, sessionId: snapCtx?.sessionId, before: cur, after: next });
+      if (cp && snapCtx?.meta) snapCtx.meta.checkpoint = cp;
+      return `已批量编辑 ${abs}（应用 ${edits.length} 段 / 替换 ${totalCount} 处${fuzzyHits ? ` · 含 ${fuzzyHits} 处空白容错匹配` : ""}，现 ${next.length} 字符）`;
     }
-    const next = parts.join(newStr);
-    writeFileSync(abs, next, "utf8");
-    const cp = this.checkpoints?.capture({ path: abs, tool: "fs.edit", botId: snapCtx?.botId, sessionId: snapCtx?.sessionId, before: cur, after: next });
+
+    if (oldStr == null || newStr == null) throw new Error("fs.edit 需要 edits（多段批量编辑）、old+new（局部替换）或 content（整文件覆盖）");
+    const res = this.applySingleEdit(cur, oldStr, newStr, replaceAll);
+    writeFileSync(abs, res.next, "utf8");
+    const cp = this.checkpoints?.capture({ path: abs, tool: "fs.edit", botId: snapCtx?.botId, sessionId: snapCtx?.sessionId, before: cur, after: res.next });
     if (cp && snapCtx?.meta) snapCtx.meta.checkpoint = cp;
-    return `已编辑 ${abs}（替换 ${count} 处，现 ${next.length} 字符）`;
+    return `已编辑 ${abs}（替换 ${res.count} 处${res.fuzzy ? " · 空白容错匹配" : ""}，现 ${res.next.length} 字符）`;
   }
 
   private async fsList(p: string, _extraRoots: string[] = [], opts?: { botId?: string; unattended?: boolean }): Promise<string> {

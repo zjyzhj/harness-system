@@ -1,7 +1,8 @@
 /**
- * G12-B5：跨线程资源租约。
- * 键：cwd:<abs> / browser:<id> / host / desktop:<id>
- * 后一条线程拿到冲突说明，不叠着改。
+ * G12-B5 + v5：跨线程通用本地共享资源互斥租约。
+ * - 保留原 G12-B5 `ResourceLock`（键：cwd:<abs> / browser:<id> / host / desktop:<id>）供会话/桌面接管使用；
+ * - 扩展 v5 `ResourceLockManager` & `globalResourceLocks`：支持任意自定义 `resourceKey`（repo / device / port / verify）
+ *   的 FIFO 异步互斥队列、TTL 自动回收与 `withLock` 异常必释放临界区。
  */
 
 export type ResourceKey =
@@ -45,7 +46,6 @@ export class ResourceLock {
   private wakeNext(key: ResourceKey): void {
     const q = this.waiters.get(key);
     if (!q?.length) return;
-    // 唤醒队首等待者；若队首已超时放弃，由其回调或后续释放继续传递
     while (q.length > 0) {
       const fn = q.shift();
       if (!q.length) this.waiters.delete(key);
@@ -77,7 +77,6 @@ export class ResourceLock {
     if (cur.user) {
       return { ok: false, key, holder: cur, error: this.conflictMessage(key, cur, (id) => id) };
     }
-    // 同一 bot 可续租（同线程或同 bot 换线程）
     if (cur.botId === botId) {
       this.holders.set(key, {
         ...cur,
@@ -88,12 +87,6 @@ export class ResourceLock {
     return { ok: false, key, holder: cur, error: this.conflictMessage(key, cur, (id) => id) };
   }
 
-  /**
-   * 支持多工程师同目录并发 FIFO 排队等待获取租约：
-   * - 若当前空闲或已由本 bot 持有 → 0ms 立即获得；
-   * - 若用户正手动独占接管（cur.user）→ 立即返回冲突，不盲等；
-   * - 若另一位队友正在写同一工程目录 → 按 FIFO 排队等待最多 waitMs（可随 AbortSignal 立即取消）。
-   */
   async acquireWithWait(
     key: ResourceKey,
     botId: string,
@@ -148,7 +141,6 @@ export class ResourceLock {
     return this.tryAcquire(key, botId, opts?.sessionId);
   }
 
-  /** 用户独占（host 接管） */
   takeover(key: ResourceKey, botId?: string | null): void {
     this.holders.set(key, {
       botId: botId || "",
@@ -168,7 +160,6 @@ export class ResourceLock {
     }
     if (cur.user) return false;
     if (who.botId && cur.botId === who.botId) {
-      // 若指定 session，仅释放该 session 的租约
       if (who.sessionId != null && cur.sessionId && cur.sessionId !== who.sessionId) return false;
       this.holders.delete(key);
       this.wakeNext(key);
@@ -177,7 +168,6 @@ export class ResourceLock {
     return false;
   }
 
-  /** 会话结束：释放该会话占住的全部键并唤醒排队队友 */
   releaseSession(sessionId: string): number {
     let n = 0;
     const freed: ResourceKey[] = [];
@@ -217,3 +207,169 @@ export class ResourceLock {
     this.waiters.clear();
   }
 }
+
+// ---- v5 通用本地互斥资源锁管理器（任意 resourceKey 的 FIFO 排队与 withLock 临界区） ----
+
+export interface ResourceLease {
+  key: string;
+  owner: string;
+  acquiredAt: number;
+  expiresAt: number;
+  release: () => void;
+}
+
+interface ActiveLease {
+  key: string;
+  owner: string;
+  acquiredAt: number;
+  expiresAt: number;
+  timer?: ReturnType<typeof setTimeout>;
+  released: boolean;
+}
+
+interface Waiter {
+  owner: string;
+  ttlMs: number;
+  resolve: (lease: ResourceLease) => void;
+  reject: (err: Error) => void;
+  waitTimer?: ReturnType<typeof setTimeout>;
+}
+
+export class ResourceLockManager {
+  private active = new Map<string, ActiveLease>();
+  private queues = new Map<string, Waiter[]>();
+
+  private normalizeKey(raw: string): string {
+    return String(raw || "").trim().toLowerCase() || "default";
+  }
+
+  private grant(key: string, owner: string, ttlMs: number): ResourceLease {
+    const now = Date.now();
+    const rec: ActiveLease = {
+      key,
+      owner,
+      acquiredAt: now,
+      expiresAt: now + ttlMs,
+      released: false,
+    };
+    const release = () => {
+      if (rec.released) return;
+      rec.released = true;
+      if (rec.timer) clearTimeout(rec.timer);
+      if (this.active.get(key) === rec) {
+        this.active.delete(key);
+      }
+      this.pump(key);
+    };
+    rec.timer = setTimeout(release, ttlMs);
+    if (typeof (rec.timer as any)?.unref === "function") (rec.timer as any).unref();
+    this.active.set(key, rec);
+    return {
+      key,
+      owner,
+      acquiredAt: rec.acquiredAt,
+      expiresAt: rec.expiresAt,
+      release,
+    };
+  }
+
+  private pump(key: string): void {
+    if (this.active.has(key)) return;
+    const q = this.queues.get(key);
+    if (!q || q.length === 0) {
+      this.queues.delete(key);
+      return;
+    }
+    const next = q.shift()!;
+    if (q.length === 0) this.queues.delete(key);
+    if (next.waitTimer) clearTimeout(next.waitTimer);
+    next.resolve(this.grant(key, next.owner, next.ttlMs));
+  }
+
+  acquire(
+    rawKey: string,
+    opts?: { owner?: string; ttlMs?: number; waitTimeoutMs?: number; signal?: AbortSignal },
+  ): Promise<ResourceLease> {
+    const key = this.normalizeKey(rawKey);
+    const owner = String(opts?.owner || "system").trim() || "system";
+    const ttlMs = Math.max(2_000, Math.min(30 * 60_000, opts?.ttlMs ?? 5 * 60_000));
+    const waitTimeoutMs = Math.max(500, Math.min(15 * 60_000, opts?.waitTimeoutMs ?? 3 * 60_000));
+
+    if (opts?.signal?.aborted) {
+      return Promise.reject(new Error(`获取资源锁「${key}」前任务已中止`));
+    }
+    const cur = this.active.get(key);
+    if (!cur || cur.released || Date.now() >= cur.expiresAt) {
+      if (cur && !cur.released) {
+        cur.released = true;
+        if (cur.timer) clearTimeout(cur.timer);
+        this.active.delete(key);
+      }
+      return Promise.resolve(this.grant(key, owner, ttlMs));
+    }
+
+    return new Promise<ResourceLease>((resolve, reject) => {
+      const waiter: Waiter = { owner, ttlMs, resolve, reject };
+      const q = this.queues.get(key) ?? [];
+      q.push(waiter);
+      this.queues.set(key, q);
+
+      const cancelWait = (reason: string) => {
+        const list = this.queues.get(key);
+        if (list) {
+          const idx = list.indexOf(waiter);
+          if (idx >= 0) list.splice(idx, 1);
+          if (list.length === 0) this.queues.delete(key);
+        }
+        if (waiter.waitTimer) clearTimeout(waiter.waitTimer);
+        reject(new Error(reason));
+      };
+
+      waiter.waitTimer = setTimeout(
+        () => cancelWait(`等待本地共享资源锁「${key}」超时（当前持有者：${this.active.get(key)?.owner ?? "未知"}）`),
+        waitTimeoutMs,
+      );
+      if (typeof (waiter.waitTimer as any)?.unref === "function") (waiter.waitTimer as any).unref();
+
+      if (opts?.signal) {
+        opts.signal.addEventListener("abort", () => cancelWait(`等待资源锁「${key}」被中止`), { once: true });
+      }
+    });
+  }
+
+  async withLock<T>(
+    rawKey: string,
+    fn: (lease: ResourceLease) => Promise<T>,
+    opts?: { owner?: string; ttlMs?: number; waitTimeoutMs?: number; signal?: AbortSignal },
+  ): Promise<T> {
+    const lease = await this.acquire(rawKey, opts);
+    try {
+      return await fn(lease);
+    } finally {
+      lease.release();
+    }
+  }
+
+  isLocked(rawKey: string): boolean {
+    const key = this.normalizeKey(rawKey);
+    const cur = this.active.get(key);
+    return Boolean(cur && !cur.released && Date.now() < cur.expiresAt);
+  }
+
+  listActive(): Array<{ key: string; owner: string; acquiredAt: number; expiresAt: number; queued: number }> {
+    const out: Array<{ key: string; owner: string; acquiredAt: number; expiresAt: number; queued: number }> = [];
+    for (const [key, rec] of this.active.entries()) {
+      if (rec.released) continue;
+      out.push({
+        key,
+        owner: rec.owner,
+        acquiredAt: rec.acquiredAt,
+        expiresAt: rec.expiresAt,
+        queued: this.queues.get(key)?.length ?? 0,
+      });
+    }
+    return out;
+  }
+}
+
+export const globalResourceLocks = new ResourceLockManager();

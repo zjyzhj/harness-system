@@ -799,7 +799,7 @@ export function ScenarioOrgArchitectModal() {
   }, [open]);
 
   const runGenerate = useCallback(
-    async (customScenario?: string) => {
+    async (customScenario?: string, opts?: { allTiers?: boolean }) => {
       const text = String(customScenario ?? scenario).trim();
       if (!text || generating) return;
       const api = getBridge();
@@ -818,6 +818,7 @@ export function ScenarioOrgArchitectModal() {
           preferredCwd: preferredCwd.trim() || undefined,
           strictIsolation,
           providerId: selectedProviderId || undefined,
+          allTiers: opts?.allTiers,
         });
         if (!mountedRef.current || reqSeq !== requestSeqRef.current) return;
         // 确保与前端最新 bots 列表同步冲突检测
@@ -1520,6 +1521,8 @@ export function ScenarioOrgArchitectModal() {
           ...(item.isNew && resolvedHint.providerId ? { providerId: resolvedHint.providerId } : {}),
           ...(item.isNew && resolvedHint.model ? { model: resolvedHint.model } : {}),
           readOnlyBoundary: effectiveReadOnly,
+          roleKind: m.roleKind ?? null,
+          activationTags: m.activationTags?.length ? m.activationTags : null,
           computer: effectiveComputer,
           reasoning: m.reasoning,
           agentCli: resolvedHint.agentCli ?? (item.isNew ? undefined : null),
@@ -1689,6 +1692,32 @@ export function ScenarioOrgArchitectModal() {
         }
       }
 
+      // 8. 若 AI 已为本场景生成首份可执行交付契约草案，自动冻结契约并支持一键进入总控开工
+      let kickoffSessionId: string | null = null;
+      let kickoffBotId: string | null = null;
+      if (draft.initialContract && api.extreme?.missionInitFromDraft) {
+        const leadDraft =
+          draft.members.find((m) => m.enabled && (m.isMaster || m.roleKind === "coordinator")) ??
+          draft.members.find((m) => m.enabled);
+        const leadId = leadDraft ? deployedIdByName.get(leadDraft.name) : undefined;
+        if (leadId) {
+          const sid = `s-kickoff-${Date.now().toString(36)}`;
+          const initRes = await api.extreme
+            .missionInitFromDraft({
+              sessionId: sid,
+              botId: leadId,
+              workspaceDir: preferredCwd.trim() || undefined,
+              autoStartAutopilot: false,
+              draft: draft.initialContract,
+            })
+            .catch(() => null);
+          if (initRes?.ok) {
+            kickoffSessionId = sid;
+            kickoffBotId = leadId;
+          }
+        }
+      }
+
       await refreshSnapshots();
       playSound("chime", soundEnabled);
 
@@ -1701,6 +1730,7 @@ export function ScenarioOrgArchitectModal() {
         createdRoutines > 0 ? `${createdRoutines} 条例行` : null,
         createdPipelines > 0 ? `${createdPipelines} 条流水线` : null,
         installedPlugins > 0 ? `配齐 ${installedPlugins} 款插件` : null,
+        kickoffSessionId ? `已冻结首份交付契约（${draft.initialContract?.deliverables.length ?? 0} 项）` : null,
         createdSnapshotLabel ? "已存可回滚快照" : null,
       ].filter(Boolean);
 
@@ -1709,21 +1739,29 @@ export function ScenarioOrgArchitectModal() {
         tone: "success",
         title: `已按边界组建「${draft.title}」`,
         detail: parts.join(" · ") || "部门与权限护栏已生效",
-        action: firstDeployedGroupId
+        action: kickoffBotId && kickoffSessionId
           ? {
-              label: "进入作战群开干",
+              label: draft.executionHorizon === "long_running" ? "进入总控 · 开启长程开工" : "进入总控立即开工",
               onClick: () => {
                 setSpace("chat");
-                void selectGroup(firstDeployedGroupId!);
+                void useAppStore.getState().selectBot(kickoffBotId!);
               },
             }
-          : {
-              label: "查看团队地图",
-              onClick: () => {
-                setHoloViewMode("org");
-                setSpace("mission");
+          : firstDeployedGroupId
+            ? {
+                label: "进入作战群开干",
+                onClick: () => {
+                  setSpace("chat");
+                  void selectGroup(firstDeployedGroupId!);
+                },
+              }
+            : {
+                label: "查看团队地图",
+                onClick: () => {
+                  setHoloViewMode("org");
+                  setSpace("mission");
+                },
               },
-            },
       });
     } catch (err) {
       pushToast({ tone: "error", title: "部署部门与搭配失败", detail: formatError(err) });
@@ -2034,7 +2072,7 @@ export function ScenarioOrgArchitectModal() {
                     className="btn-apex-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Sparkles className="h-3.5 w-3.5" />
-                    <span>{archResult ? "AI 重新生成三套搭配" : "AI 生成部门与搭配"}</span>
+                    <span>{archResult ? "AI 重新生成最优活编制" : "AI 生成最优活编制与契约"}</span>
                   </button>
                 )}
               </div>
@@ -2141,10 +2179,47 @@ export function ScenarioOrgArchitectModal() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
                     <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    <span>2. 选择编制搭配梯度（支持跨方案自由增删混搭）</span>
+                    <span>2. 智能推荐活编制{archResult.variants.length > 1 ? "（支持跨梯度自由混搭）" : "（极速最优单方案）"}</span>
+                    {draft.executionHorizon && (
+                      <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                        {draft.executionHorizon === "long_running"
+                          ? "🚀 长程无人值守 Autopilot"
+                          : draft.executionHorizon === "recurring"
+                            ? "🔄 周期常驻运营"
+                            : "⚡ 高效单次快战"}
+                      </span>
+                    )}
                   </div>
-                  <span className="text-[11px] text-[var(--fg-muted)]">{archResult.rationale}</span>
+                  <div className="flex items-center gap-2">
+                    {archResult.variants.length === 1 && !generating && (
+                      <button
+                        type="button"
+                        onClick={() => void runGenerate(undefined, { allTiers: true })}
+                        className="cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      >
+                        按需展开 3 套梯度对比
+                      </button>
+                    )}
+                    <span className="text-[11px] text-[var(--fg-muted)]">{archResult.rationale}</span>
+                  </div>
                 </div>
+                {draft.initialContract && (
+                  <div className="rounded-2xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/15 px-3.5 py-2.5 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--fg-primary)]">
+                        📋 首份可执行交付契约草案：{draft.initialContract.title}（{draft.initialContract.deliverables.length} 项）
+                      </span>
+                      <span className="text-[10.5px] text-[var(--fg-muted)]">部署时自动冻结，一键进入总控开工</span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {draft.initialContract.deliverables.map((d) => (
+                        <span key={d.id} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--fg-secondary)]">
+                          [{d.id}] {d.title}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
                   {archResult.variants.map((v) => {

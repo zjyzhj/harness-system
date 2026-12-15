@@ -135,6 +135,12 @@ export class ConsentCenter {
    * 返回 null/undefined → 用 bot 档。
    */
   threadMode: ((botId: string) => PermissionMode | null | undefined) | null = null;
+  /** v5 Autopilot 任务级范围租约检查器：租约内安全工作区操作免弹窗，越界/外发仍拦截 */
+  private scopedLeaseChecker: ((cap: Cap, pathHint?: string) => boolean) | null = null;
+
+  setScopedLeaseChecker(fn: ((cap: Cap, pathHint?: string) => boolean) | null): void {
+    this.scopedLeaseChecker = fn;
+  }
 
   constructor(private home: string) {
     this.file = join(home, "consent.json");
@@ -411,6 +417,7 @@ export class ConsentCenter {
     const prefix = this.normalizePrefix(cwd);
     // 已信任前缀：放行但仍标记 viaPathGrant，调用方须写一条可见摘要（避免完全静默）
     if (this.hasCodingDir(botId, prefix)) return { granted: true, viaPathGrant: true };
+    if (this.scopedLeaseChecker?.("cli:agent", prefix)) return { granted: true, viaPathGrant: true };
     if (this.isTrusted(botId)) return { granted: true }; // Auto / Always
     // 例行 / 入站是用户已经定下的吩咐，到点没有人能点卡片，这一次直接做，不写成永久目录信任。
     if (opts?.unattended) return { granted: true };
@@ -476,6 +483,7 @@ export class ConsentCenter {
   ): Promise<{ granted: boolean; remembered?: boolean; viaPathGrant?: boolean }> {
     const prefix = this.normalizePrefix(root);
     if (this.hasCodingDir(botId, prefix)) return { granted: true, viaPathGrant: true };
+    if (this.scopedLeaseChecker?.("fs", prefix)) return { granted: true, viaPathGrant: true };
     // G16：对齐 Grok 本机执行默认「每次问」——仅 Always 免问；Auto 仍要问第一次写根
     if (this.permissionMode(botId) === "always") return { granted: true };
     if (opts?.unattended) return { granted: true };
@@ -550,6 +558,10 @@ export class ConsentCenter {
       return { granted: true };
     }
     if (mode === "always") return { granted: true };
+    if (!opts?.requiresStrongConsent && !opts?.onceOnly) {
+      const pathHint = typeof opts?.args?.cwd === "string" ? opts.args.cwd : typeof opts?.args?.path === "string" ? opts.args.path : undefined;
+      if (this.scopedLeaseChecker?.(cap, pathHint)) return { granted: true };
+    }
     if (hit?.decision === "allow" && !opts?.requiresStrongConsent && !opts?.onceOnly) return { granted: true };
     // 例行做普通工作。删除这类不可逆操作停在批准点，不弹没人能点的卡。
     if (opts?.unattended && opts?.requiresStrongConsent) return { granted: false };

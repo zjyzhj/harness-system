@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   ArrowUpRight,
@@ -105,6 +105,7 @@ const SQUAD_PRESETS: SquadPreset[] = [
 ];
 
 export function MissionControl() {
+  const isMissionActive = useAppStore((s) => s.space === "mission");
   const bots = useAppStore((s) => s.bots);
   const groups = useAppStore((s) => s.groups);
   const issues = useAppStore((s) => s.issues);
@@ -152,9 +153,12 @@ export function MissionControl() {
   const [evolveRules, setEvolveRules] = useState<Array<{ id: string; botId: string; rule: string; sourceKind: string }>>([]);
   const [deploying, setDeploying] = useState<string | null>(null);
 
+  const lastTelemetryAtRef = useRef(0);
+
   const loadTelemetry = async () => {
     const api = getBridge();
     if (!api) return;
+    lastTelemetryAtRef.current = Date.now();
     try {
       const [cps, tasks, kb, usage, interrupted, pendingRules] = await Promise.all([
         api.checkpoints.list().catch(() => []) as Promise<CheckpointItem[]>,
@@ -278,6 +282,14 @@ export function MissionControl() {
     void refreshInbox();
     void loadTelemetry();
   }, [refreshInbox]);
+
+  // 保活切回总控时，仅当数据超过 15 秒才后台轻刷新遥测，避免高频切页重复拉取 11 路 IPC
+  useEffect(() => {
+    if (!isMissionActive) return;
+    if (Date.now() - lastTelemetryAtRef.current > 15_000) {
+      void loadTelemetry();
+    }
+  }, [isMissionActive]);
 
   const isSquadDeployed = (sq: SquadPreset) => {
     const botNames = new Set(bots.map((b) => b.name));

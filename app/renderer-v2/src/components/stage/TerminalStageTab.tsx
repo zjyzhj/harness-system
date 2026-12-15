@@ -26,6 +26,23 @@ function formatProgramLabel(program: CodingPresenceState["program"]): string {
   return program.cli || program.kind || "Shell PTY";
 }
 
+function formatPhaseLabel(phase?: string): string {
+  switch (phase) {
+    case "busy":
+    case "running":
+      return "运行中";
+    case "starting":
+      return "启动中";
+    case "idle":
+      return "就绪待命";
+    case "exited":
+    case "closed":
+      return "已结束";
+    default:
+      return phase || "未启动";
+  }
+}
+
 /**
  * Live Stage 实时 Coding CLI / Shell PTY 终端接管标签页
  * 订阅 coding:screen 推送并支持直接向终端写入命令或发送 Ctrl+C。
@@ -42,7 +59,7 @@ export function TerminalStageTab() {
   const [busy, setBusy] = useState(false);
   const preRef = useRef<HTMLPreElement | null>(null);
 
-  const isAlive = Boolean(presence?.phase && presence.phase !== "closed");
+  const isAlive = Boolean(presence?.phase && presence.phase !== "closed" && presence.phase !== "exited");
 
   const loadPresence = useCallback(async () => {
     const api = getBridge();
@@ -53,12 +70,10 @@ export function TerminalStageTab() {
       const liveText = pres?.screenTail || pres?.screen;
       if (liveText) {
         setScreenText(stripAnsi(liveText));
-      } else if (pres?.phase && pres.phase !== "closed") {
+      } else if (pres?.phase && pres.phase !== "closed" && pres.phase !== "exited") {
         const rep = (await api.coding.replay(activeBotId, pres.cwd).catch(() => null)) as { text?: string; bytes?: string } | string | null;
         const raw = typeof rep === "string" ? rep : rep?.text || rep?.bytes || "";
         if (raw) setScreenText(stripAnsi(raw));
-      } else {
-        setScreenText("");
       }
     } catch { /* ignore */ }
   }, [activeBotId]);
@@ -161,7 +176,7 @@ export function TerminalStageTab() {
               isAlive ? "bg-emerald-500/20 text-emerald-300" : "bg-white/10 text-slate-400"
             }`}
           >
-            {isAlive ? presence?.phase || "LIVE" : "未启动"}
+            {formatPhaseLabel(presence?.phase)}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">

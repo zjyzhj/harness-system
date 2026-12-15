@@ -31,11 +31,12 @@ export class ProviderCenter {
 
   private pickBackupProviders(primaryId: string): Provider[] {
     if (this.allowCrossProviderFallbackFn && !this.allowCrossProviderFallbackFn()) return [];
+    const primaryKind = this.get(primaryId)?.kind;
     const all = this.store.listProviders().filter((p) => p.id !== primaryId && this.isBackupCandidateUsable(p));
-    // 优先默认供应商 → OpenAI 兼容 API → 其他 CLI
+    // 优先同计费通道（CLI 故障优先切其他已登录 CLI，API 故障优先切其他 API）→ 默认供应商
     return all.sort((a, b) => {
+      if (primaryKind && a.kind !== b.kind) return a.kind === primaryKind ? -1 : 1;
       if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-      if (a.kind !== b.kind) return a.kind === "openai-compat" ? -1 : 1;
       return 0;
     });
   }
@@ -166,6 +167,10 @@ export class ProviderCenter {
           (t) => safeReq._onChunk({ type: "text", text: t }),
           safeReq.signal,
           (t) => safeReq._onChunk({ type: "thinking", text: t }),
+          {
+            resumeId: safeReq.cliResumeId,
+            onSessionId: safeReq._onCliSessionId,
+          },
         );
         return { text: r, content: [{ type: "text", text: r }] };
       } catch (e) {

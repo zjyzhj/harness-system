@@ -162,7 +162,7 @@ const BUILTIN: CodingAgentBackend[] = [
     buildAgentArgs: (prompt, cwd, opts) => [
       "-p",
       "--output-format",
-      "json",
+      "stream-json",
       "--trust",
       "--force",
       "--sandbox",
@@ -191,7 +191,7 @@ const BUILTIN: CodingAgentBackend[] = [
     // agy 的 -p 接收 prompt 参数，所有选项必须放在 -p 之前
     buildAgentArgs: (prompt, _cwd, opts) => [
       "--output-format",
-      "json",
+      "stream-json",
       "--dangerously-skip-permissions",
       "--mode",
       "auto",
@@ -221,7 +221,8 @@ const BUILTIN: CodingAgentBackend[] = [
     buildAgentArgs: (prompt, _cwd, opts) => [
       "-p",
       "--output-format",
-      "text",
+      "stream-json",
+      "--verbose",
       "--dangerously-skip-permissions",
       "--settings",
       JSON.stringify({ sandbox: { enabled: false, allowUnsandboxedCommands: true } }),
@@ -269,7 +270,7 @@ const BUILTIN: CodingAgentBackend[] = [
     buildAgentArgs: (prompt, _cwd, opts) => [
       "-y",
       "--output-format",
-      "json",
+      "stream-json",
       ...(opts?.resumeId ? ["--resume", opts.resumeId] : []),
       "-p",
       prompt,
@@ -318,7 +319,7 @@ const BUILTIN: CodingAgentBackend[] = [
     buildAgentArgs: (prompt, _cwd, opts) => [
       "-y",
       "--output-format",
-      "json",
+      "stream-json",
       ...(opts?.resumeId ? ["--resume", opts.resumeId] : []),
       "-p",
       prompt,
@@ -849,22 +850,21 @@ export function formatCodingAgentsPromptLine(items?: CodingAgentStatus[]): strin
   });
   const ready = list.filter((x) => x.ready).map((x) => x.id);
   return [
-    `- 成熟 Coding CLI 引擎矩阵（cli.agent / subagent.parallel）：已探测 ${list.length} 款适配引擎（已装 ${installed.length} 款，其余 ${notInstalledCount} 款未安装）。当本机存在可外包的成熟 CLI 时，多文件开发、重构、新工程搭建与编译修复优先驱动 cli.agent 或 subagent.spawn(mode:"cli_worker")，无需手工逐行 fs.edit 硬啃。`,
+    `- 工业级编码引擎矩阵（cli.agent / subagent.parallel）：默认内置官方开源 \`opencode-ai\` + \`@opencode-ai/sdk\` 主力编码引擎（原生支持任意已配置 Base URL + API Key 模型、LSP 诊断与 Tree-sitter 精准补丁，开箱即用），并同时集成 \`@openai/codex-sdk\`、\`@anthropic-ai/claude-agent-sdk\` 及 ${list.length} 款本机 CLI（已装 ${installed.length} 款，其余 ${notInstalledCount} 款未安装）。多文件开发、重构、新工程搭建与编译修复优先直接调用 cli.agent 或 subagent.spawn(mode:"cli_worker")（参数 cli 留空即走默认官方 OpenCode SDK 引擎），无需手工逐行 fs.edit 硬啃。`,
     ...lines,
     ready.length
-      ? `  可外包（主力施工就绪）：${ready.join(" / ")}。参数 cli 可省略（由智能路由器按偏好与实时健康度优选，遇限流自动跨 CLI 容灾切换）。`
-      : `  当前没有可外包的 Coding CLI——用 fs.write / fs.edit / bash.run 继续干活即可。`,
+      ? `  可用引擎：默认内置 \`opencode-sdk\` + 本机已登录 CLI（${ready.join(" / ")}）。参数 cli 建议省略（默认优先驱动官方 OpenCode SDK，遇限流自动跨 SDK / 跨 CLI 容灾切换）。`
+      : `  可用引擎：默认内置官方 \`opencode-sdk\`（自动继承当前已配置模型的 Base URL + API Key，无需额外安装外部 CLI；参数 cli 省略即可直接派工）。`,
   ].join("\n");
 }
 
 export function cliAgentToolDescription(items?: CodingAgentStatus[]): string {
   const list = items ?? codingAgentsSnapshot();
   const ready = list.filter((x) => x.ready).map((x) => x.id);
-  const names = ready.length
-    ? ready.join("|")
+  const names = ["opencode-sdk", "codex-sdk", "claude-sdk", ...(ready.length
+    ? ready
     : listCodingAgentBackends()
         .filter((b) => b.agent)
-        .map((b) => b.id)
-        .join("|");
-  return `成熟工程主力：驱动本机已就绪的成熟 Coding CLI（Codex/Claude/Cursor/Agy 等）闭环完成多文件开发、重构、脚手架搭建与编译测试自愈（遇限流自动跨 CLI 容灾切换，并自动附加真实 Git Diff 改动核验）。仅单处轻量配置/文案微调或本机无就绪 CLI 时才用手工 fs.edit / fs.write；多模块并行改同一仓库请用 subagent.parallel(mode:"cli_worker", isolateWorktree:true)。参数: task, cwd?（或 PROJECT_ROOT / bot.agentCwd）, cli?（${names}；省略则由智能路由器优选健康项）, timeoutMin?。首次访问目录需用户确认；用户拒绝后不要换 CLI 绕过。`;
+        .map((b) => b.id))].join("|");
+  return `工业级编码主力：默认驱动内置官方开源 opencode-ai + @opencode-ai/sdk（原生兼容任意自定义 Base URL + API Key 模型，自带 LSP 诊断与多级模糊编辑），并支持 @openai/codex-sdk、@anthropic-ai/claude-agent-sdk 与本机成熟 Coding CLI（Codex/Claude/Cursor/Agy 等）跨引擎自动容灾，闭环完成多文件开发、重构、脚手架搭建与编译测试自愈（自动附加真实 Git Diff 改动核验）。仅单处轻量配置/文案微调才用手工 fs.edit / fs.write；多模块并行改同一仓库请用 subagent.parallel(mode:"cli_worker", isolateWorktree:true)（无冲突自动合并回主分支）。参数: task, cwd?（或 PROJECT_ROOT / bot.agentCwd）, cli?（${names}；省略则默认走官方 opencode-sdk 并按设置自动容灾）, timeoutMin?。首次访问目录需用户确认；用户拒绝后不要换引擎绕过。`;
 }

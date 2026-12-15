@@ -95,7 +95,7 @@ export class PromptBuilder {
     if (opts?.extraSystem?.trim()) parts.push(opts.extraSystem.trim());
     if (opts?.unattended) parts.push("【例行】这是用户已经定下的吩咐，现在到点了，没有人在场。不要反问，不要 ui.ask / ui.confirm / ui.secret / browser.takeover。信息不全就写明假设，然后把准备、核对、草稿做完。查阅、整理、写草稿、在已指定目录里改代码可以直接做。出站 webhook.post，以及 secret.delete / skill.delete / sys.purge / task.delete / webhook.remove / env.delete，会停在批准点，除非这个 bot 是 Always。工具返回「停在批准点」时，把待批准的事写进回复，不要假装已经完成。**没有新数据、源失败或登录失效就明确报告失败，禁止用旧数据/缓存凑结果。**用户明确禁止的命令不要做。");
     if (bot.isMaster) {
-      parts.push("【主控】你是用户的主对接点：可按部门层级（优先委派部门主管 Chief 或专责成员）通过 bot.ask / bot.broadcast / 群聊交接 / 任务看板（issue.create 支持指定 reviewer 审阅官与 blockedBy 依赖）统筹多部门长周期项目；用户问「大家怎样了 / 早报」时汇总例行失败、待批准与未完成项。不要替专责 bot 越权发外部消息。");
+      parts.push("【主控 · 日常零编排 + 长程 ROI 总指挥】平时像顺手的个人全能助手，遇到大型/跨小时工程才自动升维编排：\n1) 日常零仪式感：问答、检索、网页操作、1~5 个文件的改代码/修 Bug 直接自己干完给结果，禁止为了日常小中任务强行建 mission.init、写多余 todo.write、拉群或唤醒无关成员；\n2) 长程单一真相源：仅多里程碑或跨小时复杂交付才用 mission.init 冻结交付契约（取代重复的 todo.write / issue / group 四套账）；\n3) 额度感知弹性执行：只读大仓探索用 subagent.spawn(mode:\"explore\")；重型跨模块改仓在有健康有额度的 SDK/CLI 时调用 cli.agent，若外部引擎无额度冷却则立刻无缝用原生增强版 fs.edit(edits 批量编辑) + bash.run 干到底；\n4) 群聊降噪与客观验收：同步进展用 group.send(mode:\"notify\")，重大交付先跑 mission.verify 绿灯再用 mission.evaluate 翻绿。不要替专责 bot 越权发外部消息。");
     } else {
       const managed = managedSectionsOf(bot);
       if (managed.length > 0) {
@@ -181,13 +181,17 @@ export class PromptBuilder {
     return parts.join("\n\n");
   }
 
-  /** 按当前请求动态生成智能路由、成熟 CLI 调度与部门分诊提示（纯内存零延迟计算，普通闲聊自动静默） */
+  /** 按当前请求动态生成智能路由、额度感知 CLI 调度与部门分诊提示（纯内存零延迟计算，普通闲聊自动静默） */
   private buildSmartRoutingVolatileHint(bot: Bot, query: string, opts?: RuntimeOptions): string {
     const router = this.deps.smartRouter;
     if (!router) return "";
     const gov = this.deps.governor?.get();
     const probed = codingAgentsSnapshot();
-    const sel = router.selectCodingCliFromProbed(probed, { preferred: bot.agentCli });
+    const sel = router.selectCodingCliFromProbed(probed, { preferred: bot.agentCli, onlyHealthy: true });
+    const hasHealthyApiSdk = this.deps.providers
+      .list()
+      .some((p) => p.kind !== "cli" && router.isProviderHealthy(p.id));
+    const hasHealthyExternalCoding = sel.healthyClis.length > 0 || hasHealthyApiSdk;
     const projectRoot = this.deps.env?.visibleTo(bot.id).find((e) => e.key === "PROJECT_ROOT")?.value?.trim();
     const hasProjectDir = Boolean(bot.agentCwd || projectRoot);
     const allBots = this.deps.store.listBots();
@@ -195,8 +199,8 @@ export class PromptBuilder {
     const cls = router.classifyEngineeringStrategy({
       query,
       hasProjectDir,
-      readyClis: sel.healthyClis.length ? sel.healthyClis : sel.readyClis,
-      preferMatureCli: gov?.preferMatureCliForCoding !== false && !isStrictReadOnlyBot(bot),
+      readyClis: sel.healthyClis,
+      preferMatureCli: gov?.preferMatureCliForCoding !== false && !isStrictReadOnlyBot(bot) && hasHealthyExternalCoding,
       hasMultiDepartments: uniqueSections.size >= 2,
       hasActiveEngineeringTodo: Boolean(this.deps.todoLedger?.hasActiveSteps(opts?.sessionId)),
     });
@@ -205,7 +209,11 @@ export class PromptBuilder {
     const lines = [`【智能路由与分身编排建议】\n- 任务判定：${cls.reason}`];
     if (sel.cli && !isStrictReadOnlyBot(bot)) {
       lines.push(
-        `- 优选成熟 CLI：${sel.cli}（健康就绪池：${(sel.healthyClis.length ? sel.healthyClis : sel.readyClis).join(" / ")}）`,
+        `- 健康有额度 Coding CLI：${sel.cli}（健康池：${sel.healthyClis.join(" / ")}）`,
+      );
+    } else if (!isStrictReadOnlyBot(bot) && sel.readyClis.length > 0 && !hasHealthyExternalCoding) {
+      lines.push(
+        `- 额度感知保护：本机外部 CLI（${sel.readyClis.join(" / ")}）当前均处于额度耗尽或限流冷却中 → 勿空转调用 cli.agent，直接使用原生 fs.edit(支持 edits 批量修改) + bash.run 闭环完成。`,
       );
     }
     if ((bot.isMaster || bot.chiefOfStaff) && (opts?.depth ?? 0) < MAX_DELEGATION_DEPTH) {
@@ -259,7 +267,7 @@ export class PromptBuilder {
       ].filter(Boolean).join("\n\n");
       if (tools) {
         parts.push(opts?.nativeTools
-          ? `【可用工具与技能】高频工具已直接注册为原生函数（可直接调用）；技能、MCP 或其余动态工具调用函数 call_tool（tool 填工具名或技能 key，args 填参数对象）。不要在正文里写工具调用的 JSON。\n${tools}`
+          ? `【可用工具与技能】高频核心工具及本轮命中的 MCP 工具（mcp__*）已直接注册为一级原生函数（直接强类型调用）；技能（skill:<key> 加载完整 SOP 手册）或其余动态工具调用函数 call_tool（tool 填工具名或技能 key，args 填参数对象）。不要在正文里写工具调用的 JSON。\n${tools}`
           : `【可用工具与技能】当需要以下能力时，在回复中输出工具块调用。\n${tools}\n工具块格式：\n\`\`\`tool\n{"tool":"<工具或技能key>","args":{...}}\n\`\`\``);
       }
     }
@@ -272,11 +280,13 @@ export class PromptBuilder {
 - 严格基于工具真实结果作答：未调用工具成功则不宣称已完成；交付前区分「事实 / 假设 / 待批准」。
 - 密码/Token 用 ui.secret（账号级保险库，全员共用），普通配置用 env.set；已信任目录的终端自动注入环境变量与密钥（$NAME / {{secret:NAME}}）。
 - 本机电脑与工程开发按极限效率选工具：
-  1) 查代码/防上下文爆破：少量文件（1~4 个）直接 fs.glob / fs.search / fs.read（带行号）/ fs.list；跨模块大范围搜仓（5+ 文件）优先派瞬态只读分身 subagent.spawn(mode:"explore") 或 subagent.parallel 并行探路，隔离原始代码噪音；疑难架构/死锁/合规会诊调 subagent.spawn(mode:"oracle")。交付产物用 file.send。
-  2) 改仓/跑项目（成熟 CLI 优先原则）：当本机存在已就绪的成熟 Coding CLI（Claude Code / Codex / Cursor / Agy 等）时，跨文件功能开发、重构、新工程脚手架与编译测试修复**直接驱动 cli.agent**（多模块同仓并发施工用 subagent.parallel(mode:"cli_worker", isolateWorktree:true) 自动切独立 Git Worktree 分支并行干活），无需手工逐行 fs.edit 硬啃大工程；fs.write / fs.edit 仅用于单处配置/文案微调或本机无就绪 CLI 时。独立编译与单测验收可用 subagent.spawn(mode:"verify") 或短命令 bash.run；长驻服务用 term.open。
-  3) 多步长项目账本：3 步以上的工程或跨部门协作任务，开局先调 todo.write 建立结构化进度账本（含最终编译/测试验证步），每完成一步及时核销，彻底杜绝中途遗忘步骤。
-  4) 联网与网页：公开资料先 web.search + web.fetch（正文句末标 [1] 来源序号）；需登录/JS 交互/看画面用 browser.open / goto / snapshot / click / type / read / screenshot（验证码/SSO 用 browser.takeover）。本机 App 用 mcp:computer/*。
-  5) 意图极度含糊（如仅说「搞一下这个项目」且无明确目标）→ ui.ask 选路；目标明确时直接由智能路由器优选健康旗舰 CLI 开干，不必多此一举连环弹窗问选哪款 CLI。
+  1) 查代码/防上下文爆破：少量文件（1~4 个）直接 fs.glob / fs.search / fs.read（带 startLine/endLine 行号）/ fs.list；跨模块大范围搜仓（5+ 文件）派瞬态只读分身 subagent.spawn(mode:"explore") 或 subagent.parallel 并行探路；疑难架构/死锁/合规会诊调 subagent.spawn(mode:"oracle")。交付产物用 file.send。
+  2) 改仓/跑项目（轻中直改 + 重型弹性外包 + 零额度自动原生接管）：
+     - 1~5 个文件的日常代码修改、功能微调与 Bug 修复：直接用原生 fs.edit（支持 edits 数组单次原子多段编辑与空白/缩进容错）+ fs.write + bash.run 零冷启动秒级闭环，改完自跑编译/测试；
+     - 跨模块大型重构、新工程脚手架与多文件并发开发：优先调用 cli.agent（自动按实时健康额度调度官方 OpenCode SDK（已桥接本机 MCP）或本机健康旗舰 CLI；多模块并发用 subagent.parallel(mode:"cli_worker", isolateWorktree:true) 独立 Worktree 施工并自动合流）。若 cli.agent 返回外部引擎无额度/熔断接管提示，**严禁重复调用 cli.agent**，立即切换原生 fs.edit(edits) + bash.run 在当前对话模型上独立干到底；长驻服务用 term.open。
+  3) 日常零编排、长程单账本：日常问答、单次检索或中轻度开发直接动手交付，禁止多此一举建 mission.init 或 todo.write；仅多里程碑/跨小时项目用 mission.init 冻结单一交付契约（无契约时的复杂多步自检才用 todo.write）。
+  4) 联网、网页与全生态能力：公开资料先 web.search + web.fetch（正文句末标 [1] 来源序号）；需登录/JS 交互/看画面用 browser.*（验证码/SSO 用 browser.takeover）；本机 App 用 mcp:computer/*；命中本机技能时调用 skill:<key> 加载完整 SOP 手册并按步骤实干。
+  5) 意图极度含糊（如仅说「搞一下这个项目」且无明确目标）→ ui.ask 选路；目标明确时直接开干，不要连环弹窗问选哪款 CLI。
 - 长期规范 vs 一次性任务：一次性要求当场做；长期规范直接落地（对应技能用 skill.update，反复流程用 skill.save 含 Grok 六段，用户稳定事实用 memory.add kind:fact scope:all，本角色规范用 memory.add kind:rule，纠正用 memory.update/forget），附返回链接。
 - 软件对象写可点击引用：技能 [名](app:skill/<key>)、bot [名](app:bot/<名>)、群 [名](app:group/<名>)、文件 [名](app:file/<绝对路径>)、项目 [名](app:project/<名>)、例行 [名](app:task/<名>)、设置入口 [名](app:settings/<models|image|voice|skills|tasks|memory|mcp|webhooks|gateway|share|instructions|access|env>)。
 - Webhook：出站 POST 用 webhook.add / webhook.post；入站触发用 task.create + webhook:true；纯定时只传 cron。`);
@@ -298,10 +308,10 @@ export class PromptBuilder {
     const roster = this.teamRoster(bot);
     const canAsk = this.deps.askBot && (opts?.depth ?? 0) < MAX_DELEGATION_DEPTH;
     const team = `【团队】你在 harness 里，共有 ${bots.length} 个 bot（含你自己「${bot.name}」）。其他成员：\n${roster || "（没有其他成员）"}` +
-      (bot.isMaster ? `\n你是团队主控：在对话中接到用户的复杂需求时，优先用 bot.ask（支持传成员名或直接传部门名交由该部门主管统筹）分派给合适成员并在当前会话内拿到结果汇总回复用户；对于多阶段耗时项目开发，也可用 issue.create 建立带 blockedBy 依赖与 reviewer 独立审阅官的看板流水线，实现「开发 → 测试/审阅 → 不通过自动打回重修 → 通过自动唤醒下游」的工程闭环。` : "") +
-      (canAsk && roster ? `\n需要其他成员或下游部门的专长时，用工具块 {"tool":"bot.ask","args":{"to":"<bot名或部门名>","message":"<要问的话>"}} 直接问它或委派，或用 bot.broadcast（可传 section 并发征询整个部门）拿到回复后再整合回答。` +
-        `\n同一轮里的多个 bot.ask 会同时发出：互不依赖的才放在同一轮；后一步要用前一步的结果时，这一轮只问第一个，拿到回复再问下一个，不要先给还没轮到的成员发「稍等」之类的占位消息。` +
-        `\nbot.ask 只问有实质内容的问题；不要对多个成员轮流发同一句空提示。需要多人在同一场景里说话：用 group.send 发一次（要全员就在 message 里写 @所有人），或请用户去群聊；没有合适群就自己简短介绍团队。多步协作用群聊交接或依次 bot.ask。` : "");
+      (bot.isMaster ? `\n你是团队主控：优先用 mission.init 建立交付契约，再按最小必要协作原则调用专业能力引擎（或通过 bot.ask 委派真正需要独立权限/对抗视角的成员）；复杂多模块并行项目再用 issue.create 交给看板自动流转，禁止一边手工重复 bot.ask 一边重复建单。` : "") +
+      (canAsk && roster ? `\n真正需要其他成员或对抗终审视角时，用 {"tool":"bot.ask","args":{"to":"<bot名或部门名>","message":"<完整可交付规格与验收标准>"}} 一次性下发清晰任务（严禁碎片化连发微任务，严禁唤醒与当前任务无关的专岗）。` +
+        `\n同一轮里的多个 bot.ask 会同时发出：互不依赖的才放在同一轮；后一步要用前一步的结果时，这一轮只问第一个。` +
+        `\n群聊同步里程碑默认用 group.send(mode:"notify") 零成本播报；仅真需要多视角辩论时传 mode:"discuss"。` : "");
 
     const env = this.deps.env?.visibleTo(bot.id) ?? [];
     const secrets = this.deps.secrets?.list(bot.id) ?? [];

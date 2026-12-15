@@ -1,33 +1,26 @@
-import React, { Component, Suspense, lazy, useEffect, useRef, useState } from "react";
+import React, { Component, Suspense, useEffect, useRef, useState, useTransition } from "react";
 import { RotateCw, X } from "lucide-react";
-import { useAppStore, type StageTab } from "./store/appStore";
+import { useAppStore, type SpaceId, type StageTab } from "./store/appStore";
 import { getBridge, formatError } from "./lib/bridge";
+import { lazyWithChunkRecovery } from "./lib/lazyWithChunkRecovery";
 import { ActivityRail } from "./components/ActivityRail";
 import { BotSidebar } from "./components/BotSidebar";
 import { ChatWorkspace } from "./components/ChatWorkspace";
+import { KeepAlivePane } from "./components/KeepAlivePane";
 import { LiveStage } from "./components/LiveStage";
 import { ToastHost } from "./components/ToastHost";
 
-/** 捕获懒加载分包失效（例如开发期间重新构建替换了 dist hash 文件）并自动单次刷新恢复，避免白屏 */
-function lazyWithChunkRecovery<T extends React.ComponentType<any>>(factory: () => Promise<{ default: T }>) {
-  return lazy(async () => {
-    try {
-      return await factory();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isChunkErr = /dynamically imported module|module script|ChunkLoadError|Loading chunk|ERR_FILE_NOT_FOUND/i.test(msg);
-      if (isChunkErr && typeof window !== "undefined") {
-        const key = "harness_chunk_reload_at";
-        const last = Number(sessionStorage.getItem(key) || "0");
-        if (Date.now() - last > 8_000) {
-          sessionStorage.setItem(key, String(Date.now()));
-          window.location.reload();
-          return new Promise<never>(() => {});
-        }
-      }
-      throw err;
-    }
-  });
+type HubSpaceId = "automation" | "assets" | "capabilities" | "settings";
+type KeepAliveSlot = "chat" | "mission" | "inbox" | "board" | "hub";
+
+function isHubSpace(s: SpaceId): s is HubSpaceId {
+  return s === "automation" || s === "assets" || s === "capabilities" || s === "settings";
+}
+
+function spaceToKeepAliveSlot(s: SpaceId): KeepAliveSlot | null {
+  if (s === "realm") return null;
+  if (isHubSpace(s)) return "hub";
+  return s;
 }
 
 class AppErrorBoundary extends Component<
@@ -84,6 +77,7 @@ const MissionControl = lazyWithChunkRecovery(() => import("./components/MissionC
 const InboxTriageView = lazyWithChunkRecovery(() => import("./components/InboxTriageView").then((m) => ({ default: m.InboxTriageView })));
 const IssueBoardView = lazyWithChunkRecovery(() => import("./components/IssueBoardView").then((m) => ({ default: m.IssueBoardView })));
 const StudioHub = lazyWithChunkRecovery(() => import("./components/StudioHub").then((m) => ({ default: m.StudioHub })));
+const RealmHoloDeck = lazyWithChunkRecovery(() => import("./components/realm/RealmHoloDeck").then((m) => ({ default: m.RealmHoloDeck })));
 const CommandPalette = lazyWithChunkRecovery(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const ShortcutsModal = lazyWithChunkRecovery(() => import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })));
 const BotConfigModal = lazyWithChunkRecovery(() => import("./components/BotConfigModal").then((m) => ({ default: m.BotConfigModal })));
@@ -127,6 +121,29 @@ export function App() {
   const pushToast = useAppStore((s) => s.pushToast);
   const [isNarrow, setIsNarrow] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 920 : false));
   const prevNarrowRef = useRef(isNarrow);
+  const [renderedSpace, setRenderedSpace] = useState<SpaceId>(space);
+  const [isSpacePending, startSpaceTransition] = useTransition();
+  const [visitedSpaces, setVisitedSpaces] = useState<Record<KeepAliveSlot, boolean>>(() => {
+    const initialSlot = spaceToKeepAliveSlot(space);
+    return {
+      chat: initialSlot === "chat",
+      mission: initialSlot === "mission",
+      inbox: initialSlot === "inbox",
+      board: initialSlot === "board",
+      hub: initialSlot === "hub",
+    };
+  });
+
+  useEffect(() => {
+    if (space === renderedSpace) return;
+    const slot = spaceToKeepAliveSlot(space);
+    startSpaceTransition(() => {
+      setRenderedSpace(space);
+      if (slot) {
+        setVisitedSpaces((prev) => (prev[slot] ? prev : { ...prev, [slot]: true }));
+      }
+    });
+  }, [space, renderedSpace]);
 
   // 支持副屏独立拆窗模式（?detached=diffs|timeline|artifact|board&botId=...&sessionId=...）
   const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
@@ -140,12 +157,24 @@ export function App() {
       if (detachedSessionId) await selectSession(detachedSessionId);
       if (detachedMode === "board") {
         setSpace("board");
+      } else if (detachedMode === "realm" || detachedMode === "realm-mini") {
+        setSpace("realm");
       } else if (detachedMode === "diffs" || detachedMode === "timeline" || detachedMode === "artifact" || detachedMode === "plugins") {
         setSpace("chat");
         openStage(detachedMode as StageTab);
       }
     });
   }, [init, detachedMode, detachedBotId, detachedSessionId, setSpace, openStage, selectBot, selectSession]);
+
+  // 全局热键 ⌥⇧R 一键唤入灵境空间指挥舱
+  useEffect(() => {
+    const off = getBridge()?.onRealmSummon?.(() => {
+      setSpace("realm");
+    });
+    return () => {
+      off?.();
+    };
+  }, [setSpace]);
 
   // 窄屏响应式自适应：仅在跨越 920px 断点时切换，避免宽屏下拖拽微调窗口强制弹回用户手动收起的侧边栏
   useEffect(() => {
@@ -256,6 +285,9 @@ export function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key === "4") {
         e.preventDefault();
         setSpace("capabilities");
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "5") {
+        e.preventDefault();
+        setSpace("realm");
       } else if (
         e.key === "Escape" &&
         !e.defaultPrevented &&
@@ -266,7 +298,8 @@ export function App() {
         !orgArchitectOpen &&
         space !== "chat" &&
         space !== "mission" &&
-        space !== "board"
+        space !== "board" &&
+        space !== "realm"
       ) {
         setSpace("chat");
       }
@@ -282,6 +315,18 @@ export function App() {
         <Suspense fallback={<PanelFallback />}>
           <IssueBoardView />
         </Suspense>
+        <ToastHost />
+      </div>
+    );
+  }
+  if (detachedMode === "realm" || detachedMode === "realm-mini") {
+    return (
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#050912] text-slate-100">
+        <AppErrorBoundary>
+          <Suspense fallback={<PanelFallback />}>
+            <RealmHoloDeck standalone mini={detachedMode === "realm-mini"} />
+          </Suspense>
+        </AppErrorBoundary>
         <ToastHost />
       </div>
     );
@@ -307,16 +352,19 @@ export function App() {
       )}
       <div className="relative flex min-h-0 flex-1">
         {!warRoomMode && <ActivityRail />}
-        <AppErrorBoundary onReset={() => setSpace("chat")}>
-          <Suspense fallback={<PanelFallback />}>
-            {space === "mission" ? (
-              <MissionControl />
-            ) : space === "inbox" ? (
-              <InboxTriageView />
-            ) : space === "board" ? (
-              <IssueBoardView />
-            ) : space === "chat" ? (
-              <>
+        <div className="relative flex min-h-0 min-w-0 flex-1">
+          {isSpacePending && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 z-40 h-0.5 overflow-hidden bg-transparent"
+            >
+              <div className="h-full w-1/2 animate-pulse bg-gradient-to-r from-transparent via-[var(--accent)] to-transparent" />
+            </div>
+          )}
+          <AppErrorBoundary onReset={() => setSpace("chat")}>
+            <Suspense fallback={<PanelFallback />}>
+              {/* 核心视图保活：首次访问后保留 DOM 与状态，切走使用 hidden 释放 GPU 合成层，切回 0ms 瞬开 */}
+              <KeepAlivePane mounted={visitedSpaces.chat} active={renderedSpace === "chat"}>
                 {!zenMode &&
                   (isNarrow ? (
                     sidebarOpen && (
@@ -330,12 +378,29 @@ export function App() {
                   ))}
                 <ChatWorkspace />
                 {!zenMode && <LiveStage />}
-              </>
-            ) : (
-              <StudioHub />
-            )}
-          </Suspense>
-        </AppErrorBoundary>
+              </KeepAlivePane>
+
+              <KeepAlivePane mounted={visitedSpaces.mission} active={renderedSpace === "mission"}>
+                <MissionControl />
+              </KeepAlivePane>
+
+              <KeepAlivePane mounted={visitedSpaces.inbox} active={renderedSpace === "inbox"}>
+                <InboxTriageView />
+              </KeepAlivePane>
+
+              <KeepAlivePane mounted={visitedSpaces.board} active={renderedSpace === "board"}>
+                <IssueBoardView />
+              </KeepAlivePane>
+
+              <KeepAlivePane mounted={visitedSpaces.hub} active={isHubSpace(renderedSpace)}>
+                <StudioHub />
+              </KeepAlivePane>
+
+              {/* 灵境空间含摄像头/麦克风/MediaPipe GPU 硬件轨，离开时必须卸载以彻底释放硬件资源 */}
+              {renderedSpace === "realm" && <RealmHoloDeck />}
+            </Suspense>
+          </AppErrorBoundary>
+        </div>
       </div>
       <AppErrorBoundary>
         <Suspense fallback={null}>

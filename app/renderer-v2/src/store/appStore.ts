@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { createFileArtifact } from "../lib/canvasArtifacts";
 import { getBridge, formatError } from "../lib/bridge";
 import { applyStreamBlockToDraft, createEmptyStreamDraft, type StreamDraft } from "../lib/streamDraft";
 import type { StreamBlock } from "@shared/ipc-contract";
@@ -6,7 +7,7 @@ import type { StreamBlock } from "@shared/ipc-contract";
 export type { StreamDraft };
 export { applyStreamBlockToDraft, createEmptyStreamDraft };
 
-export type SpaceId = "mission" | "inbox" | "board" | "chat" | "automation" | "assets" | "capabilities" | "settings";
+export type SpaceId = "mission" | "inbox" | "board" | "chat" | "realm" | "automation" | "assets" | "capabilities" | "settings";
 export type StageTab = "diffs" | "browser" | "terminal" | "artifact" | "timeline" | "plugins";
 export type ThemeMode = "auto" | "light" | "dark";
 export type PaletteId = "default" | "titanium" | "aurora" | "forest" | "midnight";
@@ -21,6 +22,14 @@ const rafPending = new Map<
 let rafHandle: number | null = null;
 // 记录正在由本渲染进程发起 sendStream 的单聊会话，防止 400ms 崩溃保护草稿（meta.partial）或 status:idle 抢先清掉流式气泡
 const activeSendSessions = new Set<string>();
+// 去重：同一条已完成助手回复（或短时间内同会话重复刷新事件）只计 1 次未读
+const recentUnreadMark = new Map<string, number>();
+
+export interface UnreadSessionEntry {
+  count: number;
+  botId?: string;
+  groupId?: string;
+}
 // 防止快速连续点击切换智能体或会话时，先发后至的旧 IPC 响应反向覆盖最新选中态
 let selectBotSeq = 0;
 let selectSessionSeq = 0;
@@ -149,6 +158,9 @@ export interface ThreadItem {
   folderId?: string | null;
   runState: string;
   live: boolean;
+  isCollaboration?: boolean;
+  fromBotId?: string;
+  fromBotName?: string;
 }
 
 export interface ChatMsg {
@@ -200,6 +212,8 @@ export interface ArtifactItem {
   code: string;
   filePath?: string;
   imageSrc?: string;
+  textPath?: string;
+  size?: number;
   source?: string;
 }
 
@@ -207,6 +221,9 @@ export interface B2bRelayEntry {
   botId: string;
   text: string;
   tools: string[];
+  thinkingLen?: number;
+  thinkingPreview?: string;
+  currentTool?: string;
   updatedAt: number;
 }
 
@@ -277,6 +294,7 @@ interface AppState {
   messages: ChatMsg[];
   loadingMessages: boolean;
   streaming: Record<string, StreamDraft>;
+  unreadSessions: Record<string, UnreadSessionEntry>;
   groupProgress: Record<string, GroupProgressState>;
   b2bRelays: Record<string, Record<string, B2bRelayEntry>>;
   botStatuses: Record<string, { state: string; currentTask?: string; lastRunAt?: number }>;
@@ -288,6 +306,8 @@ interface AppState {
       id: string;
       text: string;
       createdAt: number;
+      botId?: string | null;
+      groupId?: string | null;
       attachments?: Array<{
         type: "image" | "file";
         path?: string;
@@ -315,6 +335,7 @@ interface AppState {
 
   init: () => Promise<void>;
   setSpace: (space: SpaceId, section?: string) => void;
+  markSessionRead: (sessionId: string) => void;
   setTheme: (mode: ThemeMode) => void;
   setPalette: (palette: PaletteId) => void;
   setDensity: (density: DensityMode) => void;
@@ -337,6 +358,7 @@ interface AppState {
   closeStage: () => void;
   setStageWidth: (w: number) => void;
   setActiveArtifact: (artifact: ArtifactItem | null) => void;
+  openFileInCanvas: (file: { path: string; name?: string; textPath?: string; size?: number }) => void;
   setActivePluginPanel: (target: { pluginId: string; panelId: string } | null) => void;
   refreshCheckpoints: (sessionId?: string) => Promise<void>;
   refreshInbox: () => Promise<void>;
@@ -362,6 +384,9 @@ interface AppState {
     text: string,
     opts?: {
       think?: boolean;
+      targetSessionId?: string;
+      targetBotId?: string | null;
+      targetGroupId?: string | null;
       attachments?: Array<{
         type: "image" | "file";
         path?: string;
@@ -376,7 +401,17 @@ interface AppState {
   ) => Promise<void>;
   dispatchMissionCommand: (botIds: string[], text: string) => Promise<Array<{ botId: string; sessionId: string }>>;
   clearMissionDispatch: () => void;
-  steerActiveSession: (text: string) => Promise<boolean>;
+  steerActiveSession: (
+    text: string,
+    opts?: { target?: "auto" | "master" | "children" | string },
+  ) => Promise<{
+    ok: boolean;
+    queued?: number;
+    mode?: "status_snapshot" | "steered_children" | "steered_master" | "steered_both";
+    deliveredTo?: string[];
+    message?: string;
+    error?: string;
+  }>;
   cancelStream: (sessionId?: string, opts?: { cascade?: boolean }) => Promise<void>;
   enqueuePrompt: (
     sessionId: string,
@@ -391,12 +426,15 @@ interface AppState {
       chars?: number;
       error?: string;
     }>,
+    meta?: { botId?: string | null; groupId?: string | null },
   ) => void;
   removeQueuedPrompt: (sessionId: string, id: string) => void;
   shiftQueuedPrompt: (sessionId: string) => {
     id: string;
     text: string;
     createdAt: number;
+    botId?: string | null;
+    groupId?: string | null;
     attachments?: Array<{
       type: "image" | "file";
       path?: string;
@@ -408,6 +446,7 @@ interface AppState {
       error?: string;
     }>;
   } | null;
+  drainQueuedPrompt: (sessionId: string) => Promise<boolean>;
   compactActiveSession: () => Promise<string>;
   respondConsent: (id: string, decision: string) => Promise<void>;
   undoCheckpoint: (id: string, opts?: { force?: boolean }) => Promise<{ ok: boolean; conflict?: boolean; error?: string; action?: string; path?: string }>;
@@ -428,7 +467,7 @@ function applyThemeClass(mode: ThemeMode): boolean {
   return dark;
 }
 
-const DEFAULT_SECTION: Record<Exclude<SpaceId, "chat" | "mission" | "inbox" | "board">, string> = {
+const DEFAULT_SECTION: Record<Exclude<SpaceId, "chat" | "mission" | "inbox" | "board" | "realm">, string> = {
   automation: "pipelines",
   assets: "kb",
   capabilities: "integrations",
@@ -476,6 +515,10 @@ export function extractLatestArtifact(messages: ChatMsg[]): ArtifactItem | null 
 let appStoreInitPromise: Promise<void> | null = null;
 let inboxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let inboxRefreshInflight: Promise<void> | null = null;
+/** 防重复消费同一个会话的待执行队列 */
+const drainingQueueSessions = new Set<string>();
+/** 记录用户手动点击停止的会话，避免刚停掉就意外自动放出排队消息 */
+const manuallyCancelledSessions = new Set<string>();
 
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
@@ -529,6 +572,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   messages: [],
   loadingMessages: false,
   streaming: {},
+  unreadSessions: {},
   groupProgress: {},
   b2bRelays: {},
   botStatuses: {},
@@ -580,9 +624,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         const sess = { ...(s.b2bRelays[sid] ?? {}) };
         const prev = sess[ev.botId] ?? { botId: ev.botId, text: "", tools: [], updatedAt: Date.now() };
         const next: B2bRelayEntry = { ...prev, tools: [...prev.tools], updatedAt: Date.now() };
-        if (ev.block.type === "text" && ev.block.text) next.text += ev.block.text;
-        else if (ev.block.type === "tool_call" && ev.block.tool && !next.tools.includes(ev.block.tool)) {
-          next.tools.push(ev.block.tool);
+        if (ev.block.type === "text" && ev.block.text) {
+          next.text += ev.block.text;
+        } else if (ev.block.type === "thinking" && ev.block.text) {
+          const piece = String(ev.block.text);
+          next.thinkingLen = (prev.thinkingLen ?? 0) + piece.length;
+          next.thinkingPreview = `${prev.thinkingPreview ?? ""}${piece}`.slice(-400);
+        } else if (ev.block.type === "tool_call" && ev.block.tool) {
+          if (!next.tools.includes(ev.block.tool)) next.tools.push(ev.block.tool);
+          next.currentTool = ev.block.status === "running" ? ev.block.tool : undefined;
         }
         sess[ev.botId] = next;
         return { b2bRelays: { ...s.b2bRelays, [sid]: sess } };
@@ -645,7 +695,58 @@ export const useAppStore = create<AppState>((set, get) => ({
         return;
       }
 
-      const { activeSessionId, activeBotId } = get();
+      const { activeSessionId, activeBotId, space, groups, bots } = get();
+      const viewingThisSession = space === "chat" && !!sid && sid === activeSessionId;
+      const isAssistantReply =
+        !isPartial &&
+        !isSystemEvent &&
+        ev?.role !== "user" &&
+        Boolean(ev?.from) &&
+        ev.from !== "user";
+
+      if (sid && isAssistantReply && !viewingThisSession) {
+        const dedupeKey = ev?.id != null ? `id:${sid}:${ev.id}` : `sig:${sid}:${ev.from}`;
+        const now = Date.now();
+        const prevAt = recentUnreadMark.get(dedupeKey) ?? 0;
+        if (now - prevAt > 1500) {
+          recentUnreadMark.set(dedupeKey, now);
+          if (recentUnreadMark.size > 200) {
+            const firstKey = recentUnreadMark.keys().next().value;
+            if (firstKey) recentUnreadMark.delete(firstKey);
+          }
+          const isGroupSess = sid.startsWith("group-");
+          const matchedGroup = isGroupSess
+            ? groups
+                .filter((g) => sid === `group-${g.id}` || sid.startsWith(`group-${g.id}-`))
+                .sort((a, b) => b.id.length - a.id.length)[0]
+            : undefined;
+          const groupId = matchedGroup ? matchedGroup.id : isGroupSess ? sid.slice("group-".length) : undefined;
+          let botId: string | undefined;
+          if (!isGroupSess) {
+            if (bots.some((b) => b.id === ev.from)) botId = String(ev.from);
+            else if (sid.startsWith("b2b-")) {
+              const matchedBot = bots.find((b) => sid.endsWith(`-${b.id}`));
+              if (matchedBot) botId = matchedBot.id;
+            }
+          }
+          if (botId || groupId) {
+            set((s) => {
+              const prev = s.unreadSessions[sid];
+              return {
+                unreadSessions: {
+                  ...s.unreadSessions,
+                  [sid]: {
+                    count: (prev?.count ?? 0) + 1,
+                    botId: botId ?? prev?.botId,
+                    groupId: groupId ?? prev?.groupId,
+                  },
+                },
+              };
+            });
+          }
+        }
+      }
+
       if (sid && sid === activeSessionId) {
         // 先拉取落盘消息再原子移除对应流式草稿（系统事件消息不清除 Bot 的活跃流式草稿）
         void get().refreshActiveMessages(sid, {
@@ -673,7 +774,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!ev?.botId || ev.botId === activeBotId) void get().refreshThreads(activeBotId ?? undefined);
     });
     api.onInboxChanged?.(() => { void get().refreshInbox(); });
-    api.onAppChanged?.(() => {
+    api.onAppChanged?.((what?: string) => {
+      if (what === "checkpoints") {
+        void get().refreshCheckpoints();
+        return;
+      }
       void get().refreshBots();
       void get().refreshGroups();
       void get().refreshDemoStatus();
@@ -837,8 +942,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (space !== "chat" && prevBot) {
       void getBridge()?.browser.show(prevBot, false);
     }
-    if (space === "chat" || space === "mission" || space === "inbox" || space === "board") {
-      set({ space });
+    if (space === "chat" || space === "mission" || space === "inbox" || space === "board" || space === "realm") {
+      set((s) => {
+        if (space === "chat" && s.activeSessionId && s.unreadSessions[s.activeSessionId]) {
+          const nextUnread = { ...s.unreadSessions };
+          delete nextUnread[s.activeSessionId];
+          return { space, unreadSessions: nextUnread };
+        }
+        return { space };
+      });
       if (space === "mission" || space === "inbox") void get().refreshInbox();
       if (space === "board" || space === "inbox") void get().refreshIssues();
     } else if (space === "capabilities" && section === "cli") {
@@ -846,6 +958,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     } else {
       set({ space, hubSection: section || DEFAULT_SECTION[space] });
     }
+  },
+
+  markSessionRead: (sessionId) => {
+    if (!sessionId) return;
+    set((s) => {
+      if (!s.unreadSessions[sessionId]) return s;
+      const nextUnread = { ...s.unreadSessions };
+      delete nextUnread[sessionId];
+      return { unreadSessions: nextUnread };
+    });
   },
 
   setTheme: (mode) => {
@@ -1018,6 +1140,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ activeArtifact: artifact, ...(artifact ? { stageOpen: true, stageTab: "artifact" as const } : {}) });
   },
 
+  openFileInCanvas: (file) => {
+    if (!file?.path || !String(file.path).trim()) return;
+    const art = createFileArtifact({
+      path: file.path,
+      name: file.name,
+      textPath: file.textPath,
+      size: file.size,
+    });
+    get().setActiveArtifact({
+      id: art.id,
+      title: art.title,
+      language: art.language,
+      code: art.code,
+      filePath: art.filePath,
+      imageSrc: art.imageSrc,
+      textPath: art.textPath,
+      size: art.size,
+      source: art.source,
+    });
+  },
+
   refreshCheckpoints: async (sessionId) => {
     const api = getBridge();
     const sid = sessionId ?? get().activeSessionId;
@@ -1149,7 +1292,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (selectBotSeq !== reqSeq || get().activeBotId !== botId) return;
     const threads = get().threads;
     if (threads.length > 0) {
-      await get().selectSession(threads[0]!.id);
+      const unreadMap = get().unreadSessions;
+      const target =
+        threads.find((t) => t.live) ??
+        threads.find((t) => (unreadMap[t.id]?.count ?? 0) > 0) ??
+        threads[0]!;
+      await get().selectSession(target.id);
     } else {
       await get().newThread();
     }
@@ -1222,6 +1370,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         else set({ activeBotId: null, activeSessionId: null, threads: [], messages: [] });
       }
       if (get().editingBotId === botId) set({ editingBotId: null });
+      set((s) => {
+        let changed = false;
+        const nextUnread: Record<string, UnreadSessionEntry> = {};
+        for (const [sid, entry] of Object.entries(s.unreadSessions)) {
+          if (entry.botId === botId) {
+            changed = true;
+            continue;
+          }
+          nextUnread[sid] = entry;
+        }
+        return changed ? { unreadSessions: nextUnread } : s;
+      });
       return true;
     } catch (e) {
       set({ errorBanner: formatError(e) });
@@ -1266,6 +1426,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!api || !sessionId) return;
     try {
       await api.sessions.remove(sessionId);
+      get().markSessionRead(sessionId);
       if (get().activeGroupId) {
         set((s) => ({ threads: s.threads.filter((t) => t.id !== sessionId) }));
       } else {
@@ -1349,7 +1510,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!api) return;
     const reqSeq = ++selectSessionSeq;
     const isSameSession = get().activeSessionId === sessionId && get().messages.length > 0;
-    set({ activeSessionId: sessionId, ...(isSameSession ? {} : { loadingMessages: true }) });
+    set((s) => {
+      const hasUnread = !!s.unreadSessions[sessionId];
+      const nextUnread = hasUnread ? { ...s.unreadSessions } : s.unreadSessions;
+      if (hasUnread) delete nextUnread[sessionId];
+      return {
+        activeSessionId: sessionId,
+        ...(isSameSession ? {} : { loadingMessages: true }),
+        ...(hasUnread ? { unreadSessions: nextUnread } : {}),
+      };
+    });
     try {
       const [msgs, stats, cps, plan, sessInfo] = await Promise.all([
         api.messages.list(sessionId) as Promise<ChatMsg[]>,
@@ -1422,7 +1592,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   sendMessage: async (text, opts) => {
     const api = getBridge();
-    const { activeBotId, activeGroupId, activeSessionId } = get();
+    const stateNow = get();
+    const targetGroupId = opts?.targetGroupId !== undefined ? opts.targetGroupId : (opts?.targetSessionId ? null : stateNow.activeGroupId);
+    const targetBotId = opts?.targetBotId !== undefined ? opts.targetBotId : (opts?.targetSessionId ? null : stateNow.activeBotId);
+    const initialSid = opts?.targetSessionId ?? stateNow.activeSessionId;
     const trimmed = text.trim();
     const attachments = opts?.attachments ?? [];
     if (!api || (!trimmed && attachments.length === 0)) return;
@@ -1460,29 +1633,33 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     // 群聊模式（支持进行中实时插话 interject + 接力/并发/辩论三模式）
-    if (activeGroupId) {
-      const sid = activeSessionId || `group-${activeGroupId}`;
+    if (targetGroupId) {
+      const sid = initialSid || `group-${targetGroupId}`;
+      manuallyCancelledSessions.delete(sid);
       const isRelayRunning = !!get().streaming[sid] || !!get().groupProgress[sid];
       const optimistic: ChatMsg = {
         sessionId: sid,
         from: "user",
-        to: activeGroupId,
+        to: targetGroupId,
         role: "user",
         kind: "chat",
         content: payload as any,
         createdAt: Date.now(),
       };
       if (isRelayRunning && api.groups?.interject) {
-        set((s) => ({ messages: [...s.messages, optimistic], errorBanner: null }));
+        set((s) => ({
+          ...(s.activeSessionId === sid ? { messages: [...s.messages, optimistic] } : {}),
+          errorBanner: null,
+        }));
         try {
-          await api.groups.interject(activeGroupId, sid, payload);
+          await api.groups.interject(targetGroupId, sid, payload);
         } catch (e) {
           set({ errorBanner: formatError(e) });
         }
         return;
       }
       set((s) => ({
-        messages: [...s.messages, optimistic],
+        ...(s.activeSessionId === sid ? { messages: [...s.messages, optimistic] } : {}),
         streaming: {
           ...s.streaming,
           [sid]: createEmptyStreamDraft(sid, ""),
@@ -1490,7 +1667,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         errorBanner: null,
       }));
       try {
-        await api.groups.chat(activeGroupId, payload, sid);
+        await api.groups.chat(targetGroupId, payload, sid);
       } catch (e) {
         set({ errorBanner: formatError(e) });
       } finally {
@@ -1509,22 +1686,32 @@ export const useAppStore = create<AppState>((set, get) => ({
             return { streaming: next };
           });
         }
+        const wasCancelled = manuallyCancelledSessions.delete(sid);
+        if (!wasCancelled && (get().queuedBySession[sid]?.length ?? 0) > 0) {
+          setTimeout(() => void get().drainQueuedPrompt(sid), 40);
+        }
       }
       return;
     }
 
-    if (!activeBotId) return;
-    let sid = activeSessionId;
+    let resolvedBotId = targetBotId;
+    let sid = initialSid;
+    if (!resolvedBotId && sid) {
+      const sessInfo = (await api.sessions.get(sid).catch(() => null)) as { botId?: string } | null;
+      resolvedBotId = sessInfo?.botId ?? null;
+    }
+    if (!resolvedBotId) return;
     if (!sid) {
       await get().newThread();
       sid = get().activeSessionId;
     }
     if (!sid) return;
+    manuallyCancelledSessions.delete(sid);
 
     const optimistic: ChatMsg = {
       sessionId: sid,
       from: "user",
-      to: activeBotId,
+      to: resolvedBotId,
       role: "user",
       kind: "chat",
       content: payload as any,
@@ -1536,26 +1723,42 @@ export const useAppStore = create<AppState>((set, get) => ({
       const nextRelays = { ...s.b2bRelays };
       delete nextRelays[sid!];
       return {
-        messages: [...s.messages, optimistic],
+        ...(s.activeSessionId === sid ? { messages: [...s.messages, optimistic] } : {}),
         b2bRelays: nextRelays,
         streaming: {
           ...s.streaming,
-          [sid!]: createEmptyStreamDraft(sid!, activeBotId),
+          [sid!]: createEmptyStreamDraft(sid!, resolvedBotId!),
         },
         errorBanner: null,
       };
     });
 
     try {
-      await api.chat.sendStream(activeBotId, payload, sid, { think: opts?.think });
+      await api.chat.sendStream(resolvedBotId, payload, sid, { think: opts?.think });
     } catch (e) {
       set({ errorBanner: formatError(e) });
     } finally {
       rafPending.delete(sid!);
       try {
-        if (get().activeSessionId === sid) {
+        if (get().activeSessionId === sid && get().space === "chat") {
           // 原子替换：拉齐最终落盘消息的同时移除流式气泡，彻底消除消失空窗与闪烁
           await get().refreshActiveMessages(sid, { clearStreaming: true });
+        } else {
+          // 发送期间用户切去了别的会话/视图：完成后点亮该 Bot 与会话的未读红点
+          const dedupeKey = `sig:${sid}:${resolvedBotId}`;
+          recentUnreadMark.set(dedupeKey, Date.now());
+          set((s) => {
+            const prev = s.unreadSessions[sid!];
+            return {
+              unreadSessions: {
+                ...s.unreadSessions,
+                [sid!]: {
+                  count: (prev?.count ?? 0) + 1,
+                  botId: resolvedBotId!,
+                },
+              },
+            };
+          });
         }
       } finally {
         activeSendSessions.delete(sid!);
@@ -1567,7 +1770,16 @@ export const useAppStore = create<AppState>((set, get) => ({
           return { streaming: next };
         });
       }
-      await Promise.all([get().refreshThreads(activeBotId), get().refreshInbox(), get().refreshDemoStatus(activeBotId)]);
+      await Promise.all([
+        get().activeBotId === resolvedBotId ? get().refreshThreads(resolvedBotId) : Promise.resolve(),
+        get().refreshInbox(),
+        get().activeBotId === resolvedBotId ? get().refreshDemoStatus(resolvedBotId) : Promise.resolve(),
+      ]);
+      // 全局按 sessionId 自动顺序消费待执行队列（即使用户已切走会话或切到看板也能可靠执行）
+      const wasCancelled = manuallyCancelledSessions.delete(sid!);
+      if (!wasCancelled && (get().queuedBySession[sid!]?.length ?? 0) > 0) {
+        setTimeout(() => void get().drainQueuedPrompt(sid!), 40);
+      }
     }
   },
 
@@ -1719,16 +1931,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     return initialTargets;
   },
 
-  steerActiveSession: async (text) => {
+  steerActiveSession: async (text, opts) => {
     const api = getBridge();
     const sid = get().activeSessionId;
-    if (!api || !sid || !text.trim()) return false;
+    if (!api || !sid || !text.trim()) {
+      return { ok: false, error: "当前没有可纠偏的活跃会话" };
+    }
     try {
-      const r = await api.chat.steer(sid, text.trim());
-      return !!r?.ok;
+      const r = await api.chat.steer(sid, text.trim(), opts);
+      return r ?? { ok: false, error: "纠偏请求未返回结果" };
     } catch (e) {
-      set({ errorBanner: formatError(e) });
-      return false;
+      const msg = formatError(e);
+      set({ errorBanner: msg });
+      return { ok: false, error: msg };
     }
   },
 
@@ -1736,10 +1951,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const api = getBridge();
     const sid = sessionId ?? get().activeSessionId;
     if (!api || !sid) return;
+    manuallyCancelledSessions.add(sid);
     rafPending.delete(sid);
     await api.chat.cancel(sid, opts).catch(() => {});
     // 若后端已不在运行（例如残留状态），立即清理流式草稿并同步消息
     if (!activeSendSessions.has(sid)) {
+      manuallyCancelledSessions.delete(sid);
       if (get().activeSessionId === sid) {
         await get().refreshActiveMessages(sid, { clearStreaming: true });
       } else {
@@ -1770,9 +1987,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }, 2500);
   },
 
-  enqueuePrompt: (sessionId, text, attachments) => {
+  enqueuePrompt: (sessionId, text, attachments, meta) => {
     const clean = text.trim();
     if (!sessionId || (!clean && !attachments?.length)) return;
+    const state = get();
+    const botId = meta?.botId !== undefined ? meta.botId : state.activeBotId;
+    const groupId = meta?.groupId !== undefined ? meta.groupId : state.activeGroupId;
     set((s) => {
       const cur = s.queuedBySession[sessionId] || [];
       return {
@@ -1784,6 +2004,8 @@ export const useAppStore = create<AppState>((set, get) => ({
               id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               text: clean,
               createdAt: Date.now(),
+              botId,
+              groupId,
               ...(attachments?.length ? { attachments } : {}),
             },
           ],
@@ -1814,6 +2036,29 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { queuedBySession: map };
     });
     return head!;
+  },
+
+  drainQueuedPrompt: async (sessionId) => {
+    const sid = String(sessionId || "").trim();
+    if (!sid || drainingQueueSessions.has(sid)) return false;
+    const st = get();
+    if (st.streaming[sid] || activeSendSessions.has(sid)) return false;
+    const queue = st.queuedBySession[sid];
+    if (!queue?.length) return false;
+    drainingQueueSessions.add(sid);
+    try {
+      const next = get().shiftQueuedPrompt(sid);
+      if (!next || (!next.text && !next.attachments?.length)) return false;
+      await get().sendMessage(next.text, {
+        attachments: next.attachments,
+        targetSessionId: sid,
+        targetBotId: next.botId,
+        targetGroupId: next.groupId,
+      });
+      return true;
+    } finally {
+      drainingQueueSessions.delete(sid);
+    }
   },
 
   compactActiveSession: async () => {
@@ -1981,16 +2226,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (chunk.type === "stream_end") {
       rafPending.delete(sid);
       if (activeSendSessions.has(sid)) return;
-      if (sid === get().activeSessionId) {
-        void get().refreshActiveMessages(sid, { clearStreaming: true });
-      } else {
-        set((s) => {
-          if (!s.streaming[sid]) return s;
-          const next = { ...s.streaming };
-          delete next[sid];
-          return { streaming: next };
-        });
-      }
+      const done = sid === get().activeSessionId
+        ? get().refreshActiveMessages(sid, { clearStreaming: true })
+        : Promise.resolve().then(() => {
+            set((s) => {
+              if (!s.streaming[sid]) return s;
+              const next = { ...s.streaming };
+              delete next[sid];
+              return { streaming: next };
+            });
+          });
+      void done.then(() => {
+        const wasCancelled = manuallyCancelledSessions.delete(sid);
+        if (!wasCancelled && (get().queuedBySession[sid]?.length ?? 0) > 0) {
+          setTimeout(() => void get().drainQueuedPrompt(sid), 40);
+        }
+      });
       return;
     }
 

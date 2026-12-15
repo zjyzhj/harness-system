@@ -148,11 +148,22 @@ export function BotEmblem({
             ? "bg-sky-400"
             : "";
 
+  const pulseLabel =
+    pulse === "waiting"
+      ? "等待确认"
+      : pulse === "delegating"
+        ? "协作委派中"
+        : pulse === "working"
+          ? "执行中"
+          : pulse === "thinking"
+            ? "思考中"
+            : "空闲";
+
   return (
     <div
       className={`relative inline-flex shrink-0 select-none items-center justify-center rounded-[28%] ${pulseClass} ${className}`}
       style={{ width: px, height: px }}
-      title={`${bot.name} · ${spec.label}`}
+      title={`${bot.name} · ${spec.label}（${pulseLabel}）`}
     >
       <svg
         width={px}
@@ -226,12 +237,17 @@ export function BotEmblem({
         </g>
       </svg>
 
-      {/* 活体状态点 */}
+      {/* 活体运行状态点（带呼吸波纹与清晰悬停语义，与未读消息红点区分） */}
       {dotColor && (
         <span
-          className={`absolute -right-0.5 -top-0.5 rounded-full ring-2 ring-[var(--bg-surface)] ${dotColor}`}
-          style={{ width: Math.max(8, Math.round(px * 0.24)), height: Math.max(8, Math.round(px * 0.24)) }}
-        />
+          title={`运行状态：${pulseLabel}`}
+          aria-label={`运行状态：${pulseLabel}`}
+          className="absolute -right-0.5 -top-0.5 flex items-center justify-center"
+          style={{ width: Math.max(9, Math.round(px * 0.25)), height: Math.max(9, Math.round(px * 0.25)) }}
+        >
+          <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-55 ${dotColor}`} />
+          <span className={`relative inline-flex h-full w-full rounded-full ring-2 ring-[var(--bg-surface)] ${dotColor}`} />
+        </span>
       )}
 
       {/* 主控 / 部门主管金色皇冠角标 */}

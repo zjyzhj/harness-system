@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BotRuntime } from "../core/bot-runtime";
@@ -717,5 +717,77 @@ ${JSON.stringify({
     expect(bak.ok).toBe(true);
     expect(existsSync(join(bak.backupDir, "plugins-registry.json"))).toBe(true);
     expect(existsSync(join(bak.backupDir, "plugins", "rollback-target", "plugin.json"))).toBe(true);
+  });
+
+  test("7. Focus-sprint full interactive RPC lifecycle, panel SDK telemetry & official builtin auto-sync", async () => {
+    const home = makeTempDir();
+    const tools = new ToolRegistry();
+    const uiEvents: Array<{ pluginId: string; event: string; payload: unknown }> = [];
+    const kernel = new PluginKernel({
+      homeDir: home,
+      toolRegistry: tools,
+      onUiEvent: (ev) => uiEvents.push(ev),
+    });
+    activeKernels.push(kernel);
+    const marketplace = new PluginMarketplace({ homeDir: home, kernel });
+
+    // 1) 安装 @harness/focus-sprint 并验证完整交互式状态机（开始 → 暂停 → 继续 → 完成结算 → 历史 → 重置）
+    const res = await marketplace.install("@harness/focus-sprint");
+    expect(res.ok).toBe(true);
+
+    const doc = await kernel.renderPanelDocument("@harness/focus-sprint", "sprint-timer", "dark");
+    expect(doc.html).toContain("unhandledrejection");
+    expect(doc.html).toContain("panel_ready");
+    expect(doc.html).toContain("white-space: nowrap");
+    expect(doc.html).toContain("btn-primary");
+
+    const started = (await kernel.callPanelRpc("@harness/focus-sprint", "start", {
+      goal: "打通插件沙箱交互",
+      minutes: 15,
+    })) as any;
+    expect(started.active.status).toBe("running");
+    expect(started.active.goal).toBe("打通插件沙箱交互");
+    expect(started.active.minutes).toBe(15);
+    expect(kernel.listStatusBarItems().some((x) => x.pluginId === "@harness/focus-sprint")).toBe(true);
+
+    const paused = (await kernel.callPanelRpc("@harness/focus-sprint", "pause")) as any;
+    expect(paused.active.status).toBe("paused");
+    expect(paused.active.remainingSec).toBeGreaterThan(0);
+
+    const resumed = (await kernel.callPanelRpc("@harness/focus-sprint", "resume")) as any;
+    expect(resumed.active.status).toBe("running");
+
+    const completed = (await kernel.callPanelRpc("@harness/focus-sprint", "complete")) as any;
+    expect(completed.active.status).toBe("completed");
+    expect(completed.history.length).toBe(1);
+    expect(completed.history[0].goal).toBe("打通插件沙箱交互");
+
+    const afterReset = (await kernel.callPanelRpc("@harness/focus-sprint", "reset")) as any;
+    expect(afterReset.active).toBeNull();
+    expect(kernel.listStatusBarItems().some((x) => x.pluginId === "@harness/focus-sprint")).toBe(false);
+    expect(uiEvents.some((e) => e.pluginId === "@harness/focus-sprint" && e.event === "sprint")).toBe(true);
+
+    // 2) 模拟旧版本未改动的官方插件，验证 syncOfficialBuiltins 自动平滑升级
+    const pluginDir = kernel.get("@harness/focus-sprint")!.dir;
+    const oldManifestPath = join(pluginDir, "plugin.json");
+    const oldManifest = JSON.parse(readFileSync(oldManifestPath, "utf8"));
+    oldManifest.version = "1.0.0";
+    writeFileSync(oldManifestPath, JSON.stringify(oldManifest, null, 2));
+    // 让持久化的 sha256 与磁盘旧内容一致，代表用户未手工编辑过
+    const { computeFilesSha256 } = await import("../core/builtin-plugins");
+    const oldSha = computeFilesSha256(kernel.readPluginFiles("@harness/focus-sprint"));
+    (kernel as any).records.get("@harness/focus-sprint").manifest.version = "1.0.0";
+    (kernel as any).records.get("@harness/focus-sprint").meta.sha256 = oldSha;
+
+    const synced = await marketplace.syncOfficialBuiltins();
+    expect(synced).toContain("@harness/focus-sprint");
+    expect(kernel.get("@harness/focus-sprint")?.manifest.version).toBe("1.1.0");
+
+    // 3) 若用户手工改过磁盘源码（sha256 不一致），syncOfficialBuiltins 必须尊重用户改动绝不覆盖
+    writeFileSync(join(pluginDir, "ui", "index.html"), "<div>USER_CUSTOM_EDIT</div>");
+    (kernel as any).records.get("@harness/focus-sprint").manifest.version = "1.0.0";
+    const syncedAgain = await marketplace.syncOfficialBuiltins();
+    expect(syncedAgain).not.toContain("@harness/focus-sprint");
+    expect(readFileSync(join(pluginDir, "ui", "index.html"), "utf8")).toBe("<div>USER_CUSTOM_EDIT</div>");
   });
 });

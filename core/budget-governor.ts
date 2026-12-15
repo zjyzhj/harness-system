@@ -35,6 +35,14 @@ export interface GovernorConfig {
   enableSmartTierRouting: boolean;
   /** 单批次并行瞬态 Subagent（subagent.parallel）最大并发数（1~8，默认 4） */
   maxParallelSubagents: number;
+  /** 用户可选手动锁定 Fast 极速探路层的模型供应商 ID（空串表示自动智能优选） */
+  fastProviderId?: string;
+  /** 用户可选手动锁定 Coding 主力编码层的模型供应商 ID（空串表示自动智能优选） */
+  codingProviderId?: string;
+  /** 用户可选手动锁定 Oracle 深度推理层的模型供应商 ID（空串表示自动智能优选） */
+  oracleProviderId?: string;
+  /** 默认主力编码引擎：默认官方开源 opencode-ai + @opencode-ai/sdk（原生支持任意 Base URL + API Key），可切 codex-sdk / claude-sdk / local-cli */
+  defaultCodingEngine?: "opencode-sdk" | "codex-sdk" | "claude-sdk" | "local-cli";
 }
 
 export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
@@ -53,6 +61,10 @@ export const DEFAULT_GOVERNOR_CONFIG: GovernorConfig = {
   preferMatureCliForCoding: true,
   enableSmartTierRouting: true,
   maxParallelSubagents: 4,
+  fastProviderId: "",
+  codingProviderId: "",
+  oracleProviderId: "",
+  defaultCodingEngine: "opencode-sdk",
 };
 
 export interface BudgetCheckResult {
@@ -122,6 +134,16 @@ export class BudgetGovernor {
         8,
         Math.max(1, Math.floor(Number(patch.maxParallelSubagents ?? cur.maxParallelSubagents ?? 4) || 4)),
       ),
+      fastProviderId: String(patch.fastProviderId ?? cur.fastProviderId ?? "").trim(),
+      codingProviderId: String(patch.codingProviderId ?? cur.codingProviderId ?? "").trim(),
+      oracleProviderId: String(patch.oracleProviderId ?? cur.oracleProviderId ?? "").trim(),
+      defaultCodingEngine: (
+        ["opencode-sdk", "codex-sdk", "claude-sdk", "local-cli"].includes(
+          String(patch.defaultCodingEngine ?? cur.defaultCodingEngine ?? "opencode-sdk"),
+        )
+          ? String(patch.defaultCodingEngine ?? cur.defaultCodingEngine ?? "opencode-sdk")
+          : "opencode-sdk"
+      ) as GovernorConfig["defaultCodingEngine"],
     };
     writeJsonAtomic(this.file, next);
     return next;
@@ -161,7 +183,15 @@ export class BudgetGovernor {
       };
     }
 
-    const usablePool = pool.filter(isConfiguredCandidate);
+    const anchor =
+      (preferredId ? pool.find((p) => p.id === preferredId) : undefined) ??
+      pool.find((p) => p.isDefault);
+    const rawUsable = pool.filter(isConfiguredCandidate);
+    // 若当前活跃模型走的是本机 CLI 订阅额度，后台标题/摘要/探索不静默跨界扣云端付费 API Key（仅允许本机免费 Ollama 或 CLI）
+    const usablePool =
+      anchor?.kind === "cli"
+        ? rawUsable.filter((p) => p.kind === "cli" || isLocalProvider(p))
+        : rawUsable;
     const isLight = taskKind === "title" || taskKind === "summary" || taskKind === "selfcheck" || taskKind === "explore";
     if (isLight && (cfg.autoRouteFastModel || (taskKind === "explore" && cfg.enableSmartTierRouting))) {
       const fastLocal = usablePool.find((p) => isLocalProvider(p) && isFastCheapModel(p));

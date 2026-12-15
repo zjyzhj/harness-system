@@ -19,7 +19,7 @@ import {
   type AgentArgOpts,
   type CodingAgentId,
 } from "./coding-agents";
-import { parseAgentOutput } from "./coding-thread";
+import { formatCliProgressTail, parseAgentOutput } from "./coding-thread";
 
 /** @deprecated 使用 CodingAgentId；保留别名以兼容旧测例 */
 export type CliName = CodingAgentId;
@@ -89,7 +89,12 @@ function expandTilde(text: string, home: string): string {
   return text;
 }
 
-/** 解析并校验工程根：拒绝 /、家目录本身、Harness 数据目录；支持在已存在合法父目录下为新立项工程自动初始化文件夹 */
+function isAllowedHarnessWorktreeSubdir(targetPath: string, harnessRoot: string): boolean {
+  const wtPrefix = join(harnessRoot, "worktrees") + sep;
+  return targetPath.startsWith(wtPrefix) && targetPath.length > wtPrefix.length;
+}
+
+/** 解析并校验工程根：拒绝 /、家目录本身、Harness 数据目录（但允许由系统创建的 worktrees/<子工作树> 隔离工程目录） */
 export function resolveAgentCwd(raw: string, opts?: { home?: string; harnessHome?: string; autoCreate?: boolean }): string {
   const home = opts?.home ?? homedir();
   const text = expandTilde(raw.trim(), home);
@@ -103,7 +108,7 @@ export function resolveAgentCwd(raw: string, opts?: { home?: string; harnessHome
   const harness = opts?.harnessHome?.trim();
   if (harness) {
     const h = safeReal(harness);
-    if (h && (abs === h || abs.startsWith(h + sep))) {
+    if (h && (abs === h || abs.startsWith(h + sep)) && !isAllowedHarnessWorktreeSubdir(abs, h)) {
       throw new CliAgentPathError("不能对 Harness 数据目录派工（含密钥与配置）");
     }
   }
@@ -132,7 +137,7 @@ export function resolveAgentCwd(raw: string, opts?: { home?: string; harnessHome
   }
   if (harness) {
     const h = safeReal(harness);
-    if (h && (real === h || real.startsWith(h + sep))) {
+    if (h && (real === h || real.startsWith(h + sep)) && !isAllowedHarnessWorktreeSubdir(real, h)) {
       throw new CliAgentPathError("不能对 Harness 数据目录派工（含密钥与配置）");
     }
   }
@@ -164,7 +169,8 @@ export function buildAgentPrompt(req: Pick<CliAgentRequest, "task" | "cwd" | "bo
   parts.push(`【任务】${task}`);
   if (req.constraints?.trim()) parts.push(`【约束】${req.constraints.trim().slice(0, 2000)}`);
   parts.push(
-    "【交付】改完后用简洁中文说明改了哪些文件、怎么验证；不要索要 Harness 内部工具或向用户要 API Key。",
+    "【垂直交付标准】必须一次输出高完成度的垂直可用切片（真实业务逻辑、真实持久化/数据流、完整空态/异常态/交互细节与真实资源，严禁交仅能编译的空壳骨架或伪 Mock 糊弄）；退出前必须自己跑通编译与测试命令并附真实输出。",
+    "【交付】改完后用简洁中文说明改了哪些文件、跑了什么验证及真实结果；不要索要 Harness 内部工具或向用户要 API Key。",
     "【执行】本派工会话已关闭 Bash 沙箱限制；需要读写工程外路径、起本机面板时直接做，不要空转「沙箱跑不通再换路」的说辞。",
   );
   return parts.join("\n");
@@ -185,6 +191,22 @@ const busyCwds = new Set<string>();
 export function isCliAgentBusy(botId: string, slotId?: string): boolean {
   const slotKey = slotId ? `${botId}::${slotId}` : botId;
   return busySlots.has(slotKey);
+}
+
+/** 该工程目录当前是否已有任意 Coding CLI 正在施工（供多 Bot 自动升级 Worktree 隔离使用） */
+export function isCliAgentCwdBusy(cwd: string): boolean {
+  const target = safeReal(cwd);
+  return busyCwds.has(target) || busyCwds.has(resolve(cwd));
+}
+
+/** 该 Bot 是否有任意无头 Coding CLI 进程（含并行 Subagent Worktree 槽位）正在执行（供委派心跳防误杀使用） */
+export function hasActiveCliAgentForBot(botId: string): boolean {
+  if (busySlots.has(botId)) return true;
+  const prefix = `${botId}::`;
+  for (const k of busySlots) {
+    if (k.startsWith(prefix)) return true;
+  }
+  return false;
 }
 
 export async function runCliAgent(botId: string, req: CliAgentRequest): Promise<CliAgentResult> {
@@ -303,7 +325,8 @@ function spawnAgent(opts: {
     let proc: ChildProcess;
     try {
       const env = overlayCliEnv(extraEnv);
-      proc = spawnFn(bin, args, {
+      const safeArgs = args.map((a) => (a.includes("\0") ? a.replace(/\0/g, "") : a));
+      proc = spawnFn(bin, safeArgs, {
         stdio: ["ignore", "pipe", "pipe"],
         env,
         cwd,
@@ -331,10 +354,10 @@ function spawnAgent(opts: {
     const pushProgress = () => {
       if (!onProgress) return;
       const now = Date.now();
-      if (now - lastProgressAt < 1200) return;
+      if (now - lastProgressAt < 900) return;
       lastProgressAt = now;
-      const tail = (out.trim() || err.trim()).slice(-400);
-      if (tail) onProgress(tail);
+      const human = formatCliProgressTail(out || err);
+      if (human) onProgress(human);
     };
 
     const finish = (exitCode: number) => {

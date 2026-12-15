@@ -25,8 +25,12 @@ import {
   Wand2,
   Send,
   CheckSquare,
+  FileText,
+  Film,
+  Volume2,
 } from "lucide-react";
 import { useAppStore, type ArtifactItem } from "../store/appStore";
+import { normalizeLocalFilePath, toFileUrl } from "../lib/canvasArtifacts";
 import { parseMermaidDiagram } from "../lib/mermaidLite";
 import { highlightRawCode } from "../lib/highlight";
 import {
@@ -889,8 +893,137 @@ function HtmlSandboxPreview({
   );
 }
 
+function PdfCanvasPreview({ src, title, filePath }: { src: string; title: string; filePath?: string }) {
+  const safeSrc = src || (filePath ? toFileUrl(filePath) : "");
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px] text-[var(--fg-muted)]">
+        <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+          <FileText className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+          <span className="truncate font-medium text-[var(--fg-secondary)]">PDF 文档预览</span>
+        </span>
+        {filePath && (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void getBridge()?.system.reveal(filePath)}
+              title="在 Finder 中显示"
+              className="cursor-pointer rounded p-1 hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void getBridge()?.system.openPath(filePath)}
+              title="在默认应用中打开"
+              className="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>外部打开</span>
+            </button>
+          </div>
+        )}
+      </div>
+      <iframe
+        src={safeSrc}
+        title={title}
+        className="min-h-0 w-full flex-1 border-0 bg-white"
+      />
+    </div>
+  );
+}
+
+function VideoCanvasPreview({ src, title, filePath }: { src: string; title: string; filePath?: string }) {
+  const safeSrc = src || (filePath ? toFileUrl(filePath) : "");
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px] text-[var(--fg-muted)]">
+        <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+          <Film className="h-3.5 w-3.5 shrink-0 text-violet-500" />
+          <span className="truncate font-medium text-[var(--fg-secondary)]">{title}</span>
+        </span>
+        {filePath && (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void getBridge()?.system.reveal(filePath)}
+              title="在 Finder 中显示"
+              className="cursor-pointer rounded p-1 hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void getBridge()?.system.openPath(filePath)}
+              title="在默认应用中打开"
+              className="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>外部打开</span>
+            </button>
+          </div>
+        )}
+      </div>
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/90 p-4">
+        <video
+          controls
+          preload="metadata"
+          src={safeSrc}
+          className="max-h-full max-w-full rounded-xl shadow-2xl"
+        />
+      </div>
+    </div>
+  );
+}
+
+function AudioCanvasPreview({ src, title, filePath }: { src: string; title: string; filePath?: string }) {
+  const safeSrc = src || (filePath ? toFileUrl(filePath) : "");
+  return (
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-[var(--bg-canvas)] p-6">
+      <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-sm">
+        <div className="mb-3 flex items-center gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+            <Volume2 className="h-5 w-5" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-xs font-semibold text-[var(--fg-primary)]" title={filePath || title}>
+              {title}
+            </div>
+            {filePath && (
+              <div className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--fg-muted)]" title={filePath}>
+                {filePath}
+              </div>
+            )}
+          </div>
+        </div>
+        <audio controls preload="metadata" src={safeSrc} className="w-full" />
+        {filePath && (
+          <div className="mt-4 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => void getBridge()?.system.reveal(filePath)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              Finder 定位
+            </button>
+            <button
+              type="button"
+              onClick={() => void getBridge()?.system.openPath(filePath)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] text-[var(--fg-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              外部应用打开
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function canVisualPreview(lang: string): boolean {
-  return ["html", "htm", "svg", "mermaid", "mmd", "json", "csv", "markdown", "md", "image"].includes(
+  return ["html", "htm", "svg", "mermaid", "mmd", "json", "csv", "markdown", "md", "image", "pdf", "video", "audio"].includes(
     lang.toLowerCase(),
   );
 }
@@ -1134,6 +1267,23 @@ function MarkdownDocumentPreview({
           source: "codeblock",
         });
       }
+      return;
+    }
+    const appRef = el?.closest?.("a.app-ref-pill") as HTMLAnchorElement | null;
+    if (appRef && appRef.dataset.refType === "file" && appRef.dataset.refId) {
+      e.preventDefault();
+      const targetPath = normalizeLocalFilePath(appRef.dataset.refId);
+      if (targetPath) useAppStore.getState().openFileInCanvas({ path: targetPath });
+      return;
+    }
+    const fileLink = el?.closest?.('a[href^="file://"]') as HTMLAnchorElement | null;
+    if (fileLink) {
+      const href = fileLink.getAttribute("href") || "";
+      const targetPath = normalizeLocalFilePath(href);
+      if (targetPath) {
+        e.preventDefault();
+        useAppStore.getState().openFileInCanvas({ path: targetPath });
+      }
     }
   };
 
@@ -1374,6 +1524,15 @@ export function ArtifactPreview({
 
   if (lang === "image") {
     return <ImageCanvasPreview src={imageSrc || artifact.code} title={artifact.title} filePath={filePath} />;
+  }
+  if (lang === "pdf") {
+    return <PdfCanvasPreview src={imageSrc || (filePath ? toFileUrl(filePath) : "")} title={artifact.title} filePath={filePath} />;
+  }
+  if (lang === "video") {
+    return <VideoCanvasPreview src={imageSrc || (filePath ? toFileUrl(filePath) : "")} title={artifact.title} filePath={filePath} />;
+  }
+  if (lang === "audio") {
+    return <AudioCanvasPreview src={imageSrc || (filePath ? toFileUrl(filePath) : "")} title={artifact.title} filePath={filePath} />;
   }
 
   const renderVisual = () => {

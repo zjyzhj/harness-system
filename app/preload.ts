@@ -22,6 +22,8 @@ const api = {
       agentCli?: string | null; agentResume?: "auto" | "always" | "once" | null;
       computer?: "off" | "host" | "desktop-local" | "desktop-cloud" | null;
       readOnlyBoundary?: boolean | null;
+      roleKind?: "coordinator" | "producer" | "evaluator" | "specialist" | null;
+      activationTags?: string[] | null;
       chiefOfStaff?: boolean; managedSections?: string[] | null; syncThreadModels?: boolean;
       applySmartPermissions?: boolean; permissionMode?: "ask" | "auto" | "always";
     }) => ipcRenderer.invoke("bots:update", id, patch),
@@ -66,9 +68,34 @@ const api = {
       ipcRenderer.invoke("chat:sendWhenIdle", botId, content, sessionId, opts),
     sendRich: (botId: string, content: unknown[], sessionId?: string) => ipcRenderer.invoke("chat:sendStream", botId, content, sessionId),
     cancel: (sessionId: string, opts?: { cascade?: boolean }) => ipcRenderer.invoke("chat:cancel", sessionId, opts),
-    listDelegations: (sessionId?: string) => ipcRenderer.invoke("chat:listDelegations", sessionId) as Promise<Array<{ runId: string; parentSessionId: string; fromBotId: string; toBotId: string; toBotName: string; preview: string; startedAt: number }>>,
+    listDelegations: (sessionId?: string) => ipcRenderer.invoke("chat:listDelegations", sessionId) as Promise<Array<{
+      runId: string;
+      parentSessionId: string;
+      childSessionId?: string;
+      fromBotId: string;
+      toBotId: string;
+      toBotName: string;
+      preview: string;
+      startedAt: number;
+      lastActivityAt: number;
+      currentTool?: string;
+      currentToolSummary?: string;
+      lastActivityPreview?: string;
+      stepCount: number;
+    }>>,
     cancelDelegation: (runId: string) => ipcRenderer.invoke("chat:cancelDelegation", runId) as Promise<{ ok: boolean }>,
-    steer: (sessionId: string, text: string) => ipcRenderer.invoke("chat:steer", sessionId, text) as Promise<{ ok: boolean; queued: number }>,
+    steer: (
+      sessionId: string,
+      text: string,
+      opts?: { target?: "auto" | "master" | "children" | string },
+    ) => ipcRenderer.invoke("chat:steer", sessionId, text, opts) as Promise<{
+      ok: boolean;
+      queued: number;
+      mode?: "status_snapshot" | "steered_children" | "steered_master" | "steered_both";
+      deliveredTo?: string[];
+      message?: string;
+      error?: string;
+    }>,
   },
   bus: {
     send: (fromId: string, toId: string, text: string) => ipcRenderer.invoke("bus:send", fromId, toId, text),
@@ -487,8 +514,24 @@ const api = {
         preferredTier?: "lite" | "balanced" | "enterprise";
         strictIsolation?: boolean;
         providerId?: string;
+        allTiers?: boolean;
       },
     ) => ipcRenderer.invoke("orgArchitect:generate", scenario, opts) as Promise<any>,
+    diagnose: () => ipcRenderer.invoke("orgArchitect:diagnose") as Promise<{
+      score: number;
+      analyzedBots: number;
+      suggestions: Array<{
+        id: string;
+        severity: "high" | "medium" | "low";
+        kind: string;
+        title: string;
+        evidence: string;
+        recommendation: string;
+        targetBotId?: string;
+        patch?: Record<string, unknown>;
+      }>;
+      generatedAt: number;
+    }>,
     refine: (input: {
       scenario: string;
       instruction: string;
@@ -660,6 +703,63 @@ const api = {
     chat: (presenceId: string, text: string, sessionId?: string) => ipcRenderer.invoke("realm:chat", presenceId, text, sessionId),
     messages: (sessionId: string) => ipcRenderer.invoke("realm:messages", sessionId),
     sessions: (presenceId: string) => ipcRenderer.invoke("realm:sessions", presenceId),
+    // 灵境 2.0 空间指挥舱扩展
+    cameraAccess: () => ipcRenderer.invoke("realm:cameraAccess") as Promise<{ granted: boolean; status: string }>,
+    mediaStatus: () => ipcRenderer.invoke("realm:mediaStatus") as Promise<{
+      camera: string;
+      microphone: string;
+      screen: string;
+      airGapMode: boolean;
+      live2dAvailable: boolean;
+    }>,
+    screenSources: () => ipcRenderer.invoke("realm:screenSources") as Promise<Array<{ id: string; name: string; kind: "screen" | "window"; thumbnail: string }>>,
+    captureScreenFrame: (sourceId?: string) => ipcRenderer.invoke("realm:captureScreenFrame", sourceId) as Promise<{ id: string; name: string; dataUrl: string } | null>,
+    spatialSettings: (patch?: Record<string, unknown>) => ipcRenderer.invoke("realm:spatialSettings", patch),
+    hudDispatch: (cmd: Record<string, unknown>) => ipcRenderer.invoke("realm:hudDispatch", cmd),
+    streamChat: (req: {
+      turnId?: string;
+      mode: "spatial" | "presence";
+      botId?: string;
+      presenceId?: string;
+      sessionId?: string;
+      text: string;
+      images?: string[];
+      speak?: boolean;
+      visionPolicy?: "on-demand" | "adaptive" | "always" | "off";
+      explicitScan?: boolean;
+      motionDelta?: number;
+    }) => ipcRenderer.invoke("realm:streamChat", req) as Promise<{ ok: boolean; turnId: string; sessionId: string; botId?: string; text: string; visionReason?: string }>,
+    abortTurn: (turnId?: string) => ipcRenderer.invoke("realm:abortTurn", turnId) as Promise<{ ok: boolean; aborted: number }>,
+    realtimeConfig: (cfg?: Record<string, unknown>) => ipcRenderer.invoke("realm:realtimeConfig", cfg),
+    realtimeConnect: (opts?: { sessionId?: string; systemPrompt?: string; presenceId?: string; protocol?: "stream-pipeline" | "gemini-live" | "openai-realtime" }) => ipcRenderer.invoke("realm:realtimeConnect", opts) as Promise<{ ok: boolean; sessionId?: string; protocol: string }>,
+    realtimeSendAudio: (pcmBase64: string, sampleRate?: number) => ipcRenderer.invoke("realm:realtimeSendAudio", pcmBase64, sampleRate),
+    realtimeSendFrame: (jpegBase64: string) => ipcRenderer.invoke("realm:realtimeSendFrame", jpegBase64),
+    realtimeSendText: (text: string) => ipcRenderer.invoke("realm:realtimeSendText", text),
+    realtimeInterrupt: () => ipcRenderer.invoke("realm:realtimeInterrupt"),
+    realtimeDisconnect: () => ipcRenderer.invoke("realm:realtimeDisconnect"),
+    saveVisualMemory: (input: {
+      botId: string;
+      title: string;
+      summary: string;
+      decisions?: string[];
+      createIssue?: boolean;
+      frameDataUrl?: string;
+    }) => ipcRenderer.invoke("realm:saveVisualMemory", input) as Promise<{ ok: boolean; memorySaved: boolean; issueId?: string }>,
+    visionModelsStatus: () =>
+      ipcRenderer.invoke("realm:visionModelsStatus") as Promise<{
+        wasmBaseUrl: string;
+        airGapMode: boolean;
+        models: Array<{ id: "selfie" | "face" | "hand"; label: string; fileName: string; approxMb: number; cached: boolean; sizeBytes: number; modelUrl: string }>;
+      }>,
+    ensureVisionModels: (ids?: Array<"selfie" | "face" | "hand">) =>
+      ipcRenderer.invoke("realm:ensureVisionModels", ids) as Promise<{
+        ok: boolean;
+        wasmBaseUrl: string;
+        models: Array<{ id: "selfie" | "face" | "hand"; label: string; fileName: string; approxMb: number; cached: boolean; sizeBytes: number; modelUrl: string }>;
+        downloaded: string[];
+      }>,
+    importLive2dModel: () =>
+      ipcRenderer.invoke("realm:importLive2dModel") as Promise<{ ok: boolean; id: string; name: string; model: string } | null>,
   },
   memory: {
     list: (botId: string) => ipcRenderer.invoke("memory:list", botId),
@@ -1070,21 +1170,60 @@ const api = {
     journalInterrupted: () => ipcRenderer.invoke("extreme:journalInterrupted") as Promise<Array<{ runId: string; kind: string; botId: string; sessionId: string; issueId?: string; prompt: string; updatedAt: number; steps: Array<{ at: number; phase: string; tool?: string }> }>>,
     journalDismiss: (runId: string) => ipcRenderer.invoke("extreme:journalDismiss", runId),
     journalResume: (runId: string) => ipcRenderer.invoke("extreme:journalResume", runId) as Promise<{ ok: boolean; sessionId?: string; error?: string }>,
-    governorGet: () => ipcRenderer.invoke("extreme:governorGet") as Promise<{ maxDailyTokens: number; maxSessionTurns: number; maxToolRoundsPerTurn?: number; airGapMode: boolean; dryRunMode: boolean; requireTouchIdHighRisk: boolean; autoRouteFastModel: boolean; seatbeltSandbox: boolean; autoSnapshotBeforeShell: boolean; delegationIdleTimeoutSec?: number; delegationMaxTimeoutMin?: number; preferMatureCliForCoding?: boolean; enableSmartTierRouting?: boolean; maxParallelSubagents?: number }>,
+    governorGet: () => ipcRenderer.invoke("extreme:governorGet") as Promise<{ maxDailyTokens: number; maxSessionTurns: number; maxToolRoundsPerTurn?: number; airGapMode: boolean; dryRunMode: boolean; requireTouchIdHighRisk: boolean; autoRouteFastModel: boolean; seatbeltSandbox: boolean; autoSnapshotBeforeShell: boolean; delegationIdleTimeoutSec?: number; delegationMaxTimeoutMin?: number; preferMatureCliForCoding?: boolean; enableSmartTierRouting?: boolean; maxParallelSubagents?: number; fastProviderId?: string; codingProviderId?: string; oracleProviderId?: string; defaultCodingEngine?: "opencode-sdk" | "codex-sdk" | "claude-sdk" | "local-cli" }>,
     governorSet: (patch: Record<string, unknown>) => ipcRenderer.invoke("extreme:governorSet", patch),
     routerStatus: () => ipcRenderer.invoke("extreme:routerStatus") as Promise<{
       preferMatureCliForCoding: boolean;
       enableSmartTierRouting: boolean;
       maxParallelSubagents: number;
+      tierPins?: {
+        fastProviderId?: string;
+        codingProviderId?: string;
+        oracleProviderId?: string;
+      };
       tiers: {
-        fast: { providerId: string; name: string; model?: string; reason: string } | null;
-        coding: { providerId: string; name: string; model?: string; reason: string } | null;
-        oracle: { providerId: string; name: string; model?: string; reason: string } | null;
+        fast: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
+        coding: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
+        oracle: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
       };
       readyClis: Array<{ id: string; label: string; healthy: boolean; cooldownSecLeft: number; lastError?: string; rankScore: number }>;
       providerCircuits: Array<{ id: string; healthy: boolean; cooldownSecLeft: number; lastError?: string }>;
     }>,
     routerResetHealth: () => ipcRenderer.invoke("extreme:routerResetHealth") as Promise<{ ok: boolean }>,
+    upstreamSdkStatus: () => ipcRenderer.invoke("extreme:upstreamSdkStatus") as Promise<{
+      defaultEngine: "opencode-sdk" | "codex-sdk" | "claude-sdk" | "local-cli";
+      packages: Array<{
+        id: "opencode-sdk" | "codex-sdk" | "claude-sdk";
+        label: string;
+        npmPackages: string[];
+        version: string;
+        binaryReady: boolean;
+        binaryPath?: string;
+        supportsCustomBaseUrl: boolean;
+        license: string;
+      }>;
+    }>,
+    upstreamSdkUpgrade: () => ipcRenderer.invoke("extreme:upstreamSdkUpgrade") as Promise<{
+      ok: boolean;
+      output: string;
+      snapshot: {
+        defaultEngine: "opencode-sdk" | "codex-sdk" | "claude-sdk" | "local-cli";
+        packages: Array<{
+          id: "opencode-sdk" | "codex-sdk" | "claude-sdk";
+          label: string;
+          npmPackages: string[];
+          version: string;
+          binaryReady: boolean;
+          binaryPath?: string;
+          supportsCustomBaseUrl: boolean;
+          license: string;
+        }>;
+      };
+    }>,
+    worktreeMerge: (input: { repoPath: string; worktreePath: string; branch: string; cleanup?: boolean }) =>
+      ipcRenderer.invoke("extreme:worktreeMerge", input) as Promise<{ ok: boolean; commits?: number; conflict?: boolean; summary?: string; error?: string }>,
+    worktreeDiscard: (input: { repoPath: string; worktreePath: string; branch?: string }) =>
+      ipcRenderer.invoke("extreme:worktreeDiscard", input) as Promise<{ ok: boolean; error?: string }>,
     snapshotCapture: (workspaceDir: string, label?: string) => ipcRenderer.invoke("extreme:snapshotCapture", workspaceDir, label),
     snapshotList: () => ipcRenderer.invoke("extreme:snapshotList") as Promise<Array<{ id: string; label: string; workspaceDir: string; cow: boolean; fileCount: number; createdAt: number }>>,
     snapshotRestore: (snapshotId: string) => ipcRenderer.invoke("extreme:snapshotRestore", snapshotId) as Promise<{ ok: boolean; restoredDir?: string; error?: string }>,
@@ -1097,7 +1236,7 @@ const api = {
     dlpScrub: (text: string) => ipcRenderer.invoke("extreme:dlpScrub", text) as Promise<{ text: string; redactedCount: number; findings: string[] }>,
     touchIdStatus: () => ipcRenderer.invoke("extreme:touchIdStatus") as Promise<{ available: boolean }>,
     touchIdAuth: (reason?: string) => ipcRenderer.invoke("extreme:touchIdAuth", reason) as Promise<{ ok: boolean; unavailable?: boolean; error?: string }>,
-    tearOffStage: (mode: "diffs" | "timeline" | "artifact" | "plugins" | "board", ctx?: { botId?: string; sessionId?: string }) => ipcRenderer.invoke("extreme:tearOffStage", mode, ctx),
+    tearOffStage: (mode: "diffs" | "timeline" | "artifact" | "plugins" | "board" | "realm" | "realm-mini", ctx?: { botId?: string; sessionId?: string }) => ipcRenderer.invoke("extreme:tearOffStage", mode, ctx),
     evolveRecord: (input: { botId: string; kind: "diff_rework" | "undo" | "steer"; note: string; path?: string }) => ipcRenderer.invoke("extreme:evolveRecord", input),
     evolvePending: (botId?: string) => ipcRenderer.invoke("extreme:evolvePending", botId) as Promise<Array<{ id: string; botId: string; rule: string; sourceKind: string; createdAt: number }>>,
     evolvePromote: (id: string) => ipcRenderer.invoke("extreme:evolvePromote", id),
@@ -1118,6 +1257,63 @@ const api = {
     localMcpRotateToken: () => ipcRenderer.invoke("extreme:localMcpRotateToken"),
     localMcpWriteClient: (target: "cursor" | "claude_code" | "claude_desktop" | "windsurf" | "antigravity" | "vscode") =>
       ipcRenderer.invoke("extreme:localMcpWriteClient", target) as Promise<{ ok: boolean; path: string; backupPath?: string; message: string }>,
+    missionStatus: (sessionId: string) =>
+      ipcRenderer.invoke("extreme:missionStatus", sessionId) as Promise<{
+        contract: {
+          missionId: string;
+          title: string;
+          goal: string;
+          domain: string;
+          deliverables: Array<{ id: string; title: string; kind: string; passes: boolean; evidence?: string; lastError?: string; awaitingDecisionId?: string }>;
+          latestVerify?: { level: string; ok: boolean; summary: string; screenshots?: string[]; at: number };
+        } | null;
+        roi: { coordCalls: number; productiveCalls: number; coordMs: number; productiveMs: number; rollupProductiveMs?: number; productivePct: number; updatedAt: number };
+        autopilot?: {
+          missionId: string;
+          status: string;
+          waveIndex: number;
+          maxWaves: number;
+          activeWaveDeliverableIds: string[];
+          parkReason?: string;
+          lastHandoffPath?: string;
+        } | null;
+        pendingDecisionsCount?: number;
+      }>,
+    missionVerify: (sessionId: string, maxLevel?: "L0" | "L1" | "L2") =>
+      ipcRenderer.invoke("extreme:missionVerify", sessionId, maxLevel) as Promise<{ ok: boolean; report?: any; contract?: any }>,
+    missionInitFromDraft: (input: { sessionId: string; botId: string; workspaceDir?: string; autoStartAutopilot?: boolean; draft: any }) =>
+      ipcRenderer.invoke("extreme:missionInitFromDraft", input) as Promise<{ ok: boolean; contract?: any; autopilot?: any; error?: string }>,
+    groupCompileMission: (groupIdOrName: string, sessionId?: string) =>
+      ipcRenderer.invoke("extreme:groupCompileMission", groupIdOrName, sessionId) as Promise<{ ok: boolean; count?: number; error?: string; contract?: any }>,
+    decisionsList: (opts?: { status?: "pending" | "resolved" | "dismissed"; sessionId?: string }) =>
+      ipcRenderer.invoke("extreme:decisionsList", opts) as Promise<Array<{
+        id: string;
+        missionId?: string;
+        sessionId: string;
+        botId: string;
+        botName: string;
+        deliverableId?: string;
+        title: string;
+        context: string;
+        options: Array<{ id: string; label: string; impact?: string }>;
+        blocking: boolean;
+        status: "pending" | "resolved" | "dismissed";
+        chosenOptionId?: string;
+        chosenLabel?: string;
+        note?: string;
+        createdAt: number;
+        resolvedAt?: number;
+      }>>,
+    decisionResolve: (id: string, optionId: string, note?: string) =>
+      ipcRenderer.invoke("extreme:decisionResolve", id, optionId, note) as Promise<{ ok: boolean; item?: any; error?: string }>,
+    decisionDismiss: (id: string) =>
+      ipcRenderer.invoke("extreme:decisionDismiss", id) as Promise<{ ok: boolean }>,
+    autopilotStart: (input: { sessionId: string; botId?: string; maxWaves?: number; workspaceDir?: string; leaseRoots?: string[] }) =>
+      ipcRenderer.invoke("extreme:autopilotStart", input) as Promise<{ ok: boolean; state?: any; error?: string }>,
+    autopilotStop: (missionId: string) =>
+      ipcRenderer.invoke("extreme:autopilotStop", missionId) as Promise<{ ok: boolean }>,
+    autopilotStatus: (missionId?: string) =>
+      ipcRenderer.invoke("extreme:autopilotStatus", missionId) as Promise<any>,
   },
   plugins: {
     snapshot: () => ipcRenderer.invoke("plugins:snapshot") as Promise<any>,
@@ -1316,6 +1512,13 @@ const exposedBridge = {
   onPluginInstallProgress: on("plugins:install-progress"),
   onOpenOrgArchitect: on("org:openArchitect"),
   onOrgArchitectProgress: on("orgArchitect:progress"),
+  onDecisionsChanged: on("decisions:changed"),
+  onAutopilotChanged: on("autopilot:changed"),
+  onRealmHud: on("realm:hud-command"),
+  onRealmStreamDelta: on("realm:stream-delta"),
+  onRealmRealtime: on("realm:realtime-event"),
+  onRealmSummon: on("realm:summon"),
+  onRealmModelProgress: on("realm:model-progress"),
   theme: {
     set: (mode: "auto" | "light" | "dark") => ipcRenderer.send("theme:set", mode),
   },

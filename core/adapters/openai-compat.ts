@@ -21,6 +21,10 @@ export interface CompletionRequest {
   retries?: number;
   /** 本轮工具循环：接在 user 之后的 assistant(tool_calls) / tool 结果 / 追加的 user 消息 */
   tail?: WireTurn[];
+  /** Clean-Exit Adaptive Resume：本机 CLI 对话复用上一洁净退出轮的 session_id */
+  cliResumeId?: string;
+  /** 捕获本机 CLI 对话返回的 session_id */
+  _onCliSessionId?: (id: string) => void;
 }
 
 export type WireTurn =

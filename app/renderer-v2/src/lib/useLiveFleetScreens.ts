@@ -26,6 +26,8 @@ interface RawHostScreenEntry {
  * - 流式文本预览以 220ms 节流并在内存态与宿主画面合成，彻底杜绝 @everyone 并发广播时卡死 UI
  */
 export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScreenCardData> {
+  const isMissionActive = useAppStore((s) => s.space === "mission");
+  const activeEnabled = enabled && isMissionActive;
   const bots = useAppStore((s) => s.bots);
   const botStatuses = useAppStore((s) => s.botStatuses);
   const streaming = useAppStore((s) => s.streaming);
@@ -40,9 +42,9 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
 
   const botIdsKey = useMemo(() => bots.map((b) => b.id).join(","), [bots]);
 
-  // 1. 低频宿主画面轮询（仅依赖 enabled 与 bot 列表变化，严禁依赖 streaming / botStatuses）
+  // 1. 低频宿主画面轮询（仅依赖 activeEnabled 与 bot 列表变化，切离总控保活隐藏时立即停轮询）
   useEffect(() => {
-    if (!enabled) return;
+    if (!activeEnabled) return;
     let cancelled = false;
     let runningPoll = false;
 
@@ -141,7 +143,7 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
       cancelled = true;
       clearInterval(timer);
     };
-  }, [enabled, botIdsKey]);
+  }, [activeEnabled, botIdsKey]);
 
   // 2. 流式文本预览以 240ms 节流同步到微缩屏，避免 8 路并发流式输出触发 60fps 全画布重绘
   const streamingRef = useRef(streaming);
@@ -149,7 +151,7 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
   const hasStreaming = Object.keys(streaming).length > 0;
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!activeEnabled) return;
     const extract = () => {
       const next: Record<string, string> = {};
       for (const d of Object.values(streamingRef.current)) {
@@ -174,7 +176,7 @@ export function useLiveFleetScreens(enabled: boolean): Record<string, FleetScree
     if (!hasStreaming) return;
     const timer = setInterval(extract, 240);
     return () => clearInterval(timer);
-  }, [enabled, hasStreaming]);
+  }, [activeEnabled, hasStreaming]);
 
   // 3. 纯内存合成最终屏幕数据（零 IPC 开销）
   return useMemo(() => {

@@ -5,6 +5,7 @@
  */
 import type { IpcMainInvokeEvent } from "electron";
 import type { StreamBlock } from "../app/preload";
+import type { HudProjectCommand, RealmRealtimeEvent, RealmStreamDeltaEvent } from "./realm-hud";
 
 export interface IpcEventMap {
   "pet:event": {
@@ -77,6 +78,18 @@ export interface IpcEventMap {
     thinkingChars: number;
     outputChars: number;
     elapsedMs: number;
+  };
+  "realm:hud-command": HudProjectCommand;
+  "realm:stream-delta": RealmStreamDeltaEvent;
+  "realm:realtime-event": RealmRealtimeEvent;
+  "realm:summon": { mini?: boolean };
+  "realm:model-progress": {
+    id: "selfie" | "face" | "hand";
+    phase: "downloading" | "ready" | "error";
+    receivedBytes: number;
+    totalBytes: number;
+    pct: number;
+    error?: string;
   };
 }
 

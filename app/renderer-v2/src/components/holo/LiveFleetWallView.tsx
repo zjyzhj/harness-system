@@ -17,6 +17,7 @@ type FleetFilter = "all" | "live" | "waiting";
  * 吸顶毛玻璃筛选栏 + Bento 实时多屏矩阵（浏览器画面 / Coding CLI 终端 / 个体指纹全息 HUD）+ 可直接下达指令的 Spotlight 接管弹窗。
  */
 export function LiveFleetWallView({ fleetCheckpoints }: { fleetCheckpoints?: CheckpointItem[] } = {}) {
+  const isMissionActive = useAppStore((s) => s.space === "mission");
   const bots = useAppStore((s) => s.bots);
   const issues = useAppStore((s) => s.issues);
   const sessionCheckpoints = useAppStore((s) => s.checkpoints);
@@ -42,9 +43,9 @@ export function LiveFleetWallView({ fleetCheckpoints }: { fleetCheckpoints?: Che
     [bots, issues, checkpoints],
   );
 
-  // Esc 快捷关闭 Spotlight 放大弹窗
+  // Esc 快捷关闭 Spotlight 放大弹窗（切离总控保活隐藏时暂停监听）
   useEffect(() => {
-    if (!spotlightBotId) return;
+    if (!spotlightBotId || !isMissionActive) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -53,7 +54,7 @@ export function LiveFleetWallView({ fleetCheckpoints }: { fleetCheckpoints?: Che
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [spotlightBotId]);
+  }, [spotlightBotId, isMissionActive]);
 
   const visibleBots = useMemo(() => {
     return bots.filter((b) => {

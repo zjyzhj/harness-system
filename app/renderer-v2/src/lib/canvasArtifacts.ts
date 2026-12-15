@@ -5,6 +5,10 @@ export interface ArtifactLike {
   code: string;
   filePath?: string;
   imageSrc?: string;
+  /** 附件提取正文路径（用于 .docx/.xlsx 等二进制文档的只读文本预览兜底） */
+  textPath?: string;
+  /** 文件字节大小（可选，用于二进制文件信息卡片展示） */
+  size?: number;
   source?: string;
 }
 
@@ -82,18 +86,54 @@ const EXT_LANG_MAP: Record<string, string> = {
   toml: "toml",
   xml: "xml",
   plist: "xml",
+  txt: "text",
+  log: "text",
+  conf: "text",
+  ini: "ini",
+  env: "bash",
+  c: "c",
+  h: "c",
+  cpp: "cpp",
+  hpp: "cpp",
+  cc: "cpp",
+  cs: "csharp",
+  php: "php",
+  vue: "html",
+  svelte: "html",
+  graphql: "graphql",
+  gql: "graphql",
+  proto: "protobuf",
+  diff: "diff",
+  patch: "diff",
   png: "image",
   jpg: "image",
   jpeg: "image",
   webp: "image",
   gif: "image",
   bmp: "image",
+  ico: "image",
+  avif: "image",
+  pdf: "pdf",
+  mp4: "video",
+  mov: "video",
+  m4v: "video",
+  webm: "video",
+  mkv: "video",
+  avi: "video",
+  mp3: "audio",
+  wav: "audio",
+  m4a: "audio",
+  aac: "audio",
+  flac: "audio",
+  ogg: "audio",
 };
 
-const VISUAL_LANGS = new Set(["html", "svg", "mermaid", "json", "csv", "markdown", "md", "image"]);
+const VISUAL_LANGS = new Set(["html", "svg", "mermaid", "json", "csv", "markdown", "md", "image", "pdf", "video", "audio"]);
+const DIRECT_MEDIA_LANGS = new Set(["image", "pdf", "video", "audio"]);
 
 export function inferLanguageFromPath(filePath: string): string {
-  const base = filePath.split(/[\\/]/).pop() ?? "";
+  const clean = stripFileHashAndQuery(filePath);
+  const base = clean.split(/[\\/]/).pop() ?? "";
   const dot = base.lastIndexOf(".");
   if (dot < 0) return "text";
   const ext = base.slice(dot + 1).toLowerCase();
@@ -110,6 +150,30 @@ export function normalizeArtifactLang(lang: string): string {
 
 export function isVisualArtifactLang(lang: string): boolean {
   return VISUAL_LANGS.has(normalizeArtifactLang(lang));
+}
+
+export function isDirectMediaLang(lang: string): boolean {
+  return DIRECT_MEDIA_LANGS.has(normalizeArtifactLang(lang));
+}
+
+export function stripFileHashAndQuery(p: string): string {
+  return String(p || "").trim().replace(/[?#].*$/, "");
+}
+
+/** 将 file:// URL 或本地路径归一化为本机文件路径 */
+export function normalizeLocalFilePath(raw: string): string {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\/(?:localhost)?/i, "");
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      /* keep raw */
+    }
+  }
+  s = stripFileHashAndQuery(s);
+  return s;
 }
 
 function smartCodeTitle(lang: string, code: string, fallbackIndex: number): string {
@@ -139,10 +203,41 @@ function smartCodeTitle(lang: string, code: string, fallbackIndex: number): stri
   return `代码产物 (${l.toUpperCase()}) #${fallbackIndex}`;
 }
 
-function toFileUrl(p: string): string {
+export function toFileUrl(p: string): string {
   if (!p) return "";
   if (/^(?:data:|https?:|file:)/i.test(p)) return p;
   return `file://${encodeURI(p).replace(/#/g, "%23").replace(/\?/g, "%3F")}`;
+}
+
+/** 根据本地文件路径构建统一的画布产物描述（图片/PDF/音视频直出，文本/代码按需读取） */
+export function createFileArtifact(opts: {
+  path: string;
+  name?: string;
+  textPath?: string;
+  size?: number;
+  id?: string;
+  msgIdx?: number;
+  createdAt?: number;
+}): CanvasArtifact {
+  const fp = normalizeLocalFilePath(opts.path);
+  const lang = inferLanguageFromPath(fp);
+  const fallbackName = fp.split(/[\\/]/).slice(-2).join("/") || fp;
+  const title = (opts.name && opts.name.trim()) || fallbackName;
+  const isMedia = isDirectMediaLang(lang);
+  return {
+    id: opts.id || `file-${fp}`,
+    source: lang === "image" ? "image" : "checkpoint",
+    title,
+    language: lang,
+    code: isMedia ? fp : "",
+    filePath: fp,
+    imageSrc: isMedia ? toFileUrl(fp) : undefined,
+    textPath: opts.textPath || undefined,
+    size: typeof opts.size === "number" ? opts.size : undefined,
+    lazyFile: !isMedia,
+    msgIdx: opts.msgIdx,
+    createdAt: opts.createdAt,
+  };
 }
 
 function resolveImgFromBlock(b: any): { src: string; alt: string; path?: string } | null {
@@ -277,40 +372,18 @@ export function collectSessionArtifacts(
           );
         }
       } else if (b.type === "file" && typeof b.path === "string" && b.path.trim()) {
-        const fp = b.path.trim();
-        const lang = inferLanguageFromPath(fp);
-        const name = fp.split(/[\\/]/).pop() || fp;
-        if (lang === "image") {
-          pushUnique(
-            {
-              id: `file-img-${msgIdx}-${bi}`,
-              source: "image",
-              title: name,
-              language: "image",
-              code: fp,
-              imageSrc: toFileUrl(fp),
-              filePath: fp,
-              msgIdx: msgIdx >= 0 ? msgIdx : undefined,
-              createdAt,
-            },
-            `img:${fp}`,
-          );
-        } else {
-          pushUnique(
-            {
-              id: `file-${msgIdx}-${bi}`,
-              source: "checkpoint",
-              title: name,
-              language: lang,
-              code: "",
-              filePath: fp,
-              lazyFile: true,
-              msgIdx: msgIdx >= 0 ? msgIdx : undefined,
-              createdAt,
-            },
-            `file:${fp}`,
-          );
-        }
+        const fp = normalizeLocalFilePath(b.path);
+        const name = (typeof b.name === "string" && b.name.trim()) || fp.split(/[\\/]/).pop() || fp;
+        const item = createFileArtifact({
+          path: fp,
+          name,
+          textPath: typeof b.textPath === "string" ? b.textPath : undefined,
+          size: typeof b.size === "number" ? b.size : undefined,
+          id: `file-${msgIdx}-${bi}`,
+          msgIdx: msgIdx >= 0 ? msgIdx : undefined,
+          createdAt,
+        });
+        pushUnique(item, item.language === "image" ? `img:${fp}` : `file:${fp}`);
       }
     }
   };
@@ -342,37 +415,14 @@ export function collectSessionArtifacts(
   for (const cp of latestCpByPath.values()) {
     const lang = inferLanguageFromPath(cp.path);
     const shortName = cp.path.split(/[\\/]/).slice(-2).join("/");
-    if (lang === "image") {
-      pushUnique(
-        {
-          id: `cp-img-${cp.id}`,
-          source: "image",
-          title: shortName,
-          language: "image",
-          code: cp.path,
-          imageSrc: toFileUrl(cp.path),
-          filePath: cp.path,
-          createdAt: cp.createdAt,
-          diffStats: { added: cp.added, removed: cp.removed, existed: cp.existed },
-        },
-        `img:${cp.path}`,
-      );
-    } else {
-      pushUnique(
-        {
-          id: `cp-${cp.id}`,
-          source: "checkpoint",
-          title: shortName,
-          language: lang,
-          code: "",
-          filePath: cp.path,
-          lazyFile: true,
-          createdAt: cp.createdAt,
-          diffStats: { added: cp.added, removed: cp.removed, existed: cp.existed },
-        },
-        `file:${cp.path}`,
-      );
-    }
+    const item = createFileArtifact({
+      path: cp.path,
+      name: shortName,
+      id: lang === "image" ? `cp-img-${cp.id}` : `cp-${cp.id}`,
+      createdAt: cp.createdAt,
+    });
+    item.diffStats = { added: cp.added, removed: cp.removed, existed: cp.existed };
+    pushUnique(item, lang === "image" ? `img:${cp.path}` : `file:${cp.path}`);
   }
 
   // 按优先级与时间排序：同一会话里，用户最想看的可视化/文档/截图排在前面，普通源码落盘文件按最新排在后面

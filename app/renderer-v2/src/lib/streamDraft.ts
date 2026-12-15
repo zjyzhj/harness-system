@@ -51,8 +51,11 @@ export function applyStreamBlockToDraft(prev: StreamDraft, chunk: any): StreamDr
   let roundAt = prev.roundAt;
 
   if (chunk?.type === "retract") {
-    while (blocks.length > roundAt && blocks[blocks.length - 1]?.type === "text") {
-      blocks.pop();
+    // 撤回本轮（roundAt 之后）所有已发出的 text 块（即使中间穿插了 thinking 块），彻底杜绝跨轮旁白重复
+    for (let i = blocks.length - 1; i >= roundAt; i--) {
+      if (blocks[i]?.type === "text") {
+        blocks.splice(i, 1);
+      }
     }
     if (typeof chunk.text === "string" && chunk.text) {
       blocks.push({ type: "text", text: chunk.text });
@@ -119,4 +122,26 @@ export function applyStreamBlockToDraft(prev: StreamDraft, chunk: any): StreamDr
     roundAt,
     ...summarizeDraftMetrics(blocks),
   };
+}
+
+export type RelayCardState = "queued" | "running" | "interrupted" | "done";
+
+/**
+ * 判定委派卡片（RelayCard）的真实状态：
+ * - 严格按锚定前缀或显式取消/停止句式识别失败/中断
+ * - 绝不对正文内容中的普通业务词（如“未完成”）误报“已中断”
+ */
+export function classifyRelayStatus(rawStatus: string | undefined, outStr: string, isStreaming?: boolean): RelayCardState {
+  const status = rawStatus ?? "done";
+  const out = outStr.trim();
+  const isActivelyRunning = Boolean(isStreaming) && status === "running";
+  if (isActivelyRunning && /^⏳\s*排队/.test(out)) return "queued";
+  if (isActivelyRunning) return "running";
+  const isInterruptedOrFailed =
+    (!isStreaming && status === "running") ||
+    status === "error" ||
+    status === "cancelled" ||
+    /^(?:❌|🛑|⏱|⏹)/.test(out) ||
+    /(?:^|回复：)\s*(?:（已取消）|（已停止）|（执行已停止)/.test(out);
+  return isInterruptedOrFailed ? "interrupted" : "done";
 }

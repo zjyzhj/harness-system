@@ -26,6 +26,8 @@ interface ProviderOption {
   id: string;
   name: string;
   model?: string;
+  kind?: string;
+  cliName?: string;
   isDefault?: boolean;
 }
 
@@ -39,6 +41,12 @@ const RESUME_OPTIONS: Array<{ id: "auto" | "always" | "once"; label: string; des
   { id: "auto", label: "智能续接", desc: "默认续上次会话，说「重做」时新开" },
   { id: "always", label: "始终续接", desc: "持续沿用同目录 CLI 上下文" },
   { id: "once", label: "每次新开", desc: "单次执行后不自动复用旧会话" },
+];
+
+const REASONING_OPTIONS: Array<{ id: "auto" | "always" | "off"; label: string; desc: string }> = [
+  { id: "auto", label: "复杂任务自动", desc: "长需求/规划/架构类任务自动先想后做" },
+  { id: "always", label: "始终开启", desc: "每轮均启用深度推理与收尾自检" },
+  { id: "off", label: "关闭主动思考", desc: "直接快速响应（原生推理模型除外）" },
 ];
 
 export function BotConfigModal() {
@@ -62,6 +70,7 @@ export function BotConfigModal() {
   const [systemPrompt, setSystemPrompt] = useState("");
   const [providerId, setProviderId] = useState("");
   const [modelOverride, setModelOverride] = useState("");
+  const [reasoning, setReasoning] = useState<"auto" | "always" | "off">("auto");
   const [agentCwd, setAgentCwd] = useState("");
   const [syncCwdToDept, setSyncCwdToDept] = useState(false);
   const [agentCli, setAgentCli] = useState("");
@@ -113,6 +122,7 @@ export function BotConfigModal() {
     setSystemPrompt(bot.systemPrompt || "");
     setProviderId(bot.providerId || "");
     setModelOverride(bot.model || "");
+    setReasoning(bot.reasoning ?? (bot.isMaster ? "auto" : "off"));
     setAgentCwd(bot.agentCwd || "");
     setSyncCwdToDept(false);
     setAgentCli(bot.agentCli || "");
@@ -253,6 +263,7 @@ export function BotConfigModal() {
         systemPrompt: systemPrompt.trim() || null,
         providerId: providerId || "",
         model: modelOverride.trim(),
+        reasoning,
         agentCwd: agentCwd.trim() || null,
         agentCli: agentCli || null,
         agentResume,
@@ -482,6 +493,36 @@ export function BotConfigModal() {
           </div>
 
           <div>
+            <label className="mb-1.5 flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
+              <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+              深度思考策略（与聊天底部按钮实时同步）
+            </label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {REASONING_OPTIONS.map((opt) => {
+                const active = reasoning === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setReasoning(opt.id)}
+                    className={`cursor-pointer rounded-xl border p-2 text-left transition-colors ${
+                      active
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--fg-primary)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-semibold">
+                      <span>{opt.label}</span>
+                      {active && <Check className="h-3 w-3 text-[var(--accent)]" />}
+                    </div>
+                    <div className="mt-0.5 text-[9.5px] leading-snug text-[var(--fg-muted)]">{opt.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
             <label className="mb-1 block font-medium text-[var(--fg-secondary)]">
               {isNonCodeRole ? "默认工作目录 / 资料库路径（可选）" : "默认工程工作目录（可选 · 各会话亦可独立绑定项目）"}
             </label>
@@ -521,20 +562,53 @@ export function BotConfigModal() {
             <div>
               <label className="mb-1 flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
                 <Terminal className="h-3.5 w-3.5 text-[var(--accent)]" />
-                专属 Coding CLI 外包引擎偏好
+                主力编码引擎偏好（严格对齐计费额度）
               </label>
               <select
                 value={agentCli}
                 onChange={(e) => setAgentCli(e.target.value)}
                 className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs outline-none focus:border-[var(--accent)]"
               >
-                <option value="">跟随全队默认 / 自动选用已就绪 CLI</option>
-                {cliOptions.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.label} ({c.bin}) — {c.ready ? `✓ 已就绪${c.version ? ` ${c.version.split(/\s+/)[0]}` : ""}` : c.installed ? "已装待登录" : "未安装"}
-                  </option>
-                ))}
+                <option value="">
+                  自动对齐当前模型额度（选 CLI 模型走该软件 CLI；选 API / Base URL 走内置官方 OpenCode SDK）
+                </option>
+                <optgroup label="内置官方开源 SDK（零分叉跟进上游 · 支持任意 Base URL + API Key）">
+                  <option value="opencode-sdk">官方 OpenCode SDK (opencode-ai + @opencode-ai/sdk) — ✓ 已内置就绪</option>
+                  <option value="codex-sdk">官方 OpenAI Codex SDK (@openai/codex-sdk) — ✓ 已内置</option>
+                  <option value="claude-sdk">官方 Claude Agent SDK (@anthropic-ai/claude-agent-sdk) — ✓ 已内置</option>
+                </optgroup>
+                <optgroup label="本机 Coding CLI（消耗对应软件自身登录订阅额度）">
+                  {[...cliOptions]
+                    .sort((a, b) => Number(b.ready) - Number(a.ready) || Number(b.installed) - Number(a.installed))
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.label} ({c.bin}) — {c.ready ? `✓ 已登录就绪${c.version ? ` ${c.version.split(/\s+/)[0]}` : ""}` : c.installed ? "已装待登录" : "本机未装"}
+                      </option>
+                    ))}
+                </optgroup>
               </select>
+              {(() => {
+                const effProv =
+                  (providerId ? providers.find((p) => p.id === providerId) : undefined) ??
+                  providers.find((p) => p.isDefault) ??
+                  providers[0];
+                const isCliProv = effProv?.kind === "cli";
+                if (!agentCli && isCliProv) {
+                  return (
+                    <div className="mt-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-emerald-700 dark:text-emerald-300">
+                      🟢 当前对话走<strong>「{effProv?.name || effProv?.cliName || "本机 CLI"}」软件 CLI 额度</strong>：对话、子分身与写代码将 100% 驱动该软件自身的 CLI 工作，绝不跨界消耗第三方 API Key 余额。
+                    </div>
+                  );
+                }
+                if (!agentCli && effProv) {
+                  return (
+                    <div className="mt-1.5 rounded-lg border border-indigo-500/25 bg-indigo-500/[0.07] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-indigo-700 dark:text-indigo-300">
+                      ⚡ 当前对话走<strong>「{effProv.name}」API / Base URL 额度</strong>：多文件工程改仓默认自动驱动内置官方 <code>opencode-ai + @opencode-ai/sdk</code> 注入该 Base URL 工作，无需安装外部 CLI。
+                    </div>
+                  );
+                }
+                return null;
+              })()}
             </div>
 
             <div>

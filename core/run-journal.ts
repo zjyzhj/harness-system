@@ -14,6 +14,8 @@ export interface JournalStep {
   at: number;
   phase: string;
   tool?: string;
+  callId?: string;
+  status?: string;
   summary?: string;
 }
 
@@ -104,7 +106,32 @@ export class DurableRunJournal {
     const rec = data.runs.find((r) => r.runId === runId);
     if (!rec) return;
     const now = Date.now();
-    rec.steps.push({ at: now, ...step });
+    const cleanSummary = step.summary ? step.summary.replace(/\s+/g, " ").trim().slice(0, 120) : undefined;
+    const prev = rec.steps[rec.steps.length - 1];
+    // 同一工具 callId 在 running 进度刷新时绝不重复刷盘洗空 40 步历史缓冲；状态迁移（running→ok/error）时原地更新
+    if (step.callId && prev?.callId === step.callId) {
+      if (prev.status === step.status) return;
+      prev.status = step.status;
+      if (cleanSummary) prev.summary = cleanSummary;
+      prev.at = now;
+      rec.updatedAt = now;
+      this.write(data);
+      return;
+    }
+    // 同 callId 历史条目存在（乱序并行完成）时就地更新状态而非重复追加
+    if (step.callId) {
+      const existing = rec.steps.find((s) => s.callId === step.callId);
+      if (existing) {
+        if (existing.status === step.status) return;
+        existing.status = step.status;
+        if (cleanSummary) existing.summary = cleanSummary;
+        existing.at = now;
+        rec.updatedAt = now;
+        this.write(data);
+        return;
+      }
+    }
+    rec.steps.push({ at: now, ...step, ...(cleanSummary ? { summary: cleanSummary } : {}) });
     if (rec.steps.length > 40) rec.steps = rec.steps.slice(-40);
     rec.updatedAt = now;
     this.write(data);

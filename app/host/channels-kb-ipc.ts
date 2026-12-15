@@ -9,6 +9,7 @@ import type { FileCheckpointStore } from "../../core/file-checkpoint";
 import type { LocalKnowledgeBase } from "../../core/local-rag";
 import type { ProviderCenter } from "../../core/provider-center";
 import type { BotRuntime } from "../../core/bot-runtime";
+import type { SelfEvolveLoop } from "../../core/self-evolve-loop";
 import { compactSession, getSessionContextStats } from "../../core/session-context";
 import type { Store } from "../../core/store";
 
@@ -20,28 +21,73 @@ export interface PowerToolsIpcDeps {
   checkpoints: FileCheckpointStore;
   knowledgeBase: LocalKnowledgeBase;
   sessionPlans: Map<string, { title?: string; steps: Array<{ title: string; status: string }>; updatedAt: number }>;
+  getSelfEvolve?: () => SelfEvolveLoop | null;
   getMainWin: () => BrowserWindow | null;
   sendUi: (channel: string, payload: unknown) => void;
 }
 
 export function registerPowerToolsIpc(deps: PowerToolsIpcDeps) {
-  const { home, store, providers, runtime, checkpoints, knowledgeBase, sessionPlans, getMainWin, sendUi } = deps;
+  const { home, store, providers, runtime, checkpoints, knowledgeBase, sessionPlans, getSelfEvolve, getMainWin, sendUi } = deps;
+
+  const recordUndoEvolve = (id: string) => {
+    const evolve = getSelfEvolve?.();
+    if (!evolve) return;
+    const rec = checkpoints.get(id);
+    if (!rec?.botId) return;
+    const shortName = rec.path.split(/[\\/]/).pop() || rec.path;
+    evolve.recordCorrection({
+      botId: rec.botId,
+      kind: "undo",
+      note: `用户撤销了对 ${shortName} 的改动（工具 ${rec.tool}），后续修改该文件须先核实上下文与影响范围`,
+      path: rec.path,
+    });
+  };
 
   // ---- 文件改动快照 & 一键撤销/重做/局部块回滚（File Checkpoint） ----
   ipcMain.handle("checkpoints:list", (_e, sessionId?: string) => checkpoints.list(sessionId ? String(sessionId) : undefined));
   ipcMain.handle("checkpoints:detail", (_e, id: string) => checkpoints.getFullDiff(String(id ?? "")));
   ipcMain.handle("checkpoints:netBySession", (_e, sessionId: string) => checkpoints.netBySession(String(sessionId ?? "")));
-  ipcMain.handle("checkpoints:undo", (_e, id: string, opts?: { force?: boolean }) => checkpoints.undo(String(id ?? ""), opts));
+  ipcMain.handle("checkpoints:undo", (_e, id: string, opts?: { force?: boolean }) => {
+    const safeId = String(id ?? "");
+    const res = checkpoints.undo(safeId, opts);
+    if (res?.ok) recordUndoEvolve(safeId);
+    return res;
+  });
   ipcMain.handle("checkpoints:redo", (_e, id: string, opts?: { force?: boolean }) => checkpoints.redo(String(id ?? ""), opts));
-  ipcMain.handle("checkpoints:revertHunk", (_e, id: string, hunkIndex: number, opts?: { force?: boolean }) =>
-    checkpoints.revertHunk(String(id ?? ""), Number(hunkIndex) || 0, opts));
-  ipcMain.handle("checkpoints:undoBatch", (_e, ids: string[], opts?: { force?: boolean }) => checkpoints.undoBatch(Array.isArray(ids) ? ids : [], opts));
+  ipcMain.handle("checkpoints:revertHunk", (_e, id: string, hunkIndex: number, opts?: { force?: boolean }) => {
+    const safeId = String(id ?? "");
+    const res = checkpoints.revertHunk(safeId, Number(hunkIndex) || 0, opts);
+    if (res?.ok) recordUndoEvolve(safeId);
+    return res;
+  });
+  ipcMain.handle("checkpoints:undoBatch", (_e, ids: string[], opts?: { force?: boolean }) => {
+    const safeIds = Array.isArray(ids) ? ids.map(String) : [];
+    const res = checkpoints.undoBatch(safeIds, opts);
+    if (res?.ok && safeIds[0]) recordUndoEvolve(safeIds[0]);
+    return res;
+  });
 
-  // ---- Agent 实时任务进度面板 ----
-  ipcMain.handle("plan:get", (_e, sessionId: string) => sessionPlans.get(String(sessionId || "")) ?? null);
+  // ---- Agent 实时任务进度面板（内存态优先，重启后自动回源磁盘持久化 SessionTodoLedger） ----
+  ipcMain.handle("plan:get", (_e, sessionId: string) => {
+    const sid = String(sessionId || "");
+    const mem = sessionPlans.get(sid);
+    if (mem && mem.steps.length > 0) return mem;
+    const persisted = runtime.getTodoLedger().get(sid);
+    if (persisted && persisted.steps.length > 0) {
+      const hydrated = {
+        title: persisted.title,
+        steps: persisted.steps.map((s) => ({ title: s.title, status: s.status })),
+        updatedAt: persisted.updatedAt,
+      };
+      sessionPlans.set(sid, hydrated);
+      return hydrated;
+    }
+    return mem ?? null;
+  });
   ipcMain.handle("plan:clear", (_e, sessionId: string) => {
     const sid = String(sessionId || "");
     sessionPlans.delete(sid);
+    runtime.getTodoLedger().clear(sid);
     sendUi("plan:state", { sessionId: sid, steps: [] });
     return { ok: true };
   });

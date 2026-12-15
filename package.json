@@ -51,7 +51,12 @@
     "zustand": "^5.1.0"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.346",
+    "@mediapipe/tasks-vision": "^1.4.0",
+    "@openai/codex-sdk": "^0.177.4",
+    "@opencode-ai/sdk": "^1.19.6",
     "@xterm/headless": "^6.0.0",
+    "opencode-ai": "^1.19.6",
     "qrcode": "^1.5.4"
   },
   "optionalDependencies": {
@@ -64,7 +69,15 @@
   "build": {
     "appId": "com.harness.bot",
     "files": ["dist/**", "assets/**", "package.json"],
-    "asarUnpack": ["node_modules/onnxruntime-node/**", "node_modules/sharp/**", "node_modules/@img/**"],
+    "asarUnpack": [
+      "node_modules/onnxruntime-node/**",
+      "node_modules/sharp/**",
+      "node_modules/@img/**",
+      "node_modules/@opencode-ai/**",
+      "node_modules/opencode-*",
+      "node_modules/@openai/**",
+      "node_modules/@anthropic-ai/**"
+    ],
     "directories": {
       "output": "release"
     },
@@ -84,6 +97,7 @@
       "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
         "NSMicrophoneUsageDescription": "语音输入需要使用麦克风",
+        "NSCameraUsageDescription": "灵境全息空间需要使用摄像头进行视频同框、视觉理解、面捕跟随与手势交互",
         "NSUserNotificationAlertStyle": "alert",
         "NSAppleEventsUsageDescription": "Bot 通过辅助功能操控本机应用",
         "NSScreenCaptureUsageDescription": "Bot 截屏以理解当前界面（电脑操控）"

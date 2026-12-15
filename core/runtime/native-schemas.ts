@@ -51,10 +51,23 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
     readOnly: false,
     schema: obj({
       path: { type: "string", description: "目标文件路径" },
-      old: { type: "string", description: "要替换的原始片段（须在文件中唯一匹配，除非 replaceAll=true）" },
+      old: { type: "string", description: "要替换的原始片段（支持空白/缩进容错唯一匹配，除非 replaceAll=true）" },
       new: { type: "string", description: "替换后的新片段" },
       replaceAll: { type: "boolean", description: "是否替换全部匹配项（默认 false）" },
-      content: { type: "string", description: "整文件覆盖内容（与 old/new 二选一）" },
+      edits: {
+        type: "array",
+        description: "同一文件多处原子批量编辑（全成功才落盘，推荐替代多次单点 fs.edit）",
+        items: {
+          type: "object",
+          properties: {
+            old: { type: "string", description: "原始片段" },
+            new: { type: "string", description: "替换后片段" },
+            replaceAll: { type: "boolean", description: "是否替换全部匹配项" },
+          },
+          required: ["old", "new"],
+        },
+      },
+      content: { type: "string", description: "整文件覆盖内容（与 old/new 或 edits 二选一）" },
     }, ["path"]),
   },
   "fs.list": {
@@ -557,6 +570,7 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
       cwd: { type: "string", description: "可选工程根目录绝对路径（默认使用当前绑定工程目录）" },
       cli: { type: "string", description: "cli_worker 模式下可选指定 CLI（省略则由智能路由器自动优选健康旗舰 CLI）" },
       isolateWorktree: { type: "boolean", description: "cli_worker 模式下是否在独立 Git Worktree 分支中隔离施工（默认 false）" },
+      autoMerge: { type: "boolean", description: "启用 isolateWorktree 时，完工后是否自动无冲突合并回主仓库并清理临时目录（默认 true）" },
       command: { type: "string", description: "verify 模式下可选指定验收命令（如 bun test / swift build，省略则自动推导）" },
     }, ["mode", "task"]),
   },
@@ -566,7 +580,7 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
     schema: obj({
       tasks: {
         type: "array",
-        description: "并发派生的 2~8 个瞬态分身任务（同 Git 仓库的多个 cli_worker 将自动启用独立 Git Worktree 分支并行施工，零冲突）",
+        description: "并发派生的 2~8 个瞬态分身任务（同 Git 仓库的多个 cli_worker 将自动启用独立 Git Worktree 分支并行施工并在完工后自动无冲突合流回主工程）",
         items: {
           type: "object",
           properties: {
@@ -576,6 +590,7 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
             cwd: { type: "string", description: "可选工程目录绝对路径" },
             cli: { type: "string", description: "可选指定 Coding CLI" },
             isolateWorktree: { type: "boolean", description: "是否强制独立 Git Worktree" },
+            autoMerge: { type: "boolean", description: "完工后是否自动合流回主工程（默认 true）" },
             command: { type: "string", description: "verify 模式可选自定义验收命令" },
           },
           required: ["mode", "task"],
@@ -583,12 +598,143 @@ export const CORE_TOOL_META: Record<string, CoreToolMeta> = {
       },
     }, ["tasks"]),
   },
+  "worktree.list": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      cwd: { type: "string", description: "Git 主仓库路径（默认当前绑定工程目录）" },
+    }),
+  },
+  "worktree.merge": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      repoPath: { type: "string", description: "Git 主仓库绝对路径（可选，默认当前绑定工程目录）" },
+      worktreePath: { type: "string", description: "隔离 Worktree 目录绝对路径" },
+      branch: { type: "string", description: "要合并回主分支的 harness/* 分支名" },
+      cleanup: { type: "boolean", description: "合并成功后是否自动删除临时 Worktree 目录与分支（默认 true）" },
+      dryRun: { type: "boolean", description: "是否仅预检冲突而不实际合并（默认 false）" },
+    }, ["worktreePath", "branch"]),
+  },
+  "worktree.discard": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      repoPath: { type: "string", description: "Git 主仓库绝对路径（可选，默认当前绑定工程目录）" },
+      worktreePath: { type: "string", description: "要移除清理的隔离 Worktree 目录绝对路径" },
+      branch: { type: "string", description: "可选：一并删除的 harness/* 临时分支名" },
+    }, ["worktreePath"]),
+  },
   "router.status": {
     native: true,
     readOnly: true,
     schema: obj({
       query: { type: "string", description: "可选：传入任务描述以获取智能路由策略判定与部门分诊建议" },
     }),
+  },
+
+  // ---- v4 通用任务契约、分级验证与群决议编译工具 ----
+  "mission.init": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      title: { type: "string", description: "任务总标题" },
+      domain: {
+        type: "string",
+        enum: ["general", "research", "content", "commerce", "audit", "ops", "coding"],
+        description: "任务业务域（全行业通用）",
+      },
+      goalAncestry: { type: "array", items: { type: "string" }, description: "目标血统链（公司目标→项目目标→当前里程碑）" },
+      workspaceDir: { type: "string", description: "可选：产物落地目录绝对路径（自动镜像 .harness/mission.json）" },
+      deliverables: {
+        type: "array",
+        description: "可验收交付物契约清单（默认 passes=false，仅实测证据或独立验收可翻绿）",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            title: { type: "string" },
+            artifactPath: { type: "string" },
+            verifySpec: { type: "string" },
+            ownerBot: { type: "string" },
+            priority: { type: "string", enum: ["p0", "p1", "p2"] },
+          },
+          required: ["title"],
+        },
+      },
+      scopeBoundaries: { type: "array", items: { type: "string" }, description: "明确不做什么/红线边界" },
+    }, ["title", "deliverables"]),
+  },
+  "mission.status": {
+    native: true,
+    readOnly: true,
+    schema: obj({}),
+  },
+  "mission.verify": {
+    native: true,
+    readOnly: true,
+    schema: obj({
+      deliverableId: { type: "string", description: "可选：只验证单个交付物 ID（省略则验证当前契约）" },
+      cwd: { type: "string", description: "可选：工作目录绝对路径" },
+      level: { type: "string", enum: ["L0", "L1", "L2"], description: "分级验证档位（L0 存在/构建，L1 测试/来源，L2 视觉/模拟器截图）" },
+    }),
+  },
+  "mission.evaluate": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      evaluations: {
+        type: "array",
+        description: "批量验收结论列表",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            passes: { type: "boolean" },
+            evidence: { type: "string" },
+            lastError: { type: "string" },
+          },
+          required: ["id", "passes"],
+        },
+      },
+      deliverableId: { type: "string", description: "单个交付物 ID（与 evaluations 二选一）" },
+      passes: { type: "boolean", description: "单个交付物是否通过" },
+      evidence: { type: "string", description: "可核验的客观实测证据" },
+      workspaceDir: { type: "string", description: "可选：产物落地目录" },
+    }),
+  },
+  "group.compile_to_mission": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      group: { type: "string", description: "群聊名称或 ID" },
+      title: { type: "string", description: "可选：契约标题（默认使用群名）" },
+      domain: { type: "string", enum: ["general", "research", "content", "commerce", "audit", "ops", "coding"] },
+      workspaceDir: { type: "string", description: "可选：产物落地目录" },
+    }, ["group"]),
+  },
+  "human.decision": {
+    native: true,
+    readOnly: false,
+    schema: obj({
+      title: { type: "string", description: "简短明确的待拍板标题（如：是否保留「续命杯」宣传口径）" },
+      context: { type: "string", description: "关键上下文与风险背景（供人类快速决策）" },
+      deliverableId: { type: "string", description: "可选：关联的 MissionContract 交付物 ID（挂起该分支，其余无依赖分支继续推进）" },
+      blocking: { type: "boolean", description: "是否阻断当前分支继续执行（默认 true）" },
+      options: {
+        type: "array",
+        description: "供人类一键点选的结构化选项（2~5 项）",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "选项短码（如 A / B / C）" },
+            label: { type: "string", description: "选项文案" },
+            impact: { type: "string", description: "选择该项后的影响说明（可选）" },
+          },
+          required: ["id", "label"],
+        },
+      },
+    }, ["title", "options"]),
   },
 
   // ---- G21 AI Creator Mode 插件内省与自编程工具 ----
@@ -701,6 +847,26 @@ export function summarizeToolCall(tool: string, args?: Record<string, unknown>):
     }
     case "router.status":
       return a.query ? `智能路由分诊「${clip(a.query, 24)}」` : "查看三级认知路由与 CLI 健康矩阵";
+    case "mission.init": {
+      const ds = Array.isArray(a.deliverables) ? a.deliverables.length : 0;
+      return `冻结任务交付契约「${clip(a.title, 20)}」（${ds} 项）`;
+    }
+    case "mission.status":
+      return "查看任务契约与实时 ROI 状态";
+    case "mission.verify":
+      return `运行 ${a.level || "L0/L1"} 分级验证${a.deliverableId ? `（${a.deliverableId}）` : ""}`;
+    case "mission.evaluate":
+      return `验收交付物 ${clip(a.deliverableId, 12)} → ${a.passes ? "PASS" : "FAIL"}`;
+    case "group.compile_to_mission":
+      return `编译群聊「${clip(a.group, 18)}」决议为交付契约`;
+    case "human.decision":
+      return `发起异步拍板「${clip(a.title, 22)}」`;
+    case "worktree.list":
+      return `查看 Git Worktree 隔离分支列表`;
+    case "worktree.merge":
+      return `${a.dryRun ? "预检合并" : "合并"}隔离分支 ${clip(a.branch, 28)}`;
+    case "worktree.discard":
+      return `清理隔离工作树 ${base(a.worktreePath)}`;
     case "bot.broadcast": {
       const ts = Array.isArray(a.targets) ? a.targets.map(String).filter(Boolean) : [];
       return ts.length ? `并发咨询 ${ts.slice(0, 3).join("、")}${ts.length > 3 ? ` 等 ${ts.length} 位` : ""}` : "并发咨询团队专家";

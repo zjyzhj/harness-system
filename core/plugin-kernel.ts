@@ -255,28 +255,36 @@ export function buildPluginPanelHtmlDocument(opts: {
   config: Record<string, unknown>;
   themeMode?: "light" | "dark";
 }): string {
+  const isLight = opts.themeMode === "light";
   const sdkAndCss = `<style id="harness-native-ui-kit">
 :root {
-  color-scheme: ${opts.themeMode === "light" ? "light" : "dark"};
-  --h-bg: ${opts.themeMode === "light" ? "#f8fafc" : "#0e1117"};
-  --h-surface: ${opts.themeMode === "light" ? "#ffffff" : "#151923"};
-  --h-elevated: ${opts.themeMode === "light" ? "#f1f5f9" : "#1d2331"};
-  --h-border: ${opts.themeMode === "light" ? "rgba(15,23,42,0.10)" : "rgba(255,255,255,0.09)"};
-  --h-fg: ${opts.themeMode === "light" ? "#0f172a" : "#f1f5f9"};
-  --h-muted: ${opts.themeMode === "light" ? "#64748b" : "#94a3b8"};
-  --h-accent: #3b82f6;
-  --h-accent-soft: rgba(59,130,246,0.14);
+  color-scheme: ${isLight ? "light" : "dark"};
+  --h-bg: ${isLight ? "#eef2f8" : "#0e1422"};
+  --h-surface: ${isLight ? "#ffffff" : "#162035"};
+  --h-elevated: ${isLight ? "#f1f5f9" : "#212f4c"};
+  --h-border: ${isLight ? "rgba(15,23,42,0.10)" : "rgba(186,214,255,0.16)"};
+  --h-fg: ${isLight ? "#0b1120" : "#f8fafc"};
+  --h-secondary: ${isLight ? "#334155" : "#cbd5e1"};
+  --h-muted: ${isLight ? "#64748b" : "#94a3b8"};
+  --h-accent: ${isLight ? "#2563eb" : "#38bdf8"};
+  --h-accent-soft: ${isLight ? "rgba(37,99,235,0.12)" : "rgba(56,189,248,0.16)"};
   --h-ok: #10b981;
   --h-warn: #f59e0b;
   --h-err: #ef4444;
 }
 * { box-sizing: border-box; }
+html, body { height: 100%; }
 body {
   margin: 0; padding: 14px;
   background: var(--h-bg); color: var(--h-fg);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
   font-size: 12.5px; line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
 }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--h-border); border-radius: 999px; }
 .h-card {
   background: var(--h-surface);
   border: 1px solid var(--h-border);
@@ -284,33 +292,82 @@ body {
   padding: 14px;
   margin-bottom: 12px;
 }
+.h-row {
+  display: flex; align-items: center; gap: 8px;
+}
+.h-wrap {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.h-grid-2 {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+}
+.h-stat {
+  padding: 10px 12px; border-radius: 10px;
+  background: var(--h-elevated); border: 1px solid var(--h-border);
+}
 .h-btn {
-  display: inline-flex; align-items: center; gap: 6px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   border-radius: 10px; border: 1px solid var(--h-border);
   background: var(--h-elevated); color: var(--h-fg);
-  padding: 6px 12px; font-size: 12px; font-weight: 500; cursor: pointer;
-  transition: opacity .15s, transform .1s;
+  padding: 7px 12px; font-size: 12px; font-weight: 500; line-height: 1.2;
+  white-space: nowrap; flex-shrink: 0; cursor: pointer; user-select: none;
+  transition: opacity .15s, transform .08s, border-color .15s, background .15s;
 }
-.h-btn:hover { opacity: 0.9; }
+.h-btn:hover:not(:disabled) { opacity: 0.92; border-color: var(--h-accent); }
+.h-btn:active:not(:disabled) { transform: scale(0.98); }
+.h-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.h-btn-sm { padding: 4px 9px; font-size: 11px; border-radius: 8px; }
 .h-btn-primary {
   background: var(--h-accent); color: #fff; border-color: transparent;
 }
+.h-btn-primary:hover:not(:disabled) { border-color: transparent; opacity: 0.92; }
+.h-btn-ghost {
+  background: transparent; border-color: transparent; color: var(--h-muted);
+}
+.h-btn-ghost:hover:not(:disabled) { background: var(--h-elevated); color: var(--h-fg); border-color: transparent; }
+.h-btn-danger {
+  background: rgba(239,68,68,0.14); color: var(--h-err); border-color: rgba(239,68,68,0.28);
+}
 .h-input, .h-select, .h-textarea {
-  width: 100%; border-radius: 10px; border: 1px solid var(--h-border);
+  width: 100%; min-width: 0; border-radius: 10px; border: 1px solid var(--h-border);
   background: var(--h-elevated); color: var(--h-fg);
   padding: 7px 10px; font-size: 12px; outline: none;
+  transition: border-color .15s;
 }
+.h-input::placeholder, .h-textarea::placeholder { color: var(--h-muted); opacity: 0.85; }
 .h-input:focus, .h-select:focus, .h-textarea:focus { border-color: var(--h-accent); }
 .h-badge {
-  display: inline-flex; align-items: center; border-radius: 999px;
-  padding: 2px 8px; font-size: 10.5px; font-weight: 600;
+  display: inline-flex; align-items: center; gap: 4px; border-radius: 999px;
+  padding: 2px 9px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
   background: var(--h-accent-soft); color: var(--h-accent);
 }
+.h-pill {
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; border: 1px solid var(--h-border);
+  background: var(--h-elevated); color: var(--h-secondary);
+  padding: 4px 10px; font-size: 11px; font-weight: 500;
+  white-space: nowrap; cursor: pointer; transition: all .15s;
+}
+.h-pill:hover { border-color: var(--h-accent); color: var(--h-fg); }
+.h-pill.active { background: var(--h-accent-soft); border-color: var(--h-accent); color: var(--h-accent); font-weight: 600; }
+.h-progress {
+  width: 100%; height: 6px; border-radius: 999px; overflow: hidden;
+  background: var(--h-elevated);
+}
+.h-progress > div {
+  height: 100%; border-radius: 999px; background: var(--h-accent);
+  transition: width .35s ease;
+}
+.h-empty {
+  padding: 18px 12px; text-align: center; color: var(--h-muted); font-size: 11.5px;
+  border: 1px dashed var(--h-border); border-radius: 10px;
+}
+.h-table-wrap { width: 100%; overflow-x: auto; }
 .h-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .h-table th, .h-table td {
-  text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--h-border);
+  text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--h-border);
 }
-.h-table th { color: var(--h-muted); font-weight: 600; font-size: 11px; }
+.h-table th { color: var(--h-muted); font-weight: 600; font-size: 11px; white-space: nowrap; }
 pre, code { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
 </style>
 <script>
@@ -322,6 +379,31 @@ pre, code { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
   const pending = new Map();
   const listeners = new Set();
 
+  function reportPanelError(message) {
+    window.parent.postMessage({
+      __harnessPluginPanel: true,
+      pluginId: pluginId,
+      panelId: panelId,
+      action: "panel_error",
+      message: String(message || "面板脚本执行异常"),
+    }, "*");
+  }
+
+  function applyTheme(d) {
+    const root = document.documentElement;
+    root.style.colorScheme = d.dark ? "dark" : "light";
+    const t = d.tokens || {};
+    root.style.setProperty("--h-bg", t.bg || (d.dark ? "#0e1422" : "#eef2f8"));
+    root.style.setProperty("--h-surface", t.surface || (d.dark ? "#162035" : "#ffffff"));
+    root.style.setProperty("--h-elevated", t.elevated || (d.dark ? "#212f4c" : "#f1f5f9"));
+    root.style.setProperty("--h-border", t.border || (d.dark ? "rgba(186,214,255,0.16)" : "rgba(15,23,42,0.10)"));
+    root.style.setProperty("--h-fg", t.fg || (d.dark ? "#f8fafc" : "#0b1120"));
+    root.style.setProperty("--h-secondary", t.secondary || (d.dark ? "#cbd5e1" : "#334155"));
+    root.style.setProperty("--h-muted", t.muted || (d.dark ? "#94a3b8" : "#64748b"));
+    if (t.accent) root.style.setProperty("--h-accent", t.accent);
+    if (t.accentSoft) root.style.setProperty("--h-accent-soft", t.accentSoft);
+  }
+
   window.addEventListener("message", function(ev) {
     const d = ev.data;
     if (!d || typeof d !== "object" || !d.__harnessPluginHost) return;
@@ -329,27 +411,26 @@ pre, code { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
       const p = pending.get(d.id);
       if (!p) return;
       pending.delete(d.id);
+      clearTimeout(p.timer);
       if (d.ok) p.resolve(d.result);
       else p.reject(new Error(d.error || "Plugin RPC error"));
     } else if (d.type === "plugin_event") {
       listeners.forEach(function(fn) { try { fn(d.event, d.payload); } catch(_) {} });
+    } else if (d.type === "config_sync" && d.config && typeof d.config === "object") {
+      currentConfig = Object.assign({}, d.config);
     } else if (d.type === "theme_sync") {
-      document.documentElement.style.colorScheme = d.dark ? "dark" : "light";
-      document.documentElement.style.setProperty("--h-bg", d.dark ? "#0e1117" : "#f8fafc");
-      document.documentElement.style.setProperty("--h-surface", d.dark ? "#151923" : "#ffffff");
-      document.documentElement.style.setProperty("--h-elevated", d.dark ? "#1d2331" : "#f1f5f9");
-      document.documentElement.style.setProperty("--h-fg", d.dark ? "#f1f5f9" : "#0f172a");
+      applyTheme(d);
     }
   });
 
   window.addEventListener("error", function(e) {
-    window.parent.postMessage({
-      __harnessPluginPanel: true,
-      pluginId: pluginId,
-      panelId: panelId,
-      action: "panel_error",
-      message: e.message + (e.lineno ? " (L" + e.lineno + ")" : ""),
-    }, "*");
+    reportPanelError(e.message + (e.lineno ? " (L" + e.lineno + ")" : ""));
+  });
+
+  window.addEventListener("unhandledrejection", function(e) {
+    const r = e.reason;
+    const msg = r instanceof Error ? r.message : String(r || "异步调用失败");
+    reportPanelError(msg);
   });
 
   window.harnessPlugin = {
@@ -359,7 +440,12 @@ pre, code { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
     rpc: function(method, params) {
       const id = reqId++;
       return new Promise(function(resolve, reject) {
-        pending.set(id, { resolve: resolve, reject: reject });
+        const timer = setTimeout(function() {
+          if (!pending.has(id)) return;
+          pending.delete(id);
+          reject(new Error("RPC 调用超时: " + method));
+        }, 20000);
+        pending.set(id, { resolve: resolve, reject: reject, timer: timer });
         window.parent.postMessage({
           __harnessPluginPanel: true,
           pluginId: pluginId,
@@ -380,11 +466,46 @@ pre, code { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
         prompt: String(prompt || ""),
       }, "*");
     },
+    toast: function(title, detail, tone) {
+      window.parent.postMessage({
+        __harnessPluginPanel: true,
+        pluginId: pluginId,
+        panelId: panelId,
+        action: "toast",
+        title: String(title || ""),
+        detail: detail ? String(detail) : undefined,
+        tone: tone || "info",
+      }, "*");
+    },
+    executeCommand: function(commandId, args) {
+      window.parent.postMessage({
+        __harnessPluginPanel: true,
+        pluginId: pluginId,
+        panelId: panelId,
+        action: "execute_command",
+        commandId: String(commandId || ""),
+        args: args || {},
+      }, "*");
+    },
     onEvent: function(cb) {
       listeners.add(cb);
       return function() { listeners.delete(cb); };
     },
   };
+
+  function notifyReady() {
+    window.parent.postMessage({
+      __harnessPluginPanel: true,
+      pluginId: pluginId,
+      panelId: panelId,
+      action: "panel_ready",
+    }, "*");
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", notifyReady);
+  } else {
+    notifyReady();
+  }
 })();
 </script>`;
 
@@ -2040,7 +2161,7 @@ export class PluginKernel {
   ): Promise<{ title: string; html: string }> {
     const rec = this.records.get(pluginId);
     if (!rec) throw new Error(`未找到插件：${pluginId}`);
-    if (rec.meta.enabled && rec.status === "lazy") {
+    if (rec.meta.enabled && (rec.status === "lazy" || rec.status === "crashed")) {
       await this.ensureActivated(pluginId);
     }
     const panel =

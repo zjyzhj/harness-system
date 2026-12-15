@@ -57,6 +57,7 @@ const PULSE_META: Record<LivingPulseState, { label: string; dot: string; pill: s
 };
 
 export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoints }: OrgCanvasViewProps) {
+  const isMissionActive = useAppStore((s) => s.space === "mission");
   const bots = useAppStore((s) => s.bots);
   const groups = useAppStore((s) => s.groups);
   const issues = useAppStore((s) => s.issues);
@@ -170,6 +171,9 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
       setPan({ x: 0, y: 0 });
       return;
     }
+    if (vp.clientWidth < 40 || vp.clientHeight < 40 || ct.scrollWidth < 10 || ct.scrollHeight < 10) {
+      return;
+    }
     const availW = Math.max(320, vp.clientWidth - 96);
     const availH = Math.max(240, vp.clientHeight - 176);
     const contentW = Math.max(1, ct.scrollWidth);
@@ -182,6 +186,10 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
   // 点击外部或按 Esc 自动收起部门操作浮层
   useEffect(() => {
     if (!openMenuDeptId) return;
+    if (!isMissionActive) {
+      setOpenMenuDeptId(null);
+      return;
+    }
     const onDocDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target?.closest("[data-dept-menu='true']")) {
@@ -197,19 +205,21 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
       document.removeEventListener("mousedown", onDocDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [openMenuDeptId]);
+  }, [openMenuDeptId, isMissionActive]);
 
   // 开关「显示屏幕」或切换透视镜后，自动重新适配画布避免溢出看不全
   useEffect(() => {
+    if (!isMissionActive) return;
     const raf = requestAnimationFrame(() => fitToView());
     return () => cancelAnimationFrame(raf);
-  }, [showScreens, lens, bots.length, fitToView]);
+  }, [isMissionActive, showScreens, lens, bots.length, fitToView]);
 
   // 实时采样每张 Bot 卡片在 contentRef 局部坐标系中的锚点，用于绘制跨卡/跨部门光纤神经连线
   const measureCardAnchors = useCallback(() => {
     const ct = contentRef.current;
     if (!ct) return;
     const ctRect = ct.getBoundingClientRect();
+    if (ctRect.width < 10 || ctRect.height < 10) return;
     const scale = zoom || 1;
     const next: Record<string, { x: number; y: number }> = {};
     const els = ct.querySelectorAll<HTMLElement>("[data-bot-card-id]");
@@ -226,6 +236,7 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
   }, [zoom]);
 
   useEffect(() => {
+    if (!isMissionActive) return;
     const t1 = requestAnimationFrame(() => measureCardAnchors());
     const t2 = window.setTimeout(() => measureCardAnchors(), 190);
     const ct = contentRef.current;
@@ -242,7 +253,7 @@ export function OrgCanvasView({ onQuickCreateBot, tokensToday = 0, fleetCheckpoi
       window.clearTimeout(t2);
       ro.disconnect();
     };
-  }, [bots, clusters, showScreens, lens, zoom, measureCardAnchors]);
+  }, [isMissionActive, bots, clusters, showScreens, lens, zoom, measureCardAnchors]);
 
   const handleWheel = (e: React.WheelEvent) => {
     if (e.ctrlKey || e.metaKey) {

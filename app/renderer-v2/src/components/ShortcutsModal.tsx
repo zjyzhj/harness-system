@@ -7,6 +7,8 @@ const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
   { keys: ["⌘", "I"], label: "前往收件箱统一分诊台（待办 / 审批 / 验收）" },
   { keys: ["⌘", "B"], label: "前往 Agent Board 任务看板 / DAG 依赖图" },
   { keys: ["⌘", "1"], label: "前往智能体对话与群聊工作台" },
+  { keys: ["⌘", "5"], label: "进入灵境 2.0 全息空间指挥舱（1/2/3 排版 · A 虚拟形象 · / 打字）" },
+  { keys: ["⌥", "⇧", "R"], label: "全局呼出灵境全息空间指挥舱" },
   { keys: ["⇧", "⌘", "F"], label: "切换全息电影作战室模式" },
   { keys: ["⌘", "\\"], label: "展开 / 收起右侧 Live Stage 实时舞台" },
   { keys: ["⌘", "K"], label: "打开全能命令面板" },

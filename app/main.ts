@@ -3,7 +3,7 @@
  * Tray(菜单栏) + 主控窗口 + 宠物窗口(无边框透明)
  * 核心逻辑全部在 core/（纯 TS），这里只做宿主桥接。
  */
-import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, Notification, screen, nativeImage, nativeTheme, shell, safeStorage, systemPreferences, desktopCapturer, globalShortcut, powerSaveBlocker } from "electron";
+import { app, BrowserWindow, Tray, Menu, ipcMain, dialog, clipboard, Notification, screen, nativeImage, nativeTheme, shell, safeStorage, systemPreferences, desktopCapturer, globalShortcut, powerSaveBlocker, protocol, session } from "electron";
 import { hasActiveShellForBot, getActiveShellCount, killAllActiveShells } from "../core/tool-executor";
 import { SecretStore } from "../core/secret-store";
 import { EnvStore } from "../core/env-store";
@@ -23,12 +23,14 @@ import { registerBoardDiscoveryIpc } from "./host/board-discovery-ipc";
 import { registerExtremeIpc } from "./host/extreme-ipc";
 import { registerPluginsIpc } from "./host/plugins-ipc";
 import { registerOrgArchitectIpc } from "./host/org-architect-ipc";
+import { DecisionInboxStore } from "../core/decision-inbox";
+import { globalResourceLocks } from "../core/resource-lock";
 import { McpOAuthManager } from "../core/mcp-oauth";
 import { PluginKernel } from "../core/plugin-kernel";
 import { PluginMarketplace } from "../core/plugin-marketplace";
 import { checkGithubReleaseUpdate } from "./host/updater";
 import { GroupSessionRunner, pickGroupSession, type GroupProgress, type GroupSessionHooks } from "../core/group-session";
-import { join, resolve, extname } from "node:path";
+import { join, resolve, extname, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { execFile as execFileCb } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -72,7 +74,8 @@ import { Scheduler } from "../core/scheduler";
 import { GroupRegistry } from "../core/group-registry";
 import { FileLogger } from "../core/logger";
 import { SCHEMA_VERSION, ensureSchema } from "../core/schema";
-import { DelegationIsolationHub } from "../core/delegation-isolation";
+import { DelegationIsolationHub, isProgressQueryText } from "../core/delegation-isolation";
+import { formatMissionAnchor } from "../core/mission-contract";
 import { resolveDepartmentTarget } from "../core/section-chief";
 import { ProactiveEngine, collectSignals } from "../core/proactive";
 import { GatewayServer } from "../core/gateway-server";
@@ -119,7 +122,8 @@ import { appendCodingActivity } from "../core/coding-activity";
 import { codingCliIdentity, resolveAppIdentity, type AppIdentity } from "../core/app-identity";
 import { formatObserveText, observeDiskAsync, observeFrontmostAsync, observeProcessesAsync, observeSystem, type ProcessHit } from "../core/system-observe";
 import { listInstalledApps, readBotWatch, watchKeywords, writeBotWatch, type BotSystemWatch } from "../core/system-watch";
-import { CliAgentPathError, resolveAgentCwd } from "../core/cli-agent";
+import { CliAgentPathError, hasActiveCliAgentForBot, resolveAgentCwd } from "../core/cli-agent";
+import { hasActiveUpstreamSdkForBot } from "../core/upstream-sdk-runner";
 import {
   applyCodingCliPrefs,
   getCodingAgent,
@@ -180,6 +184,7 @@ import { registerSecurityIpc } from "./host/security-ipc";
 import { registerSkinsIpc } from "./host/skins-ipc";
 import { registerVoiceIpc } from "./host/voice-ipc";
 import { registerRealmIpc } from "./host/realm-ipc";
+import { ALLOWED_WASM_FILES, MediaPipeAssetManager } from "../core/realm/mediapipe-assets";
 import { registerKnowledgeIpc } from "./host/knowledge-ipc";
 import { TEMPLATE_EXT, TEMPLATE_SCHEME, normalizeTemplate, parseTemplate, templateLink, templateOf, uniqueBotName, type BotTemplate } from "../core/bot-template";
 import {
@@ -253,6 +258,15 @@ function focusMainPanel(sessionId?: string | null) {
 }
 
 app.on("second-instance", () => focusMainPanel());
+
+// 为插件沙箱面板与实时画布预览注册独立自定义协议：
+// 让 iframe 不再走继承主窗口严苛 script-src 'self' CSP 的 about:srcdoc，
+// 同时由协议响应头下发专属最小权限沙箱 CSP（禁外连、禁读父 DOM），实现真正零妥协的安全交互。
+protocol.registerSchemesAsPrivileged([
+  { scheme: "harness-plugin", privileges: { standard: true, secure: true } },
+  { scheme: "harness-canvas", privileges: { standard: true, secure: true } },
+  { scheme: "harness-model", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+]);
 
 const home = process.env.HARNESS_HOME || join(app.getPath("userData"), "..", "harness-bot");
 const schemaBoot = ensureSchema(home);
@@ -582,6 +596,54 @@ function settleBotStatus(botId: string, content?: import("../core/types").Conten
     statuses.set(botId, { botId, state: "waiting", lastRunAt: Date.now(), sessionId });
   } else {
     statuses.set(botId, { botId, state: "idle", lastRunAt: Date.now() });
+  }
+}
+
+/** 将内部工具调用转换为侧栏一眼可读的中文实时动作短语 */
+function humanizeLiveToolStatus(tool: string, args?: Record<string, unknown>, progressTail?: string): string {
+  const tailLine = progressTail
+    ? String(progressTail).split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop()
+    : "";
+  if (tailLine && tailLine.length >= 4) {
+    return tailLine.slice(0, 44);
+  }
+  switch (tool) {
+    case "cli.agent":
+      return "⚡ 开源编码引擎施工中";
+    case "subagent.parallel": {
+      const cnt = Array.isArray(args?.tasks) ? args.tasks.length : 0;
+      return cnt > 0 ? `🔀 ${cnt} 路并行分身施工中` : "🔀 并行分身施工中";
+    }
+    case "subagent.spawn": {
+      const m = String(args?.mode || "explore");
+      return m === "cli_worker"
+        ? "⚡ 独立分身改仓中"
+        : m === "oracle"
+          ? "🧠 Oracle 深度会诊中"
+          : m === "verify"
+            ? "🧪 独立编译验收中"
+            : "🔍 极速扫仓探路中";
+    }
+    case "bot.ask":
+      return `🤝 委派 @${String(args?.to || "队友")} 协作中`;
+    case "bot.broadcast":
+      return "📡 部门并发会诊中";
+    case "bash.run":
+      return `💻 执行命令：${String(args?.command || "").slice(0, 28)}`;
+    case "fs.read":
+    case "fs.search":
+    case "fs.glob":
+      return "📖 检索与阅读代码";
+    case "fs.write":
+    case "fs.edit":
+      return "📝 修改工程文件";
+    case "todo.write":
+    case "plan.update":
+      return "📋 更新任务账本";
+    case "worktree.merge":
+      return "🌿 合并隔离分支";
+    default:
+      return `🔧 执行 ${tool}`;
   }
 }
 /** 进行中的回复：sessionId → 中止控制器（停止生成） */
@@ -1107,15 +1169,25 @@ const wsSnapRootMain = join(home, "ws-snapshots");
 try { store.clearStalePartialMessages(); } catch { /* ignore */ }
 let dispatchIssueFn: ((id: string) => void) | null = null;
 let dispatchIssueReviewFn: ((id: string) => void) | null = null;
+const decisionInbox = new DecisionInboxStore(home);
 const runtime: BotRuntime = new BotRuntime({
-  store, providers, memory, skills, system, systemAccess, executor, offline: new OfflinePersona(), mcp, mcpManage, askBot, tasks: scheduler, notifyCheck,
+  store, providers, memory, skills, system, systemAccess, executor, checkpoints, offline: new OfflinePersona(), mcp, mcpManage, askBot, tasks: scheduler, notifyCheck,
   groups, secrets, env, workspaceRoot: workspace, harnessHome: home, demo: demoSkills, vault, connectors, logins, codingThreads, codingPresence, browserPresence, hostLock, knowledgeBase,
   issues: issueBoard,
+  decisions: decisionInbox,
+  resourceLocks: globalResourceLocks,
+  onDecisionCreated: (item) => {
+    sendUi("decisions:changed", { id: item.id, status: item.status, item });
+    sendUi("app:changed", "mission");
+  },
   governor: budgetGovernor,
   dlp: dlpGuard,
   dryRunStage,
   onDryRunStaged: (item) => {
     sendUi("dryrun:changed", { sessionId: item.sessionId, item });
+  },
+  onCodingOutput: (ev) => {
+    sendUi("coding:screen", ev);
   },
   onAutoSnapshot: async (workspaceDir, label) => {
     const res = await captureWorkspaceSnapshot(workspaceDir, wsSnapRootMain, label);
@@ -1132,7 +1204,20 @@ const runtime: BotRuntime = new BotRuntime({
     sessionPlans.set(ev.sessionId, rec);
     sendUi("plan:state", rec);
   },
-  groupPost: async (from, name, message, signal) => {
+  getGroupDecisions: (groupNameOrId: string) => {
+    const all = groups.list();
+    const g =
+      all.find((x) => x.id === groupNameOrId || x.name === groupNameOrId) ??
+      all.find((x) => x.name.includes(groupNameOrId) || groupNameOrId.includes(x.name));
+    if (!g) return null;
+    const gSid = pickGroupSession(g.id, {
+      gazed: groupGaze.get(g.id),
+      live: groupSessions.liveSession(g.id),
+      sessions: store.listSessions().map((s) => ({ id: s.id, updatedAt: s.updatedAt })),
+    });
+    return { groupId: g.id, groupName: g.name, decisions: groupSessions.boardOf(gSid) };
+  },
+  groupPost: async (from, name, message, signal, opts) => {
     const all = groups.list();
     const g = all.find((x) => x.name === name) ?? all.find((x) => x.name.includes(name) || name.includes(x.name));
     if (!g) return { ok: false, error: `没有叫「${name}」的群聊。现有群聊：${all.map((x) => x.name).join("、") || "无"}` };
@@ -1142,17 +1227,27 @@ const runtime: BotRuntime = new BotRuntime({
       live: groupSessions.liveSession(g.id),
       sessions: store.listSessions().map((s) => ({ id: s.id, updatedAt: s.updatedAt })),
     });
+    const mode = opts?.mode ?? "notify";
+    // notify 模式：0ms 零 LLM 实时动态广播，物理不拉起群成员接龙
+    if (mode === "notify") {
+      const r = groupSessions.notify(g.id, from, message, { sessionId: sid });
+      sendUi("messages:new", { sessionId: sid, from: from.id, to: g.id, kind: "chat" });
+      return { ok: true, group: r.groupName, replies: [], reason: r.reasonText, joined: false, mode: "notify" };
+    }
     if (groupSessions.isLive(sid)) {
       const joined = await groupSessions.speakInto(g.id, from, message, sid);
       if (!joined.ok) return { ok: false, error: `群聊「${g.name}」这轮接力刚刚结束` };
-      return { ok: true, group: g.name, replies: [], reason: "插进正在进行的接力", joined: true };
+      return { ok: true, group: g.name, replies: [], reason: "插进正在进行的接力", joined: true, mode: "discuss" };
     }
     const ctrl = new AbortController();
     signal?.addEventListener("abort", () => ctrl.abort(), { once: true });
     inflight.set(sid, ctrl);
     try {
-      const r = await groupSessions.post(g.id, from, message, groupHooks(sid, ctrl));
-      return { ok: true, group: r.groupName, replies: r.replies, reason: r.reasonText, joined: r.joined };
+      const r = await groupSessions.post(g.id, from, message, groupHooks(sid, ctrl), {
+        sessionId: sid,
+        maxTurns: opts?.maxTurns ?? 4,
+      });
+      return { ok: true, group: r.groupName, replies: r.replies, reason: r.reasonText, joined: r.joined, mode: "discuss" };
     } finally {
       if (inflight.get(sid) === ctrl) inflight.delete(sid);
     }
@@ -1237,6 +1332,13 @@ function currentPermissionEnv(): PermissionEnvContext {
 }
 void pluginKernel
   .bootAll([workspace])
+  .then(async () => {
+    const synced = await pluginMarketplace.syncOfficialBuiltins().catch(() => []);
+    if (synced.length > 0) {
+      console.log(`[plugins] 已平滑同步 ${synced.length} 款内置官方插件: ${synced.join(", ")}`);
+      sendUi("app:changed", "plugins");
+    }
+  })
   .catch((err) => {
     console.warn("[plugins] bootAll error:", err);
   })
@@ -1382,6 +1484,14 @@ const flushConsentNotes = (sid: string) => {
 };
 const sendUi = (channel: string, payload: unknown) => {
   if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(channel, payload);
+  // 同步广播到所有独立副屏窗口（如拆出的插件舞台 / Diff / 画布窗口）
+  if (channel === "plugins:ui-event" || channel === "plugins:open-panel" || channel === "app:changed" || channel === "theme:changed") {
+    const petWinSet = new Set(petWins.values());
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w || w.isDestroyed() || w === mainWin || petWinSet.has(w)) continue;
+      w.webContents.send(channel, payload);
+    }
+  }
   // 同步把工具授权请求/结算与主题变更广播到对应桌面宠物窗口，支持桌宠气泡内一键拍板
   if (channel === "consent:request" || channel === "consent:resolved" || channel === "theme:changed" || channel === "app:changed") {
     for (const [bid, w] of petWins.entries()) {
@@ -1610,7 +1720,16 @@ const isB2bSession = (sid: string) => sid.startsWith("b2b-");
 const b2bChain = new Map<string, Promise<unknown>>();
 const delegationHub = new DelegationIsolationHub();
 
-async function askBot(from: Bot, target: string, message: string, depth: number, parentSessionId?: string, signal?: AbortSignal, callChain?: string[]): Promise<string> {
+async function askBot(
+  from: Bot,
+  target: string,
+  message: string,
+  depth: number,
+  parentSessionId?: string,
+  signal?: AbortSignal,
+  callChain?: string[],
+  onProgress?: (note: string) => void,
+): Promise<string> {
   const all = store.listBots().filter((b) => b.id !== from.id);
   const to =
     all.find((b) => b.name === target) ??
@@ -1618,6 +1737,11 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
     all.find((b) => b.name.includes(target) || target.includes(b.name));
   if (!to) return `找不到名为「${target}」的 bot 或部门。现有成员：${all.map((b) => b.name).join("、")}`;
   const sid = `b2b-${from.id}-${to.id}`;
+  const b2bTitle = `协作 · 来自 ${from.name}`;
+  const existingB2b = store.ensureSession(sid, to.id, b2bTitle);
+  if (!existingB2b.title || existingB2b.title === "新会话") {
+    store.patchSession(sid, { title: b2bTitle });
+  }
   const trailSid = parentSessionId && !isB2bSession(parentSessionId) ? parentSessionId : undefined;
   let trailMsgId: number | undefined;
   const trailRunId = `ask-${to.id}-${Date.now()}`;
@@ -1666,14 +1790,49 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
     const g = groups.list().find((x) => trailSid === `group-${x.id}` || trailSid.startsWith(`group-${x.id}-`));
     if (g && !g.members.includes(to.id)) sentNote = `已直接交给 ${to.name}：它不在这个群里`;
   }
-  const prev = b2bChain.get(sid) ?? Promise.resolve();
+  const prev = b2bChain.get(sid);
   const job = (async () => {
-    await prev.catch(() => {});
+    if (prev) {
+      onProgress?.(`⏳ 排队等待中：@${to.name} 正在执行上一条协作任务，完成后自动承接（也可在底部实况条点 × 取消旧任务）`);
+      if (signal) {
+        if (signal.aborted) {
+          trail(`${to.name} 排队期间已取消`, "cancelled");
+          return `${to.name} 回复：（已取消）`;
+        }
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          signal.addEventListener("abort", finish, { once: true });
+          void prev.catch(() => {}).finally(finish);
+        });
+        if (signal.aborted) {
+          trail(`${to.name} 排队期间已取消`, "cancelled");
+          return `${to.name} 回复：（已取消）`;
+        }
+      } else {
+        await prev.catch(() => {});
+      }
+    }
+    let lastProgressPushAt = 0;
+    const emitProgress = (note: string, force = false) => {
+      if (!onProgress || !note) return;
+      const now = Date.now();
+      if (!force && now - lastProgressPushAt < 1100) return;
+      lastProgressPushAt = now;
+      onProgress(note);
+    };
+    emitProgress(`🚀 @${to.name} 已接单，正在启动分析…`, true);
     statuses.set(to.id, { botId: to.id, state: "running", lastRunAt: Date.now(), currentTask: `${from.name} 的提问` });
     const parentActive = parentSessionId ?? activeSession.get(from.id);
     if (parentActive) activeSession.set(to.id, parentActive);
     delegatedBy.set(to.id, from.id);
     trail(sentNote, "sent");
+    sendUi("threads:changed", { botId: to.id });
     // 多宠桌面具身协同：主控派活给子 Bot 时，若双方都可见则真的小跑过去交接再走回原位
     const fromPetWin = isPetShown(from.id) ? petWins.get(from.id) : null;
     const toPetWin = isPetShown(to.id) ? petWins.get(to.id) : null;
@@ -1758,6 +1917,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
     const childIso = delegationHub.register({
       runId: trailRunId,
       parentSessionId: parentActive,
+      childSessionId: sid,
       fromBotId: from.id,
       toBotId: to.id,
       toBotName: to.name,
@@ -1768,6 +1928,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       isPaused: () => {
         if (delegationHub.hasActiveFrom(to.id)) return true;
         if (hasActiveShellForBot(to.id)) return true;
+        if (hasActiveCliAgentForBot(to.id) || hasActiveUpstreamSdkForBot(to.id)) return true;
         if (statuses.get(to.id)?.state === "waiting") return true;
         for (const c of pendingConsentMeta.values()) {
           if (c.botId === to.id || c.sessionId === sid) return true;
@@ -1785,25 +1946,125 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       },
     });
     try {
+      let childTextAcc = "";
+      let childThinkAcc = "";
+      // 任务域隔离上下文（AutoGen Actor / Agent Teams 范式）：
+      // 严禁加载其他旧项目（如上周 RunSheet）的历史污染本次委派，仅保留同一 parentSessionId 的最近 8 条交互
+      const allB2bMsgs = store.listMessages(sid);
+      const scopedHistory = parentActive
+        ? allB2bMsgs
+            .filter((m, idx) => {
+              const mPid = (m.meta as Record<string, unknown> | undefined)?.parentSessionId;
+              if (mPid === parentActive) return true;
+              const next = allB2bMsgs[idx + 1];
+              return m.role === "user" && (next?.meta as Record<string, unknown> | undefined)?.parentSessionId === parentActive;
+            })
+            .slice(-8)
+        : allB2bMsgs.slice(-6);
       const r = await runtime.handleStream(
-        { bot: to, from: from.id, text: message, sessionId: sid, history: store.listMessages(sid).slice(-80) },
+        { bot: to, from: from.id, text: message, sessionId: sid, history: scopedHistory },
         {
           depth,
           callChain: callChain ? [...callChain, to.id] : [from.id, to.id],
           extraSystem: instructionsFor(parentActive),
+          meta: parentActive ? ({ parentSessionId: parentActive } as any) : undefined,
           signal: childIso.signal,
+          onSteerApplied: (steers) => {
+            const summary = steers
+              .filter((s) => !s.startsWith("[同步记录]"))
+              .map((s) => s.slice(0, 80))
+              .join("；");
+            if (!summary) return;
+            if (mainWin && !mainWin.isDestroyed()) {
+              mainWin.webContents.send("chat:stream", {
+                type: "text",
+                text: `\n> ✅ **已读取实时纠偏并按新指令调整**：${summary}\n`,
+                sessionId: sid,
+                botId: to.id,
+              });
+              if (trailSid) {
+                mainWin.webContents.send("chat:stream", {
+                  type: "text",
+                  text: `\n> ✅ **@${to.name} 已读取实时纠偏并开始调整**：${summary}\n`,
+                  sessionId: trailSid,
+                });
+              }
+            }
+          },
           onBlock: (block) => {
-            childIso.touch();
-            if (parentSessionId && mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("chat:b2b", { parentSessionId, botId: to.id, block });
+            if (block.type === "tool_call") {
+              childTextAcc = "";
+              childThinkAcc = "";
+              if (block.status === "running") {
+                const liveLabel = humanizeLiveToolStatus(block.tool, block.args, block.result);
+                statuses.set(to.id, {
+                  botId: to.id,
+                  state: "running",
+                  lastRunAt: Date.now(),
+                  currentTask: liveLabel,
+                  sessionId: sid,
+                });
+                childIso.touch({
+                  currentTool: block.tool,
+                  currentToolSummary: block.result || block.summary || undefined,
+                  preview: liveLabel,
+                });
+                emitProgress(`🔧 正在执行 ${block.tool}${block.result ? `：${String(block.result).split(/\r?\n/).pop()}` : block.summary ? `：${block.summary}` : ""}`, true);
+              } else {
+                childIso.touch({
+                  currentTool: null,
+                  currentToolSummary: null,
+                  stepDelta: 1,
+                });
+                emitProgress(`✅ 已完成 ${block.tool}，继续推进…`);
+              }
+            } else if ((block.type === "text" || block.type === "thinking") && block.text) {
+              if (block.type === "thinking") {
+                childThinkAcc = `${childThinkAcc}${String(block.text)}`.slice(-400);
+              } else {
+                childTextAcc = `${childTextAcc}${String(block.text)}`.slice(-500);
+              }
+              const accRaw = block.type === "thinking" ? childThinkAcc : childTextAcc;
+              const snippet = accRaw
+                .replace(/```[\s\S]*?(?:```|$)/g, " ")
+                .replace(/\s+/g, " ")
+                .trim();
+              childIso.touch(snippet ? { preview: snippet.slice(-120) } : undefined);
+              if (snippet.length >= 6) {
+                if (Date.now() - lastProgressPushAt >= 1100) {
+                  statuses.set(to.id, {
+                    botId: to.id,
+                    state: "running",
+                    lastRunAt: Date.now(),
+                    currentTask: block.type === "thinking" ? "🧠 深度思考推演中" : "✍️ 正在输出协作回执",
+                    sessionId: sid,
+                  });
+                }
+                emitProgress(
+                  block.type === "thinking"
+                    ? `🧠 深度思考中：${snippet.slice(-90)}`
+                    : `✍️ 正在整理回执：${snippet.slice(-110)}`,
+                );
+              }
+            } else {
+              childIso.touch();
+            }
+            if (mainWin && !mainWin.isDestroyed()) {
+              mainWin.webContents.send("chat:stream", { ...block, sessionId: sid, botId: to.id });
+              if (parentSessionId) {
+                mainWin.webContents.send("chat:b2b", { parentSessionId, botId: to.id, block });
+              }
+            }
           },
         },
       );
       if (childIso.controller.signal.aborted) {
         trail(`${to.name} 已取消`, "cancelled");
+        sendUi("messages:new", { sessionId: sid, from: to.id, to: from.id, role: "assistant" });
         if (trailSid && !inflight.has(trailSid)) {
           sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId });
         }
-        return `${to.name} 回复：（已取消）`;
+        return `❌ 询问 ${to.name} 已取消（对方任务已被中止，未产出完整结果）`;
       }
       if (childIso.signal.aborted) {
         const why = childIso.abortReason();
@@ -1816,6 +2077,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
           partial ? `${to.name} ${reasonLabel}（已保留 ${partial.length} 字半成品）` : `${to.name} ${reasonLabel}`,
           "failed",
         );
+        sendUi("messages:new", { sessionId: sid, from: to.id, to: from.id, role: "assistant" });
         if (trailSid && !inflight.has(trailSid)) {
           sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId });
         }
@@ -1827,6 +2089,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       const ms = Date.now() - t0;
       const durText = ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
       trail(`${to.name} 回复了（${durText}）`, "replied");
+      sendUi("messages:new", { sessionId: sid, from: to.id, to: from.id, role: "assistant" });
       // 若父会话已被用户「仅停主控」提前结束，存活子 Bot 完成后主动将结果回传写入父会话并通知前端刷新
       if (trailSid && !inflight.has(trailSid) && r.text.trim()) {
         const delivered = store.addMessage({
@@ -1848,6 +2111,7 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       const err = e instanceof Error ? e.message : String(e);
       if (/abort|取消|停止/i.test(err)) trail(`${to.name} 已取消`, "cancelled");
       else trail(`${to.name} 失败：${err.slice(0, 120)}`, "failed");
+      sendUi("messages:new", { sessionId: sid, from: to.id, to: from.id, role: "assistant" });
       if (trailSid && !inflight.has(trailSid)) {
         sendUi("messages:new", { sessionId: trailSid, from: "system", to: "user", id: trailMsgId });
       }
@@ -1857,9 +2121,14 @@ async function askBot(from: Bot, target: string, message: string, depth: number,
       if (delegatedBy.get(to.id) === from.id) delegatedBy.delete(to.id);
       if (parentActive && activeSession.get(to.id) === parentActive) activeSession.delete(to.id);
       statuses.set(to.id, { botId: to.id, state: "idle", lastRunAt: Date.now() });
+      sendUi("threads:changed", { botId: to.id });
     }
   })();
-  b2bChain.set(sid, job.then(() => {}, () => {}));
+  const tail = job.then(() => {}, () => {});
+  b2bChain.set(sid, tail);
+  void tail.finally(() => {
+    if (b2bChain.get(sid) === tail) b2bChain.delete(sid);
+  });
   return job;
 }
 
@@ -3592,11 +3861,12 @@ const ELECTRON_APP_PATH = process.platform === "darwin"
   : "";
 function tccStatus() {
   if (process.platform !== "darwin") {
-    return { accessibility: false, screen: false, microphone: false, electronAppPath: "", hint: undefined as string | undefined };
+    return { accessibility: false, screen: false, microphone: false, camera: false, electronAppPath: "", hint: undefined as string | undefined };
   }
   const accessibility = systemPreferences.isTrustedAccessibilityClient(false);
   const screen = systemPreferences.getMediaAccessStatus("screen") === "granted";
   const microphone = systemPreferences.getMediaAccessStatus("microphone") === "granted";
+  const camera = systemPreferences.getMediaAccessStatus("camera") === "granted";
   let hint: string | undefined;
   if (!accessibility) {
     // 必须以 execPath 判断：app.getAppPath() 在开发态常是项目目录，外置盘项目会误报。
@@ -3605,7 +3875,7 @@ function tccStatus() {
       ? "当前 Electron 在外置盘上，macOS 辅助功能经常勾了也不认。请复制到 /Applications 或 ~/Library/Application Support/harness-bot/runtime/ 后再启动，删掉旧条目，用「+」添加这份，打开开关并完全退出再开。"
       : `系统列表开着也可能不是当前这份（重签后 CDHash 会变）。请删掉「Harness-Electron / Electron」，用「+」添加：${ELECTRON_APP_PATH || "当前 Electron.app"}，打开开关后完全退出再开。`;
   }
-  return { accessibility, screen, microphone, electronAppPath: ELECTRON_APP_PATH, hint };
+  return { accessibility, screen, microphone, camera, electronAppPath: ELECTRON_APP_PATH, hint };
 }
 
 function createMainWindow() {
@@ -4032,7 +4302,160 @@ app.on("open-file", (e, path) => {
   try { deliverImport(readFileSync(path, "utf8")); } catch { /* 读不了就忽略 */ }
 });
 
+const realmCanvasDocs = new Map<string, string>();
+const mediaPipeAssets = new MediaPipeAssetManager(home);
+
 app.whenReady().then(() => {
+  // 灵境 2.0 本地 MediaPipe WASM 与神经视觉模型协议（harness-model://wasm/... 与 harness-model://task/...）
+  // 使用正确 application/wasm MIME，开启 WebAssembly.instantiateStreaming 硬件加速零阻塞加载
+  protocol.handle("harness-model", (req) => {
+    try {
+      const u = new URL(req.url);
+      const bucket = u.hostname;
+      const rawPath = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
+      if (!rawPath || rawPath.includes("..")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (bucket === "live2d") {
+        const live2dRoot = resolve(home, "realm", "live2d");
+        const target = resolve(live2dRoot, rawPath);
+        if (!target.startsWith(live2dRoot + sep) || !existsSync(target) || statSync(target).isDirectory()) {
+          return new Response("Live2D asset not found", { status: 404 });
+        }
+        const ext = extname(target).toLowerCase();
+        const mime =
+          ext === ".json"
+            ? "application/json; charset=utf-8"
+            : ext === ".png"
+              ? "image/png"
+              : ext === ".jpg" || ext === ".jpeg"
+                ? "image/jpeg"
+                : ext === ".webp"
+                  ? "image/webp"
+                  : "application/octet-stream";
+        return new Response(readFileSync(target), {
+          status: 200,
+          headers: {
+            "Content-Type": mime,
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "public, max-age=3600",
+          },
+        });
+      }
+      const fileName = rawPath;
+      if (fileName.includes("/")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (bucket === "wasm") {
+        if (!ALLOWED_WASM_FILES.has(fileName)) return new Response("Not found", { status: 404 });
+        const distWasm = join(DIST_DIR, "renderer", "mediapipe", "wasm", fileName);
+        const nodeWasm = join(process.cwd(), "node_modules", "@mediapipe", "tasks-vision", "wasm", fileName);
+        const target = existsSync(distWasm) ? distWasm : existsSync(nodeWasm) ? nodeWasm : "";
+        if (!target) return new Response("WASM missing", { status: 404 });
+        const mime = fileName.endsWith(".wasm") ? "application/wasm" : "application/javascript; charset=utf-8";
+        return new Response(readFileSync(target), {
+          status: 200,
+          headers: {
+            "Content-Type": mime,
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "public, max-age=86400",
+          },
+        });
+      }
+      if (bucket === "task") {
+        const target = mediaPipeAssets.resolveCachedTaskFile(fileName);
+        if (!target) return new Response("Model not cached", { status: 404 });
+        return new Response(readFileSync(target), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "public, max-age=86400",
+          },
+        });
+      }
+      return new Response("Unknown bucket", { status: 404 });
+    } catch {
+      return new Response("Bad model URL", { status: 400 });
+    }
+  });
+  // 灵境 2.0 音视频权限网关：仅对本应用渲染源放行受控摄像头/麦克风/屏幕媒体权限，严守沙箱边界
+  const isTrustedRendererOrigin = (originOrUrl: string): boolean => {
+    const raw = String(originOrUrl || "");
+    if (!raw || raw === "null") return true; // file:// 渲染源在 Chromium 中 origin 可能为 "null"
+    return raw.startsWith("file://") || /^http:\/\/(127\.0\.0\.1|localhost):5179(?:\/|$)/.test(raw);
+  };
+  const ALLOWED_MEDIA_PERMS = new Set(["media", "audioCapture", "videoCapture", "mediaKeySystem", "display-capture"]);
+  session.defaultSession.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+    if (ALLOWED_MEDIA_PERMS.has(permission)) return isTrustedRendererOrigin(requestingOrigin);
+    return false;
+  });
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
+    if (ALLOWED_MEDIA_PERMS.has(permission) && isTrustedRendererOrigin(wc.getURL())) {
+      callback(true);
+      return;
+    }
+    callback(false);
+  });
+
+  // 灵境 2.0 沙箱全息微应用协议（harness-canvas://widget/<id>）：独立安全 CSP，允许 AI 现场生成可交互脚本但彻底断网防外泄
+  protocol.handle("harness-canvas", (req) => {
+    try {
+      const u = new URL(req.url);
+      const id = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
+      const html = realmCanvasDocs.get(id);
+      if (!html) {
+        return new Response("Canvas widget not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      }
+      return new Response(html, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none';",
+          "Cache-Control": "no-store",
+        },
+      });
+    } catch {
+      return new Response("Invalid canvas URL", { status: 400 });
+    }
+  });
+
+  // 注册沙箱插件面板协议（独立 CSP 允许面板内联脚本执行，同时彻底禁止直接外网请求与父窗口越权）
+  protocol.handle("harness-plugin", async (req) => {
+    try {
+      const u = new URL(req.url);
+      const pluginId = u.searchParams.get("pluginId") || "";
+      const panelId = u.searchParams.get("panelId") || "";
+      const themeMode = u.searchParams.get("theme") === "light" ? "light" : "dark";
+      if (!pluginId || !panelId) {
+        return new Response("Missing pluginId or panelId", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      }
+      const doc = await pluginKernel.renderPanelDocument(pluginId, panelId, themeMode);
+      return new Response(doc.html, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy":
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data:; connect-src 'none';",
+          "Cache-Control": "no-store",
+        },
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const safeMsg = msg.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const errHtml = `<!doctype html><html><head><meta charset="utf-8" /><style>body{margin:0;padding:18px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#11161f;color:#e2e8f0;font-size:12.5px;}.box{border:1px solid rgba(244,63,94,.35);background:rgba(244,63,94,.1);border-radius:12px;padding:14px;color:#fda4af;line-height:1.6;}strong{display:block;margin-bottom:4px;color:#fecdd3;}</style></head><body><div class="box"><strong>插件面板加载失败</strong><div>${safeMsg}</div></div></body></html>`;
+      return new Response(errHtml, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline';",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+  });
+
   // 先碰一次钥匙串：签名变了 macOS 会弹授权框并卡住主进程；放在建窗口之前，免得页面加载到一半超时白屏
   try { if (safeStorage.isEncryptionAvailable()) safeStorage.decryptString(safeStorage.encryptString("probe")); } catch (e) { console.error("[harness] 钥匙串不可用", e); }
   store.setKeyCipher(keyCipher);
@@ -4089,6 +4512,10 @@ app.whenReady().then(() => {
       globalShortcut.register("CommandOrControl+Shift+U", () => openWaitingFromShell());
       globalShortcut.register("Alt+Space", () => toggleQuickBar());
       globalShortcut.register("Alt+Shift+P", () => { void summonPetQuickChat(); });
+      globalShortcut.register("Alt+Shift+R", () => {
+        openMainPanelFromShell();
+        if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("realm:summon", { mini: false });
+      });
     } catch (e) {
       console.error("[harness] 注册托盘快捷键失败", e);
     }
@@ -4839,6 +5266,9 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
   computer?: ComputerPlacement | null;
   /** 物理只读审阅/合规安全边界（与桌面 GUI computer 解耦） */
   readOnlyBoundary?: boolean | null;
+  /** v4 通用内核角色类型与按需触发标签 */
+  roleKind?: Bot["roleKind"] | null;
+  activationTags?: string[] | null;
   /** G12-S */
   chiefOfStaff?: boolean;
   managedSections?: string[] | null;
@@ -4896,6 +5326,16 @@ ipcMain.handle("bots:update", (_e, id: string, patch: {
     if (Array.isArray(patch.managedSections) && patch.managedSections.length) {
       next.managedSections = [...new Set(patch.managedSections.map((x) => String(x).trim()).filter(Boolean))];
     } else delete next.managedSections;
+  }
+  if (patch.roleKind !== undefined) {
+    if (patch.roleKind && ["coordinator", "producer", "evaluator", "specialist"].includes(patch.roleKind)) {
+      next.roleKind = patch.roleKind;
+    } else delete next.roleKind;
+  }
+  if (patch.activationTags !== undefined) {
+    if (Array.isArray(patch.activationTags) && patch.activationTags.length) {
+      next.activationTags = [...new Set(patch.activationTags.map((x) => String(x).trim()).filter(Boolean))];
+    } else delete next.activationTags;
   }
   if (patch.disabledSkills !== undefined) {
     const keys = Array.isArray(patch.disabledSkills) ? [...new Set(patch.disabledSkills.map(String).filter(Boolean))] : [];
@@ -5430,16 +5870,98 @@ async function handleSendStream(_e: Electron.IpcMainInvokeEvent, botId: string, 
   if (!gate.ok) throw new Error(gate.error);
   const projectId = opts?.projectId !== undefined ? opts.projectId : store.getSession(sid)?.projectId ?? null;
   const text = typeof content === "string" ? content : (content.filter((b) => b.type === "text").map((b) => (b as any).text ?? "").join(""));
+
+  // Pre-LLM Witness 确定性进度秒回（< 100ms、0 LLM 调用、0 bot.ask，无论主控空闲还是忙碌均直接聚合唯一真相源）
+  if (typeof content === "string" && isProgressQueryText(text)) {
+    const mission = runtime.getMissionStore()?.get(sid, bot.agentCwd) ?? null;
+    const todo = runtime.getTodoLedger().get(sid);
+    const activeDels = delegationHub.list(sid);
+    const relatedIssues = issueBoard
+      .list()
+      .filter((x) => x.originSessionId === sid || x.assigneeBotId === botId || x.createdByBotId === botId)
+      .slice(0, 12);
+    const hasRealState = Boolean(mission || (todo && todo.steps.length > 0) || activeDels.length > 0 || relatedIssues.length > 0);
+    if (hasRealState) {
+      const roi = runtime.getSessionRoi(sid);
+      const sections: string[] = ["### ⚡ 实时进度快照（零模型开销秒回）"];
+      if (mission) {
+        sections.push(formatMissionAnchor(mission));
+      } else if (todo && todo.steps.length > 0) {
+        const doneN = todo.steps.filter((s) => s.status === "done").length;
+        const stepLines = todo.steps.map((s) => `  ${s.status === "done" ? "✅" : s.status === "in_progress" ? "🔄" : s.status === "failed" ? "❌" : "⬜"} ${s.title}${s.note ? `（${s.note.slice(0, 60)}）` : ""}`);
+        sections.push(`**进度账本**（${doneN}/${todo.steps.length} 已完成）：\n${stepLines.join("\n")}`);
+      }
+      if (activeDels.length > 0) {
+        const now = Date.now();
+        sections.push(
+          `**后台协作中（${activeDels.length} 个）**：\n` +
+            activeDels
+              .map((d) => {
+                const sec = Math.max(1, Math.floor((now - d.startedAt) / 1000));
+                return `- @${d.toBotName}（已跑 ${sec}s${d.currentTool ? ` · \`${d.currentTool}\`` : ""}）${d.lastActivityPreview ? `：${d.lastActivityPreview.slice(0, 90)}` : ""}`;
+              })
+              .join("\n"),
+        );
+      }
+      if (relatedIssues.length > 0) {
+        const doneI = relatedIssues.filter((i) => i.status === "done").length;
+        const activeI = relatedIssues.filter((i) => i.status === "in_progress" || i.status === "in_review");
+        sections.push(
+          `**关联看板单**（${doneI}/${relatedIssues.length} 已完成${activeI.length ? ` · 活跃：${activeI.map((i) => `${i.id}(${i.status})`).join("、")}` : ""}）`,
+        );
+      }
+      sections.push(`**ROI 效能**：实质产出占比 **${roi.productivePct}%**（实质调用 ${roi.productiveCalls} 次 / 协调 ${roi.coordCalls} 次）`);
+      const snapText = sections.join("\n\n");
+      const nowMs = Date.now();
+      store.addMessage({ sessionId: sid, from: "user", to: botId, role: "user", content: text, kind: "chat", createdAt: nowMs });
+      store.addMessage({ sessionId: sid, from: botId, to: "user", role: "assistant", content: snapText, kind: "chat", createdAt: nowMs + 1, meta: { latencyMs: 1 } });
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send("chat:stream", { type: "text", text: snapText, sessionId: sid, botId });
+        mainWin.webContents.send("chat:stream", { type: "stream_end", sessionId: sid, botId });
+      }
+      sendUi("messages:new", { sessionId: sid, from: botId, to: "user", kind: "chat" });
+      threadGate.setState(sid, "idle");
+      return { ok: true, sessionId: sid, result: { text: snapText, toolCalls: [], usedSkills: [], content: [{ type: "text", text: snapText }] } };
+    }
+  }
   statuses.set(botId, { botId, state: "running", lastRunAt: Date.now(), currentTask: text.slice(0, 60), sessionId: sid });
   const jRun = extremeRunJournal?.startRun({ kind: "chat", botId, sessionId: sid, prompt: text }) ?? null;
+  let lastMasterStatusUpdateAt = 0;
   const push = (b: import("../core/types").ContentBlock) => {
     if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send("chat:stream", { ...b, sessionId: sid, botId });
     const qb = quickBarHost.getWindow();
     if (qb && !qb.isDestroyed()) qb.webContents.send("chat:stream", { ...b, sessionId: sid, botId });
     if (b.type === "tool_call") {
-      if (jRun) extremeRunJournal?.recordStep(jRun.runId, { phase: "tool", tool: b.tool });
+      if (b.status === "running") {
+        lastMasterStatusUpdateAt = Date.now();
+        statuses.set(botId, {
+          botId,
+          state: "running",
+          lastRunAt: lastMasterStatusUpdateAt,
+          currentTask: humanizeLiveToolStatus(b.tool, b.args, b.result),
+          sessionId: sid,
+        });
+      }
+      if (jRun) {
+        extremeRunJournal?.recordStep(jRun.runId, {
+          phase: "tool",
+          tool: b.tool,
+          callId: b.callId,
+          status: b.status,
+          summary: b.summary,
+        });
+      }
       const ev = runInspector.fromToolBlock(sid, botId, b);
       if (ev) sendUi("inspector:event", ev);
+    } else if ((b.type === "thinking" || b.type === "text") && Date.now() - lastMasterStatusUpdateAt > 1500) {
+      lastMasterStatusUpdateAt = Date.now();
+      statuses.set(botId, {
+        botId,
+        state: "running",
+        lastRunAt: lastMasterStatusUpdateAt,
+        currentTask: b.type === "thinking" ? "🧠 深度思考规划中" : "✍️ 正在生成回答",
+        sessionId: sid,
+      });
     }
   };
   const pushDiag = (d: { kind: "reconnect" | "engine" | "error"; title: string; detail?: string }) => {
@@ -5463,7 +5985,25 @@ async function handleSendStream(_e: Electron.IpcMainInvokeEvent, botId: string, 
   try {
     const r = await runtime.handleStream(
       { bot, from: "user", text, content: content as any, sessionId: sid, history: store.listMessages(sid).slice(-200) },
-      { onBlock: push, onDiag: pushDiag, signal: ctrl.signal, think: !!opts?.think, extraSystem: `${instructionsFor(sid, projectId)}${reactNote}` },
+      {
+        onBlock: push,
+        onDiag: pushDiag,
+        onSteerApplied: (steers) => {
+          const userFacing = steers.filter((s) => !s.startsWith("[同步记录]"));
+          if (!userFacing.length) return;
+          if (mainWin && !mainWin.isDestroyed()) {
+            mainWin.webContents.send("chat:stream", {
+              type: "text",
+              text: `\n> ✅ **主控已读取实时纠偏并按新指令调整**：${userFacing.map((s) => s.slice(0, 80)).join("；")}\n`,
+              sessionId: sid,
+              botId,
+            });
+          }
+        },
+        signal: ctrl.signal,
+        think: !!opts?.think,
+        extraSystem: `${instructionsFor(sid, projectId)}${reactNote}`,
+      },
     );
     if (opts?.projectId !== undefined) store.setSessionProject(sid, projectId);
     settleBotStatus(botId, r.content, sid);
@@ -5556,12 +6096,16 @@ async function autoTitleSession(sid: string, botId: string, question: string, an
   const fallback = cleanQ.length > 20 ? `${cleanQ.slice(0, 19)}…` : cleanQ;
   store.renameSession(sid, fallback);
   sendUi("threads:changed", { botId });
+  // 计费额度严格对齐：当该 Bot 绑定本机 CLI 订阅额度（kind === "cli"）时，绝不偷扣其他第三方 API Key 精炼标题
+  const botObj = store.getBot(botId);
+  const botEffectiveProvider = (botObj?.providerId ? providers.get(botObj.providerId) : undefined) ?? providers.getDefault();
+  if (botEffectiveProvider?.kind === "cli") return;
   // 若存在可用模型（且启用分层路由时优先走 title 快速模型），再精炼为简短标题
   const allProviders = providers.list().filter((x) => x.kind === "openai-compat");
   if (!allProviders.length) return;
   const routed = budgetGovernor.get().autoRouteFastModel
-    ? budgetGovernor.routeProvider("title", allProviders, store.getBot(botId)?.providerId).provider
-    : (providers.get(store.getBot(botId)?.providerId ?? "") ?? allProviders.find((x) => x.isDefault) ?? allProviders[0]);
+    ? budgetGovernor.routeProvider("title", allProviders, botObj?.providerId).provider
+    : (providers.get(botObj?.providerId ?? "") ?? allProviders.find((x) => x.isDefault) ?? allProviders[0]);
   if (!routed || routed.kind !== "openai-compat") return;
   try {
     const r = await providers.complete(routed, {
@@ -5602,6 +6146,9 @@ async function suggestFollowUps(sid: string, botId: string, question: string, an
   }
   if (offer?.kind === "hard") return; // 应已走 ui.ask；勿再挂软条干扰
   const bound = providers.get(store.getBot(botId)?.providerId ?? "");
+  const effectiveBound = bound ?? providers.getDefault();
+  // 计费额度严格对齐：当该 Bot 使用本机 CLI 订阅额度时，不跨界调用付费 API Key 生成追问建议
+  if (effectiveBound?.kind === "cli") return;
   const isLocalP = (x?: { baseUrl?: string }) =>
     /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(x?.baseUrl || "");
   const candidates = providers.list().filter((x) => x.kind === "openai-compat" && (!budgetGovernor.get().airGapMode || isLocalP(x)));
@@ -6231,6 +6778,7 @@ const PREF_PANES: Record<string, string> = {
   accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
   screen: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
   microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+  camera: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
   automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
   notifications: "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
 };
@@ -6492,14 +7040,22 @@ ipcMain.handle("system:openPath", (_e, target: string) => {
   return shell.openPath(s);
 });
 ipcMain.handle("system:reveal", (_e, path: string) => { if (existsSync(path)) shell.showItemInFolder(path); });
-const PREVIEW_MAX = 256 * 1024;
+const PREVIEW_MAX = 512 * 1024;
 ipcMain.handle("files:preview", (_e, path: string) => {
-  if (!existsSync(path) || !statSync(path).isFile()) return { ok: false, error: "文件不存在" };
-  const size = statSync(path).size;
+  if (!path || !existsSync(path)) return { ok: false, error: "文件不存在" };
+  let st;
+  try {
+    st = statSync(path);
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "无法读取文件信息" };
+  }
+  if (st.isDirectory()) return { ok: false, isDirectory: true, error: "这是一个文件夹" };
+  if (!st.isFile()) return { ok: false, error: "不支持的文件类型" };
+  const size = st.size;
   const buf = Buffer.alloc(Math.min(size, PREVIEW_MAX));
   const fd = openSync(path, "r");
   try { readSync(fd, buf, 0, buf.length, 0); } finally { closeSync(fd); }
-  if (buf.includes(0)) return { ok: false, error: "二进制文件，无法预览" };
+  if (buf.includes(0)) return { ok: false, binary: true, size, error: "二进制文件，无法直接按文本预览" };
   return { ok: true, text: buf.toString("utf8"), truncated: size > PREVIEW_MAX, size };
 });
 ipcMain.handle("system:readFile", (_e, path: string) => system.readFile(path));
@@ -6567,12 +7123,41 @@ ipcMain.handle("sessions:models", (_e, sessionId: string) => {
   };
 });
 ipcMain.handle("threads:list", (_e, botId: string) => {
-  const threads = store.listUserThreads(botId).map((s) => ({
+  const activeDels = delegationHub.list().filter((d) => d.toBotId === botId);
+  const userThreads = store.listUserThreads(botId).map((s) => ({
     ...s,
     runState: threadGate.stateOf(s.id),
     live: threadGate.stateOf(s.id) === "running" || threadGate.stateOf(s.id) === "waiting",
   }));
-  return { threads, folders: store.listThreadFolders(botId), liveCount: threadGate.liveCount(botId) };
+  const seen = new Set(userThreads.map((t) => t.id));
+  const b2bThreads = store
+    .listSessionsPage({ botId, limit: 200 })
+    .sessions.filter((s) => !s.archived && isB2bSession(s.id) && s.id.endsWith(`-${botId}`) && !seen.has(s.id))
+    .map((s) => {
+      const fromBotId = s.id.slice(4, -(botId.length + 1));
+      const fromBot = fromBotId ? store.getBot(fromBotId) : null;
+      const fromBotName = fromBot?.name || fromBotId || "协作成员";
+      const isLiveB2b = activeDels.some((d) => d.fromBotId === fromBotId && d.toBotId === botId);
+      const runState = isLiveB2b ? "running" : threadGate.stateOf(s.id);
+      return {
+        ...s,
+        title: s.title && s.title !== "新会话" ? s.title : `协作 · 来自 ${fromBotName}`,
+        isCollaboration: true,
+        fromBotId,
+        fromBotName,
+        runState,
+        live: isLiveB2b || runState === "running" || runState === "waiting",
+      };
+    });
+  const threads = [...userThreads, ...b2bThreads].sort((a, b) => {
+    if (a.live !== b.live) return a.live ? -1 : 1;
+    return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+  });
+  return {
+    threads,
+    folders: store.listThreadFolders(botId),
+    liveCount: threadGate.liveCount(botId) + activeDels.length,
+  };
 });
 ipcMain.handle("threads:create", (_e, botId: string, opts?: { title?: string; folderId?: string | null }) => {
   if (!store.getBot(botId)) throw new Error("bot 不存在");
@@ -7074,6 +7659,14 @@ registerRealmIpc({
   keyCipher,
   openStoredKey,
   getMainWin: () => mainWin,
+  getAllWindows: () => BrowserWindow.getAllWindows(),
+  botRuntime: runtime,
+  memory,
+  issueBoard,
+  budgetGovernor,
+  canvasDocs: realmCanvasDocs,
+  mediaPipeAssets,
+  petSkins,
 });
 ipcMain.handle("messages:list", (_e, sessionId: string) => store.listMessages(sessionId));
 ipcMain.handle("messages:page", (_e, sessionId: string, opts?: { limit?: number; beforeId?: number }) => store.listMessagesPage(sessionId, opts));
@@ -7139,12 +7732,55 @@ function reconcilePowerSaveBlocker(forceRelease = false) {
 const powerGuardInterval = setInterval(() => reconcilePowerSaveBlocker(false), 4000);
 powerGuardInterval.unref?.();
 
+let forceQuitting = false;
+process.on("SIGTERM", () => { forceQuitting = true; });
+process.on("SIGINT", () => { forceQuitting = true; });
+
 app.on("window-all-closed", () => {});
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
+  const activeDelegations = delegationHub.list();
+  const activeRunCount = inflight.size + activeDelegations.length + activeBoardLiveRunCount;
+  if (
+    !forceQuitting &&
+    process.env.HARNESS_FORCE_QUIT !== "1" &&
+    activeRunCount > 0 &&
+    mainWin &&
+    !mainWin.isDestroyed()
+  ) {
+    event.preventDefault();
+    const detailLines = [
+      inflight.size > 0 ? `• 正在流式运行的对话：${inflight.size} 个` : "",
+      activeDelegations.length > 0
+        ? `• 后台协作子 Bot：${activeDelegations.map((d) => `@${d.toBotName}`).join("、")}`
+        : "",
+      activeBoardLiveRunCount > 0 ? `• 看板自动执行任务：${activeBoardLiveRunCount} 个` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    void dialog
+      .showMessageBox(mainWin, {
+        type: "warning",
+        buttons: ["隐藏到后台继续跑", "仍要停止并退出", "取消"],
+        defaultId: 0,
+        cancelId: 2,
+        title: "仍有 Bot 协作任务正在运行",
+        message: "现在退出会中断正在施工的 Bot 与外部编码任务。",
+        detail: `${detailLines}\n\n推荐「隐藏到后台继续跑」，可在菜单栏托盘随时切回查看进度。`,
+      })
+      .then(({ response }) => {
+        if (response === 0) {
+          if (mainWin && !mainWin.isDestroyed()) mainWin.hide();
+        } else if (response === 1) {
+          forceQuitting = true;
+          app.quit();
+        }
+      });
+    return;
+  }
   clearInterval(powerGuardInterval);
   reconcilePowerSaveBlocker(true);
   try { globalShortcut.unregisterAll(); } catch { /* */ }
-  for (const d of delegationHub.list()) {
+  for (const d of activeDelegations) {
     delegationHub.cancelOne(d.runId, "app_quit");
   }
   killAllActiveShells();
@@ -7163,6 +7799,7 @@ registerBrowserCodingIpc({
 });
 
 let extremeRunJournal: import("../core/run-journal").DurableRunJournal | null = null;
+let extremeSelfEvolve: import("../core/self-evolve-loop").SelfEvolveLoop | null = null;
 const issueBoundSessions = new Map<string, string>();
 const { dispatchIssue, dispatchIssueReview } = registerBoardDiscoveryIpc({
   home,
@@ -7171,6 +7808,7 @@ const { dispatchIssue, dispatchIssueReview } = registerBoardDiscoveryIpc({
   providers,
   getRuntime: () => runtime,
   getRunJournal: () => extremeRunJournal,
+  getSelfEvolve: () => extremeSelfEvolve,
   getTimeoutConfig: () => {
     const govCfg = budgetGovernor.get();
     return {
@@ -7181,6 +7819,7 @@ const { dispatchIssue, dispatchIssueReview } = registerBoardDiscoveryIpc({
   isBotPaused: (botId, sid) => {
     if (delegationHub.hasActiveFrom(botId)) return true;
     if (hasActiveShellForBot(botId)) return true;
+    if (hasActiveCliAgentForBot(botId) || hasActiveUpstreamSdkForBot(botId)) return true;
     if (statuses.get(botId)?.state === "waiting") return true;
     for (const c of pendingConsentMeta.values()) {
       if (c.botId === botId || c.sessionId === sid) return true;
@@ -7201,6 +7840,9 @@ const { dispatchIssue, dispatchIssueReview } = registerBoardDiscoveryIpc({
     activeBoardLiveRunCount = cnt;
     reconcilePowerSaveBlocker(false);
   },
+  listDelegations: (parentSid) => delegationHub.list(parentSid),
+  getCodingSnapshot: (bId) => codingPresence.groundingSnapshot(bId) ?? codingPresence.snapshot(bId),
+  isSessionRunning: (sid) => inflight.has(sid),
   inheritWorktreeTrust: (bId, repoPath, worktreePath) => {
     if (consent.isTrusted(bId) || consent.hasCliAgentPath(bId, repoPath)) {
       consent.grantCliAgentPath(bId, worktreePath);
@@ -7283,7 +7925,25 @@ const extremeCtx = registerExtremeIpc({
   governor: budgetGovernor,
   dlp: dlpGuard,
   dryRunStage,
+  decisions: decisionInbox,
+  consent,
+  notifyUser: (title, body) => {
+    void notifyCheck(title, body).catch(() => {});
+  },
   getRuntime: () => runtime,
+  getGroupDecisions: (groupIdOrName: string) => {
+    const all = groups.list();
+    const g =
+      all.find((x) => x.id === groupIdOrName || x.name === groupIdOrName) ??
+      all.find((x) => x.name.includes(groupIdOrName) || groupIdOrName.includes(x.name));
+    if (!g) return null;
+    const gSid = pickGroupSession(g.id, {
+      gazed: groupGaze.get(g.id),
+      live: groupSessions.liveSession(g.id),
+      sessions: store.listSessions().map((s) => ({ id: s.id, updatedAt: s.updatedAt })),
+    });
+    return { groupId: g.id, groupName: g.name, decisions: groupSessions.boardOf(gSid) };
+  },
   getPipelines: () => eventPipelinesRef,
   dispatchIssue,
   getInspectorEvents: (sid) => runInspector.list(sid),
@@ -7291,6 +7951,7 @@ const extremeCtx = registerExtremeIpc({
   sendUi,
 });
 extremeRunJournal = extremeCtx.runJournal;
+extremeSelfEvolve = extremeCtx.selfEvolve;
 syncDlpSecretsFn = extremeCtx.syncDlpSecrets;
 
 const { channelBridges } = registerPowerToolsIpc({
@@ -7301,6 +7962,7 @@ const { channelBridges } = registerPowerToolsIpc({
   checkpoints,
   knowledgeBase,
   sessionPlans,
+  getSelfEvolve: () => extremeSelfEvolve,
   getMainWin: () => mainWin,
   sendUi,
 });
@@ -7416,6 +8078,7 @@ registerOrgArchitectIpc({
   pluginKernel,
   allMcpServers,
   governor: budgetGovernor,
+  getTelemetry: () => runtime.getBotTelemetry(),
   sendUi,
 });
 

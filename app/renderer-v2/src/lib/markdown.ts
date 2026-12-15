@@ -8,6 +8,76 @@ marked.setOptions({
   breaks: true,
 });
 
+export const MARKDOWN_CACHE_MAX_ENTRIES = 400;
+const MARKDOWN_CACHE_MAX_ENTRY_CHARS = 120_000;
+const MARKDOWN_CACHE_MAX_TOTAL_CHARS = 8_000_000;
+
+interface MarkdownCacheEntry {
+  html: string;
+  weight: number;
+}
+
+const markdownLru = new Map<string, MarkdownCacheEntry>();
+let markdownCacheChars = 0;
+let markdownCacheHits = 0;
+let markdownCacheMisses = 0;
+
+export function clearMarkdownCache(): void {
+  markdownLru.clear();
+  markdownCacheChars = 0;
+  markdownCacheHits = 0;
+  markdownCacheMisses = 0;
+}
+
+export function getMarkdownCacheStats(): {
+  size: number;
+  maxEntries: number;
+  totalChars: number;
+  hits: number;
+  misses: number;
+} {
+  return {
+    size: markdownLru.size,
+    maxEntries: MARKDOWN_CACHE_MAX_ENTRIES,
+    totalChars: markdownCacheChars,
+    hits: markdownCacheHits,
+    misses: markdownCacheMisses,
+  };
+}
+
+function lruGet(key: string): string | undefined {
+  const entry = markdownLru.get(key);
+  if (!entry) return undefined;
+  markdownLru.delete(key);
+  markdownLru.set(key, entry);
+  markdownCacheHits += 1;
+  return entry.html;
+}
+
+function lruSet(key: string, html: string): void {
+  if (key.length > MARKDOWN_CACHE_MAX_ENTRY_CHARS || html.length > MARKDOWN_CACHE_MAX_ENTRY_CHARS * 2) {
+    return;
+  }
+  const existing = markdownLru.get(key);
+  if (existing) {
+    markdownCacheChars -= existing.weight;
+    markdownLru.delete(key);
+  }
+  const weight = key.length + html.length;
+  markdownLru.set(key, { html, weight });
+  markdownCacheChars += weight;
+  while (
+    markdownLru.size > MARKDOWN_CACHE_MAX_ENTRIES ||
+    (markdownCacheChars > MARKDOWN_CACHE_MAX_TOTAL_CHARS && markdownLru.size > 1)
+  ) {
+    const oldestKey = markdownLru.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = markdownLru.get(oldestKey);
+    markdownLru.delete(oldestKey);
+    if (oldest) markdownCacheChars = Math.max(0, markdownCacheChars - oldest.weight);
+  }
+}
+
 export function formatMathTex(expr: string, displayMode: boolean): string {
   const cleanExpr = String(expr || "").trim();
   if (!cleanExpr) return "";
@@ -31,8 +101,12 @@ export function formatMathTex(expr: string, displayMode: boolean): string {
  * - 经 DOMPurify 严格清洗，禁止 script / on* 事件 / javascript: URI
  * - 为表格包一层横向滚动容器，为代码块注入语言头栏、语法高亮、复制按钮与长代码块一键折叠
  */
-export function renderSafeMarkdown(src: string): string {
+export function renderSafeMarkdown(src: string, opts?: { cache?: boolean }): string {
   if (!src) return "";
+  const useCache = opts?.cache !== false;
+  const cached = lruGet(src);
+  if (cached !== undefined) return cached;
+  markdownCacheMisses += 1;
 
   // 1) 先暂存围栏代码块与行内代码，防止数学公式或 app: 引用误改代码原文
   const savedCode: string[] = [];
@@ -45,13 +119,20 @@ export function renderSafeMarkdown(src: string): string {
     .replace(/```[\s\S]*?```/g, holdCode)
     .replace(/`[^`\n]+`/g, holdCode);
 
-  // 2) 软件内引用标签
+  // 2) 软件内引用标签（含 app:<type>/<id> 与 file:// 本地文件链接）
   prepped = prepped.replace(
     /\[([^\]]+)\]\(app:([a-z]+)(?:\/([^)\r\n]+))?\)/g,
     (_m, label: string, type: string, id?: string) => {
       const safeType = type.replace(/[^a-z]/g, "");
       const safeId = (id ?? "").trim().replace(/"/g, "&quot;");
       return `<a href="#app-ref" class="app-ref-pill" data-ref-type="${safeType}" data-ref-id="${safeId}">${label}</a>`;
+    },
+  );
+  prepped = prepped.replace(
+    /\[([^\]]+)\]\((file:\/\/\/[^)\r\n]+)\)/gi,
+    (_m, label: string, uri: string) => {
+      const safeUri = uri.trim().replace(/"/g, "&quot;");
+      return `<a href="#app-ref" class="app-ref-pill" data-ref-type="file" data-ref-id="${safeUri}">${label}</a>`;
     },
   );
 
@@ -101,7 +182,7 @@ export function renderSafeMarkdown(src: string): string {
   );
 
   // 7) 为每个代码块注入语言标题栏、语法高亮、复制按钮，超长代码块（> 30 行）默认折叠并支持一键展开
-  return withTables.replace(
+  const finalHtml = withTables.replace(
     /<pre><code(?:\s+class="language-([a-zA-Z0-9_+-]+)")?>([\s\S]*?)<\/code><\/pre>/g,
     (_match, lang: string | undefined, innerEscaped: string) => {
       const safeLang = (lang ?? "").replace(/[^a-zA-Z0-9_+-]/g, "");
@@ -129,6 +210,8 @@ export function renderSafeMarkdown(src: string): string {
       );
     },
   );
+  if (useCache) lruSet(src, finalHtml);
+  return finalHtml;
 }
 
 /** 仅在 HTML 文本节点区间高亮搜索词，绝不破坏标签、属性或已有高亮结构 */

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Inbox,
   ShieldAlert,
@@ -73,6 +73,7 @@ function formatRelTime(ts: number): string {
 }
 
 export function InboxTriageView() {
+  const isInboxActive = useAppStore((s) => s.space === "inbox");
   const bots = useAppStore((s) => s.bots);
   const consents = useAppStore((s) => s.consents);
   const inbox = useAppStore((s) => s.inbox);
@@ -99,7 +100,10 @@ export function InboxTriageView() {
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
 
+  const lastLoadedAtRef = useRef(0);
+
   const loadAll = useCallback(async () => {
+    lastLoadedAtRef.current = Date.now();
     setRefreshing(true);
     try {
       await Promise.all([refreshInbox(), refreshIssues()]);
@@ -139,6 +143,13 @@ export function InboxTriageView() {
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (!isInboxActive) return;
+    if (Date.now() - lastLoadedAtRef.current > 8_000) {
+      void loadAll();
+    }
+  }, [isInboxActive, loadAll]);
 
   const items = useMemo<UnifiedTriageItem[]>(() => {
     const out: UnifiedTriageItem[] = [];
@@ -393,6 +404,7 @@ export function InboxTriageView() {
   );
 
   useEffect(() => {
+    if (!isInboxActive) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
@@ -421,7 +433,7 @@ export function InboxTriageView() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visible.length, current, handleApprove, handleDeny, handleOpenContext, refreshInbox]);
+  }, [isInboxActive, visible.length, current, handleApprove, handleDeny, handleOpenContext, refreshInbox]);
 
   const needsCount = items.filter((i) => i.tab === "needs").length;
   const infoCount = items.filter((i) => i.tab === "info").length;

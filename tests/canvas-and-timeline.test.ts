@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { collectSessionArtifacts, inferLanguageFromPath } from "../app/renderer-v2/src/lib/canvasArtifacts";
+import {
+  collectSessionArtifacts,
+  createFileArtifact,
+  inferLanguageFromPath,
+  isDirectMediaLang,
+  normalizeLocalFilePath,
+} from "../app/renderer-v2/src/lib/canvasArtifacts";
 import {
   computeMarkdownStats,
   extractMarkdownHeadings,
@@ -219,5 +225,53 @@ describe("Markdown Document Canvas engine (TOC, Mermaid split, stats, structured
     expect(doc).toBeDefined();
     expect(doc?.language).toBe("markdown");
     expect(doc?.title).toBe("验收结果（事实）");
+  });
+
+  test("builds in-app file artifacts for code, PDF, video/audio, file:// URIs, and extracted textPath", () => {
+    expect(normalizeLocalFilePath("file:///Users/demo/%E6%96%87%E6%A1%A3.md#L10-L20")).toBe("/Users/demo/文档.md");
+
+    const pdf = createFileArtifact({ path: "/tmp/report.pdf", name: "季度报告.pdf" });
+    expect(pdf.language).toBe("pdf");
+    expect(isDirectMediaLang(pdf.language)).toBe(true);
+    expect(pdf.lazyFile).toBe(false);
+    expect(pdf.imageSrc).toBe("file:///tmp/report.pdf");
+
+    const vid = createFileArtifact({ path: "/tmp/demo.mp4" });
+    expect(vid.language).toBe("video");
+    expect(isDirectMediaLang(vid.language)).toBe(true);
+    expect(vid.lazyFile).toBe(false);
+
+    const aud = createFileArtifact({ path: "/tmp/voice.m4a" });
+    expect(aud.language).toBe("audio");
+    expect(isDirectMediaLang(aud.language)).toBe(true);
+
+    const docx = createFileArtifact({
+      path: "/tmp/spec.docx",
+      name: "spec.docx",
+      textPath: "/tmp/.text/spec.docx.txt",
+      size: 20480,
+    });
+    expect(docx.language).toBe("docx");
+    expect(docx.lazyFile).toBe(true);
+    expect(docx.textPath).toBe("/tmp/.text/spec.docx.txt");
+    expect(docx.size).toBe(20480);
+
+    const collected = collectSessionArtifacts([
+      {
+        id: 20,
+        role: "user",
+        content: [
+          { type: "file", path: "/tmp/spec.docx", name: "spec.docx", textPath: "/tmp/.text/spec.docx.txt", size: 20480 },
+          { type: "file", path: "/tmp/report.pdf", name: "report.pdf" },
+        ],
+        createdAt: 10000,
+      },
+    ]);
+    const collectedDocx = collected.find((a) => a.filePath === "/tmp/spec.docx");
+    const collectedPdf = collected.find((a) => a.filePath === "/tmp/report.pdf");
+    expect(collectedDocx?.textPath).toBe("/tmp/.text/spec.docx.txt");
+    expect(collectedDocx?.size).toBe(20480);
+    expect(collectedPdf?.language).toBe("pdf");
+    expect(collectedPdf?.lazyFile).toBe(false);
   });
 });

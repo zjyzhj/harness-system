@@ -32,6 +32,10 @@ interface GovernorState {
   preferMatureCliForCoding?: boolean;
   enableSmartTierRouting?: boolean;
   maxParallelSubagents?: number;
+  fastProviderId?: string;
+  codingProviderId?: string;
+  oracleProviderId?: string;
+  defaultCodingEngine?: "opencode-sdk" | "codex-sdk" | "claude-sdk" | "local-cli";
 }
 
 interface RouterSnapState {
@@ -39,11 +43,32 @@ interface RouterSnapState {
   enableSmartTierRouting: boolean;
   maxParallelSubagents: number;
   tiers: {
-    fast: { providerId: string; name: string; model?: string; reason: string } | null;
-    coding: { providerId: string; name: string; model?: string; reason: string } | null;
-    oracle: { providerId: string; name: string; model?: string; reason: string } | null;
+    fast: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
+    coding: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
+    oracle: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
   };
   readyClis: Array<{ id: string; label: string; healthy: boolean; cooldownSecLeft: number; lastError?: string; rankScore: number }>;
+}
+
+interface UpstreamSdkSnapState {
+  defaultEngine: "opencode-sdk" | "codex-sdk" | "claude-sdk" | "local-cli";
+  packages: Array<{
+    id: "opencode-sdk" | "codex-sdk" | "claude-sdk";
+    label: string;
+    npmPackages: string[];
+    version: string;
+    binaryReady: boolean;
+    binaryPath?: string;
+    supportsCustomBaseUrl: boolean;
+    license: string;
+  }>;
+}
+
+interface ProviderOptionItem {
+  id: string;
+  name: string;
+  model?: string;
+  kind?: string;
 }
 
 interface WsSnap {
@@ -69,6 +94,9 @@ export function ExtremeGovernancePanel() {
   const [maxMinInput, setMaxMinInput] = useState("60");
   const [maxParallelInput, setMaxParallelInput] = useState("4");
   const [routerSnap, setRouterSnap] = useState<RouterSnapState | null>(null);
+  const [sdkSnap, setSdkSnap] = useState<UpstreamSdkSnapState | null>(null);
+  const [providerOptions, setProviderOptions] = useState<ProviderOptionItem[]>([]);
+  const [upgradingSdks, setUpgradingSdks] = useState(false);
   const [todayTokens, setTodayTokens] = useState<number | null>(null);
   const [busySnap, setBusySnap] = useState(false);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
@@ -77,7 +105,7 @@ export function ExtremeGovernancePanel() {
   const load = async () => {
     const api = getBridge();
     if (!api) return;
-    const [g, tid, sb, fts, sl, usg, rSnap] = await Promise.all([
+    const [g, tid, sb, fts, sl, usg, rSnap, uSnap, provList] = await Promise.all([
       api.extreme.governorGet().catch(() => null),
       api.extreme.touchIdStatus().catch(() => ({ available: false })),
       api.extreme.seatbeltStatus?.().catch(() => ({ available: false })) ?? Promise.resolve({ available: false }),
@@ -85,6 +113,8 @@ export function ExtremeGovernancePanel() {
       api.extreme.snapshotList().catch(() => []),
       api.usage?.summary?.().catch(() => null),
       api.extreme.routerStatus?.().catch(() => null) ?? Promise.resolve(null),
+      api.extreme.upstreamSdkStatus?.().catch(() => null) ?? Promise.resolve(null),
+      api.providers?.list?.().catch(() => []) ?? Promise.resolve([]),
     ]);
     if (g) {
       setGov(g as GovernorState);
@@ -97,6 +127,19 @@ export function ExtremeGovernancePanel() {
     }
     if (rSnap) {
       setRouterSnap(rSnap as RouterSnapState);
+    }
+    if (uSnap) {
+      setSdkSnap(uSnap as UpstreamSdkSnapState);
+    }
+    if (Array.isArray(provList)) {
+      setProviderOptions(
+        provList.map((p: any) => ({
+          id: String(p.id),
+          name: String(p.name || p.id),
+          model: p.model ? String(p.model) : undefined,
+          kind: p.kind ? String(p.kind) : undefined,
+        })),
+      );
     }
     setTouchIdAvail(!!tid?.available);
     setSeatbeltAvail(!!sb?.available);
@@ -367,49 +410,166 @@ export function ExtremeGovernancePanel() {
           </button>
         </div>
 
-        {/* 实时三级路由与成熟 CLI 健康矩阵态势 */}
+        {/* 官方上游开源 Coding SDK 引擎与实时三级路由健康矩阵 */}
         {routerSnap && (
-          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
+          <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-[var(--fg-primary)]">智能路由与成熟 CLI 实时健康矩阵</span>
-              {routerSnap.readyClis.some((c) => !c.healthy) && (
+              <div>
+                <div className="flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
+                  <span>官方开源 Coding SDK 与三级认知路由矩阵</span>
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-500">
+                    零分叉跟进上游
+                  </span>
+                </div>
+                <div className="text-[10.5px] text-[var(--fg-muted)]">
+                  默认驱动官方开源 opencode-ai + @opencode-ai/sdk（原生兼容任意自定义 Base URL + API Key），遇限流自动跨 SDK / CLI 容灾。
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
+                  disabled={upgradingSdks}
                   onClick={async () => {
-                    await getBridge()?.extreme.routerResetHealth?.();
-                    await load();
-                    pushToast({ tone: "success", title: "已重置 CLI 与模型熔断冷却状态" });
+                    setUpgradingSdks(true);
+                    try {
+                      const res = await getBridge()?.extreme.upstreamSdkUpgrade?.();
+                      await load();
+                      if (res?.ok) {
+                        pushToast({ tone: "success", title: "三大官方开源 Coding SDK 已同步至最新兼容版本" });
+                      } else {
+                        pushToast({ tone: "error", title: `SDK 更新失败：${res?.output || "请检查网络连接"}` });
+                      }
+                    } catch (err) {
+                      pushToast({ tone: "error", title: formatError(err) });
+                    } finally {
+                      setUpgradingSdks(false);
+                    }
                   }}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--accent)] hover:border-[var(--accent)]"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
                 >
-                  <RefreshCw className="h-3 w-3" /> 重置限流冷却
+                  <RefreshCw className={`h-3 w-3 ${upgradingSdks ? "animate-spin" : ""}`} />
+                  {upgradingSdks ? "正在更新官方 SDK…" : "一键更新官方开源引擎"}
                 </button>
+                {routerSnap.readyClis.some((c) => !c.healthy) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await getBridge()?.extreme.routerResetHealth?.();
+                      await load();
+                      pushToast({ tone: "success", title: "已重置 CLI 与模型熔断冷却状态" });
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--accent)] hover:border-[var(--accent)]"
+                  >
+                    <RotateCcw className="h-3 w-3" /> 重置限流冷却
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* 默认主力编码引擎切换 */}
+            <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-medium text-[var(--fg-primary)]">默认主力编码引擎（cli.agent / 并行分身）</span>
+                <select
+                  value={gov.defaultCodingEngine || "opencode-sdk"}
+                  onChange={(e) =>
+                    void updateGov(
+                      { defaultCodingEngine: e.target.value as GovernorState["defaultCodingEngine"] },
+                      `已切换默认编码引擎为 ${e.target.value}`,
+                    )
+                  }
+                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] font-medium text-[var(--fg-primary)] outline-none focus:border-[var(--accent)]"
+                >
+                  <option value="opencode-sdk">官方 OpenCode SDK (opencode-ai + @opencode-ai/sdk) [默认推荐 · 任意 Base URL]</option>
+                  <option value="codex-sdk">官方 OpenAI Codex SDK (@openai/codex-sdk)</option>
+                  <option value="claude-sdk">官方 Claude Agent SDK (@anthropic-ai/claude-agent-sdk)</option>
+                  <option value="local-cli">本机已登录 Coding CLI 优先 (Claude / Codex / Cursor / Agy)</option>
+                </select>
+              </div>
+              {sdkSnap && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {sdkSnap.packages.map((pkg) => {
+                    const isDefault = (gov.defaultCodingEngine || "opencode-sdk") === pkg.id;
+                    return (
+                      <span
+                        key={pkg.id}
+                        title={`${pkg.label} · 协议 ${pkg.license}${pkg.binaryPath ? ` · ${pkg.binaryPath}` : ""}`}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] ${
+                          isDefault
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--fg-secondary)]"
+                        }`}
+                      >
+                        {pkg.binaryReady ? <Check className="h-2.5 w-2.5 text-emerald-500" /> : null}
+                        {pkg.id} v{pkg.version}
+                        {isDefault ? " · 默认" : ""}
+                      </span>
+                    );
+                  })}
+                </div>
               )}
             </div>
-            <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-3">
-              <div className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
-                <div className="text-[10px] text-[var(--fg-muted)]">🔍 Fast 极速探路层</div>
-                <div className="truncate font-mono font-medium text-[var(--fg-primary)]">
-                  {routerSnap.tiers.fast ? `${routerSnap.tiers.fast.name}${routerSnap.tiers.fast.model ? ` · ${routerSnap.tiers.fast.model}` : ""}` : "未配置"}
+
+            {/* 三级认知分层路由展示 + 手动锁定选择器 */}
+            <div className="grid grid-cols-1 gap-2 text-[11px] sm:grid-cols-3">
+              {[
+                {
+                  key: "fast" as const,
+                  govField: "fastProviderId" as const,
+                  label: "🔍 Fast 极速探路层",
+                  tier: routerSnap.tiers.fast,
+                  pinVal: gov.fastProviderId || "",
+                },
+                {
+                  key: "coding" as const,
+                  govField: "codingProviderId" as const,
+                  label: "⚡ Coding 主力工程层",
+                  tier: routerSnap.tiers.coding,
+                  pinVal: gov.codingProviderId || "",
+                },
+                {
+                  key: "oracle" as const,
+                  govField: "oracleProviderId" as const,
+                  label: "🧠 Oracle 深度会诊层",
+                  tier: routerSnap.tiers.oracle,
+                  pinVal: gov.oracleProviderId || "",
+                },
+              ].map((item) => (
+                <div key={item.key} className="space-y-1 rounded-lg bg-[var(--bg-surface)] px-2.5 py-2">
+                  <div className="flex items-center justify-between text-[10px] text-[var(--fg-muted)]">
+                    <span>{item.label}</span>
+                    {item.tier?.pinned && (
+                      <span className="rounded bg-indigo-500/15 px-1 py-0.2 text-[9px] text-indigo-500">已锁定</span>
+                    )}
+                  </div>
+                  <div className="truncate font-mono font-medium text-[var(--fg-primary)]">
+                    {item.tier ? `${item.tier.name}${item.tier.model ? ` · ${item.tier.model}` : ""}` : "未配置"}
+                  </div>
+                  <select
+                    value={item.pinVal}
+                    onChange={(e) =>
+                      void updateGov(
+                        { [item.govField]: e.target.value },
+                        e.target.value ? `已锁定 ${item.label} 模型` : `已恢复 ${item.label} 自动智能优选`,
+                      )
+                    }
+                    className="w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--fg-secondary)] outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="">自动智能优选</option>
+                    {providerOptions.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                        {p.model ? ` (${p.model})` : ""}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-              </div>
-              <div className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
-                <div className="text-[10px] text-[var(--fg-muted)]">⚡ Coding 主力工程层</div>
-                <div className="truncate font-mono font-medium text-[var(--fg-primary)]">
-                  {routerSnap.tiers.coding ? `${routerSnap.tiers.coding.name}${routerSnap.tiers.coding.model ? ` · ${routerSnap.tiers.coding.model}` : ""}` : "未配置"}
-                </div>
-              </div>
-              <div className="rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5">
-                <div className="text-[10px] text-[var(--fg-muted)]">🧠 Oracle 深度会诊层</div>
-                <div className="truncate font-mono font-medium text-[var(--fg-primary)]">
-                  {routerSnap.tiers.oracle ? `${routerSnap.tiers.oracle.name}${routerSnap.tiers.oracle.model ? ` · ${routerSnap.tiers.oracle.model}` : ""}` : "未配置"}
-                </div>
-              </div>
+              ))}
             </div>
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10.5px]">
-              <span className="text-[var(--fg-muted)]">就绪成熟 CLI：</span>
+              <span className="text-[var(--fg-muted)]">本机后备 CLI：</span>
               {routerSnap.readyClis.length === 0 ? (
-                <span className="text-[var(--fg-muted)]">暂未检出已登录 CLI（可在「设置 → 模型与引擎」刷新探测）</span>
+                <span className="text-[var(--fg-muted)]">无外部已登录 CLI（当前由内置官方 OpenCode SDK 直接主力驱动）</span>
               ) : (
                 routerSnap.readyClis.map((c) => (
                   <span

@@ -142,31 +142,63 @@ const LiveStreamBubble = React.memo(function LiveStreamBubble({
   onPreviewImage?: (img: { src: string; alt: string; path?: string }) => void;
 }) {
   const pushToast = useAppStore((s) => s.pushToast);
+  const isChatActive = useAppStore((s) => s.space === "chat");
   const deferredBlocks = useDeferredValue(live.blocks);
   const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, (Date.now() - live.startedAt) / 1000));
 
   useEffect(() => {
+    if (!isChatActive) return;
+    setElapsedSec(Math.max(0, (Date.now() - live.startedAt) / 1000));
     const timer = setInterval(() => {
       setElapsedSec(Math.max(0, (Date.now() - live.startedAt) / 1000));
     }, 200);
     return () => clearInterval(timer);
-  }, [live.startedAt]);
+  }, [live.startedAt, isChatActive]);
 
   const toolBlocks = live.blocks.filter((b) => b?.type === "tool_call");
   const runningTools = toolBlocks.filter((t) => t.status === "running");
   const hasThinking = live.thinkingLen > 0;
   const hasText = live.textLen > 0;
+  const lastBlock = live.blocks[live.blocks.length - 1];
+  const isActivelyThinking = lastBlock?.type === "thinking" && !lastBlock?.ms;
 
   const stageSteps: string[] = [];
-  if (hasThinking && !hasText) stageSteps.push("深度思考");
+  const humanToolName = (rawTool: string) => {
+    switch (rawTool) {
+      case "cli.agent":
+        return "⚡ 编码引擎施工中";
+      case "subagent.parallel":
+        return "🔀 并行分身施工中";
+      case "subagent.spawn":
+        return "🔍 瞬态分身执行中";
+      case "bot.ask":
+        return "🤝 团队协作委派中";
+      case "bot.broadcast":
+        return "📡 部门并发会诊中";
+      case "bash.run":
+        return "💻 运行终端命令";
+      default:
+        return `执行 ${rawTool}`;
+    }
+  };
   if (toolBlocks.length > 0) {
+    if (hasThinking && !hasText) stageSteps.push("深度思考");
     stageSteps.push(
       runningTools.length > 0
-        ? `执行 ${runningTools[runningTools.length - 1]!.tool}`
+        ? humanToolName(String(runningTools[runningTools.length - 1]!.tool || ""))
         : `已调 ${toolBlocks.length} 工具`,
     );
+    if (runningTools.length === 0) {
+      stageSteps.push(isActivelyThinking ? "深度思考中" : hasText ? "生成回答" : "整理结果");
+    }
+  } else if (isActivelyThinking) {
+    stageSteps.push("深度思考中");
+  } else if (hasThinking && !hasText) {
+    stageSteps.push("深度思考");
+    stageSteps.push("整理结果");
+  } else {
+    stageSteps.push(hasText ? "生成回答" : "准备中");
   }
-  stageSteps.push(hasText ? "生成回答" : "整理结果");
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     handleRichContentClick(e, {
@@ -220,6 +252,7 @@ const LiveStreamBubble = React.memo(function LiveStreamBubble({
 });
 
 export function ChatWorkspace() {
+  const isChatActive = useAppStore((s) => s.space === "chat");
   const bots = useAppStore((s) => s.bots);
   const groups = useAppStore((s) => s.groups);
   const threads = useAppStore((s) => s.threads);
@@ -252,6 +285,7 @@ export function ChatWorkspace() {
   const compactActiveSession = useAppStore((s) => s.compactActiveSession);
   const newThread = useAppStore((s) => s.newThread);
   const deleteMessage = useAppStore((s) => s.deleteMessage);
+  const refreshBots = useAppStore((s) => s.refreshBots);
   const refreshIssues = useAppStore((s) => s.refreshIssues);
   const respondConsent = useAppStore((s) => s.respondConsent);
   const openStage = useAppStore((s) => s.openStage);
@@ -266,11 +300,36 @@ export function ChatWorkspace() {
 
   const [input, setInput] = useState("");
   const [dismissedOrgDraft, setDismissedOrgDraft] = useState<string | null>(null);
-  const [thinkMode, setThinkMode] = useState(false);
+  const [savingReasoning, setSavingReasoning] = useState(false);
+  const [providerList, setProviderList] = useState<
+    Array<{ id: string; name?: string; model?: string; kind?: string; cliName?: string; isDefault?: boolean }>
+  >([]);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [micRecording, setMicRecording] = useState(false);
   const [micSec, setMicSec] = useState(0);
   const activeMicRef = useRef<ActiveMicRecording | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const loadProviders = async () => {
+      try {
+        const res = await getBridge()?.providers.list();
+        if (alive && Array.isArray(res)) {
+          setProviderList(
+            res as Array<{ id: string; name?: string; model?: string; kind?: string; cliName?: string; isDefault?: boolean }>,
+          );
+        }
+      } catch {}
+    };
+    void loadProviders();
+    const unsub = getBridge()?.onAppChanged?.((what) => {
+      if (what === "providers") void loadProviders();
+    });
+    return () => {
+      alive = false;
+      unsub?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!micRecording) {
@@ -348,11 +407,27 @@ export function ChatWorkspace() {
   const [findOpen, setFindOpen] = useState(false);
   const [xrayOpen, setXrayOpen] = useState(false);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
-  const [activeDelegations, setActiveDelegations] = useState<Array<{ runId: string; toBotId: string; toBotName: string; preview: string; startedAt: number }>>([]);
+  const [steerTarget, setSteerTarget] = useState<"auto" | "master">("auto");
+  const [delegationTick, setDelegationTick] = useState(0);
+  const [activeDelegations, setActiveDelegations] = useState<
+    Array<{
+      runId: string;
+      childSessionId?: string;
+      toBotId: string;
+      toBotName: string;
+      preview: string;
+      startedAt: number;
+      lastActivityAt: number;
+      currentTool?: string;
+      currentToolSummary?: string;
+      lastActivityPreview?: string;
+      stepCount: number;
+    }>
+  >([]);
   const queuedBySession = useAppStore((s) => s.queuedBySession);
   const enqueuePrompt = useAppStore((s) => s.enqueuePrompt);
   const removeQueuedPrompt = useAppStore((s) => s.removeQueuedPrompt);
-  const shiftQueuedPrompt = useAppStore((s) => s.shiftQueuedPrompt);
+  const drainQueuedPrompt = useAppStore((s) => s.drainQueuedPrompt);
   const soundEnabled = useAppStore((s) => s.soundEnabled);
   const sessionQueue = activeSessionId ? queuedBySession[activeSessionId] || [] : [];
   const [findQuery, setFindQuery] = useState("");
@@ -439,8 +514,9 @@ export function ChatWorkspace() {
     return () => document.removeEventListener("mousedown", onDoc);
   }, [exportMenuOpen, outlineOpen, moreMenuOpen, stopMenuOpen]);
 
-  // ⌘F 打开当前会话内查找，Esc 关闭 Lightbox / 查找栏 / 停止菜单
+  // ⌘F 打开当前会话内查找，Esc 关闭 Lightbox / 查找栏 / 停止菜单（保活隐藏期间不拦截全局按键）
   useEffect(() => {
+    if (!isChatActive) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -459,11 +535,35 @@ export function ChatWorkspace() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [findOpen, lightboxState, stopMenuOpen]);
+  }, [isChatActive, findOpen, lightboxState, stopMenuOpen]);
 
   const activeGroup = activeGroupId ? groups.find((g) => g.id === activeGroupId) : null;
   const bot = bots.find((b) => b.id === activeBotId);
+  const effectiveBotReasoning: "off" | "auto" | "always" = bot ? (bot.reasoning ?? (bot.isMaster ? "auto" : "off")) : "off";
+  const activeBotModelName = useMemo(() => {
+    if (!bot) return "";
+    const bound = bot.providerId ? providerList.find((p) => p.id === bot.providerId) : undefined;
+    const fallback = providerList.find((p) => p.isDefault) ?? providerList[0];
+    return (bot.model || bound?.model || fallback?.model || "").trim();
+  }, [bot, providerList]);
+  const activeBotHasNativeReasoning = useMemo(
+    () => /reasoner|\br1\b|qwq|o1\b|o3\b|o4\b|claude-(3-7|sonnet-4|opus-4)|gemini-(2\.5|3|4)|grok-(3-mini|4)|thinking/i.test(activeBotModelName),
+    [activeBotModelName],
+  );
   const activeThread = useMemo(() => threads.find((t) => t.id === activeSessionId) ?? null, [threads, activeSessionId]);
+  const b2bCollabOrigin = useMemo(() => {
+    if (!activeSessionId || !activeSessionId.startsWith("b2b-") || !bot) return null;
+    const suffix = `-${bot.id}`;
+    const fromId = activeSessionId.endsWith(suffix)
+      ? activeSessionId.slice(4, -suffix.length)
+      : (activeThread?.fromBotId || "");
+    const fromBot = fromId ? bots.find((b) => b.id === fromId) ?? null : null;
+    return {
+      fromBotId: fromId,
+      fromBotName: fromBot?.name || activeThread?.fromBotName || fromId || "协作成员",
+      fromBot,
+    };
+  }, [activeSessionId, bot, bots, activeThread?.fromBotId, activeThread?.fromBotName]);
   const botMap = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const botColorByName = useMemo(() => {
     const map = new Map<string, string>();
@@ -493,9 +593,9 @@ export function ChatWorkspace() {
     prevMsgCountRef.current = 0;
   }, [activeSessionId, setStick]);
 
-  // 会话加载完成后立即定位到底部（无慢速动画闪烁）
+  // 会话加载完成后立即定位到底部（无慢速动画闪烁；隐藏期间延后到切回可见时再定位）
   useLayoutEffect(() => {
-    if (!activeSessionId || loadingMessages) return;
+    if (!isChatActive || !activeSessionId || loadingMessages) return;
     if (lastScrolledSessionRef.current !== activeSessionId) {
       lastScrolledSessionRef.current = activeSessionId;
       const el = scrollContainerRef.current;
@@ -508,7 +608,7 @@ export function ChatWorkspace() {
       }
       prevMsgCountRef.current = messages.length;
     }
-  }, [activeSessionId, loadingMessages, messages.length]);
+  }, [isChatActive, activeSessionId, loadingMessages, messages.length]);
 
   // 「加载更早历史消息」后精准保持原滚动锚点，彻底杜绝跳屏
   useLayoutEffect(() => {
@@ -608,6 +708,114 @@ export function ChatWorkspace() {
   }, []);
 
   const activeBot = activeBotId ? botMap.get(activeBotId) : undefined;
+  const [interruptedRun, setInterruptedRun] = useState<{
+    runId: string;
+    prompt: string;
+    steps: Array<{ phase: string; tool?: string; summary?: string }>;
+  } | null>(null);
+  const [resumingInterrupted, setResumingInterrupted] = useState(false);
+  const [missionState, setMissionState] = useState<{
+    contract: {
+      missionId: string;
+      title: string;
+      goal: string;
+      domain: string;
+      deliverables: Array<{ id: string; title: string; kind: string; passes: boolean; evidence?: string; lastError?: string; awaitingDecisionId?: string }>;
+      latestVerify?: { level: string; ok: boolean; summary: string; screenshots?: string[]; at: number };
+    } | null;
+    roi: { coordCalls: number; productiveCalls: number; productivePct: number; rollupProductiveMs?: number };
+    autopilot?: {
+      missionId: string;
+      status: string;
+      waveIndex: number;
+      maxWaves: number;
+      activeWaveDeliverableIds: string[];
+      parkReason?: string;
+      lastHandoffPath?: string;
+    } | null;
+    pendingDecisionsCount?: number;
+  } | null>(null);
+  const [missionDrawerOpen, setMissionDrawerOpen] = useState(false);
+  const [verifyingMission, setVerifyingMission] = useState(false);
+  const [pendingDecisions, setPendingDecisions] = useState<Array<{
+    id: string;
+    botName: string;
+    deliverableId?: string;
+    title: string;
+    context: string;
+    options: Array<{ id: string; label: string; impact?: string }>;
+  }>>([]);
+  const [decisionInboxOpen, setDecisionInboxOpen] = useState(false);
+
+  // 实时加载全局异步待拍板收件箱（human.decision）
+  useEffect(() => {
+    let alive = true;
+    const loadDecisions = () => {
+      void getBridge()
+        ?.extreme.decisionsList({ status: "pending" })
+        .then((rows) => {
+          if (alive && Array.isArray(rows)) setPendingDecisions(rows);
+        })
+        .catch(() => {});
+    };
+    loadDecisions();
+    const offDec = getBridge()?.onDecisionsChanged?.(() => loadDecisions());
+    return () => {
+      alive = false;
+      offDec?.();
+    };
+  }, []);
+
+  // 实时加载通用交付契约、Autopilot 巡航态与全树 ROI 效能遥测
+  useEffect(() => {
+    if (!activeSessionId) {
+      setMissionState(null);
+      return;
+    }
+    let alive = true;
+    const loadMission = () => {
+      void getBridge()
+        ?.extreme.missionStatus(activeSessionId)
+        .then((res) => {
+          if (alive && res) setMissionState(res);
+        })
+        .catch(() => {});
+    };
+    loadMission();
+    const off = getBridge()?.onAppChanged?.((what) => {
+      if (what === "mission") loadMission();
+    });
+    const offAp = getBridge()?.onAutopilotChanged?.(() => loadMission());
+    const timer = isBusy ? setInterval(loadMission, 4000) : null;
+    return () => {
+      alive = false;
+      off?.();
+      offAp?.();
+      if (timer) clearInterval(timer);
+    };
+  }, [activeSessionId, isBusy]);
+
+  // 会话内断点续跑闭环：打开曾因重启/崩溃中断的会话时，直接在输入框上方呈现一键续跑横幅
+  useEffect(() => {
+    if (!activeSessionId || isBusy) {
+      setInterruptedRun(null);
+      return;
+    }
+    let alive = true;
+    void getBridge()
+      ?.extreme.journalInterrupted()
+      .then((list) => {
+        if (!alive) return;
+        const hit = (Array.isArray(list) ? list : []).find((r) => r.sessionId === activeSessionId);
+        setInterruptedRun(hit ? { runId: hit.runId, prompt: hit.prompt, steps: hit.steps ?? [] } : null);
+      })
+      .catch(() => {
+        if (alive) setInterruptedRun(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeSessionId, isBusy]);
 
   const visibleStatusBars = useMemo(() => {
     const blocked = new Set(activeBot?.disabledPlugins ?? []);
@@ -692,47 +900,50 @@ export function ChatWorkspace() {
 
   const handleSendRef = useRef<(override?: string) => Promise<void>>(async () => {});
 
-  // M4：当前会话变为空闲时，自动按序消费可视化待办队列（零打断顺序执行）
-  const prevBusyRef = useRef(isBusy);
+  // M4：实时同步当前会话正在运行的独立子委派列表（即使“仅停主控”后子 Bot 仍在跑，也继续显示其进度并支持单独取消）
   useEffect(() => {
-    const wasBusy = prevBusyRef.current;
-    prevBusyRef.current = isBusy;
-    if (wasBusy && !isBusy && activeSessionId && sessionQueue.length > 0) {
-      const next = shiftQueuedPrompt(activeSessionId);
-      if (next && (next.text || next.attachments?.length)) {
-        void sendMessage(next.text, { think: thinkMode, attachments: next.attachments });
-      }
-    }
-  }, [isBusy, activeSessionId, sessionQueue.length, shiftQueuedPrompt, sendMessage, thinkMode]);
-
-  // M4：实时同步当前会话正在运行的独立子委派列表（支持单个子 Bot 单独取消）
-  useEffect(() => {
-    if (!activeSessionId || !isBusy) {
+    if (!activeSessionId) {
       setActiveDelegations([]);
       setStopMenuOpen(false);
       return;
     }
+    if (!isBusy) setStopMenuOpen(false);
+    if (!isChatActive) return;
     let cancelled = false;
     const poll = async () => {
       const list = await getBridge()?.chat?.listDelegations?.(activeSessionId).catch(() => []);
-      if (!cancelled && Array.isArray(list)) setActiveDelegations(list);
+      if (!cancelled && Array.isArray(list)) {
+        setActiveDelegations(list);
+        if (list.length > 0) setDelegationTick((t) => (t + 1) % 10000);
+      }
     };
     void poll();
-    const timer = setInterval(() => void poll(), 1800);
+    const timer = setInterval(() => void poll(), isBusy ? 1500 : 3000);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeSessionId, isBusy]);
+  }, [activeSessionId, isBusy, isChatActive]);
 
-  const handleSteerNow = async (overrideText?: string) => {
+  const formatElapsedLabel = (ms: number) => {
+    const sec = Math.max(0, Math.floor(ms / 1000));
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return min < 60 ? `${min}m${rem > 0 ? `${rem}s` : ""}` : `${Math.floor(min / 60)}h${min % 60}m`;
+  };
+
+  const handleSteerNow = async (overrideText?: string, overrideTarget?: "auto" | "master" | "children" | string) => {
     const text = (overrideText ?? input).trim();
     if (!text) return;
-    const ok = await steerActiveSession(text);
-    if (!overrideText) setInput("");
-    if (ok) {
+    const target = overrideTarget ?? steerTarget;
+    const res = await steerActiveSession(text, { target });
+    if (res?.ok) {
+      if (!overrideText) setInput("");
       playSound("dispatch", soundEnabled);
-      flashNotice("已向主控注入软纠偏（已委派的子 Bot 绝不被打断）");
+      flashNotice(res.message || "已提交实时纠偏（将在当前步骤完成后生效）");
+    } else {
+      flashNotice(res?.error || "当前会话未在运行，请直接发送消息");
     }
     textareaRef.current?.focus();
   };
@@ -746,14 +957,14 @@ export function ChatWorkspace() {
       const forked = await getBridge()?.threads?.forkFrom?.(activeSessionId, lastMsg.id).catch(() => null);
       if (forked?.id) {
         await selectSession(forked.id);
-        await sendMessage(text, { think: thinkMode });
+        await sendMessage(text);
         playSound("dispatch", soundEnabled);
         flashNotice("已分叉新分支并行执行，原任务继续不受干扰");
         return;
       }
     }
     await newThread();
-    await sendMessage(text, { think: thinkMode });
+    await sendMessage(text);
   };
 
   const handleSend = async (override?: string) => {
@@ -781,11 +992,11 @@ export function ChatWorkspace() {
         setAttachments([]);
         playSound("tick", soundEnabled);
         flashNotice("已向正在进行的圆桌接力注入实时插话");
-        await sendMessage(text, { think: thinkMode, attachments: pendingAtts });
+        await sendMessage(text, { attachments: pendingAtts });
         textareaRef.current?.focus();
         return;
       }
-      // M4 四态默认：运行中 Enter 安全入队，零打断（⌘Enter 或点按钮走仅纠偏主控），同时保留附件
+      // M4 四态默认：运行中 Enter 安全入队，零打断（⌘Enter 或点按钮走实时纠偏），同时保留附件与目标会话绑定
       const pendingAtts = attachments.map((a) => ({
         type: a.type,
         path: a.path,
@@ -793,11 +1004,14 @@ export function ChatWorkspace() {
         dataUrl: a.dataUrl,
         size: a.size,
       }));
-      enqueuePrompt(activeSessionId, text, pendingAtts.length ? pendingAtts : undefined);
+      enqueuePrompt(activeSessionId, text, pendingAtts.length ? pendingAtts : undefined, {
+        botId: activeBotId,
+        groupId: activeGroupId,
+      });
       setInput("");
       setAttachments([]);
       playSound("tick", soundEnabled);
-      flashNotice("已加入待办队列（本轮结束后自动执行，不打断当前与子 Bot 任务）");
+      flashNotice("已加入待办队列（本轮结束后自动执行，切走会话也会按序执行）");
       textareaRef.current?.focus();
       return;
     }
@@ -889,7 +1103,7 @@ export function ChatWorkspace() {
     }
     setStick(true);
     scrollToBottom("auto");
-    await sendMessage(text, { think: thinkMode, attachments: atts });
+    await sendMessage(text, { attachments: atts });
   };
   handleSendRef.current = handleSend;
 
@@ -1246,7 +1460,8 @@ export function ChatWorkspace() {
       };
 
       if (type === "file" && id) {
-        void getBridge()?.system.openPath(decodeSafe(id));
+        const targetPath = decodeSafe(id);
+        useAppStore.getState().openFileInCanvas({ path: targetPath });
       } else if (type === "bot" && id) {
         const decoded = decodeSafe(id);
         const target = bots.find((b) => b.id === id || b.id === decoded || b.name === decoded);
@@ -1567,7 +1782,7 @@ export function ChatWorkspace() {
       )}
 
       {/* 顶栏：容器宽度自适应（@container/chat），强制单行不折行、不重叠、分屏时自动隐藏重复舞台按钮 */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 titlebar-drag">
+      <header className="relative flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 titlebar-drag">
         <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           <button
             type="button"
@@ -1604,24 +1819,265 @@ export function ChatWorkspace() {
               <span className="hidden shrink-0 whitespace-nowrap rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] @[480px]/chat:inline-block">
                 {activeGroup.members.length} 人协作
               </span>
+              <button
+                type="button"
+                title="将群公告板中已敲定的【已定】决议一键编译为通用交付契约（MissionContract）"
+                onClick={async () => {
+                  const res = await getBridge()?.extreme.groupCompileMission(activeGroup.id, activeSessionId ?? undefined);
+                  if (res?.ok) {
+                    pushToast({ tone: "success", title: `已将 ${res.count} 项群决议编译为交付契约` });
+                  } else {
+                    pushToast({ tone: "info", title: res?.error || "当前暂无可编译的群决议" });
+                  }
+                }}
+                className="titlebar-no-drag hidden shrink-0 cursor-pointer whitespace-nowrap rounded-full border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium leading-none text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white @[640px]/chat:inline-flex"
+              >
+                决议转契约
+              </button>
             </div>
           ) : (
             <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-              <h1 className="min-w-0 truncate text-sm font-semibold text-[var(--fg-primary)]">
+              <h1
+                className="min-w-[4.5rem] max-w-44 truncate text-sm font-semibold text-[var(--fg-primary)]"
+                title={bot ? bot.name : "Harness Bot"}
+              >
                 {bot ? bot.name : "Harness Bot"}
               </h1>
               {activeThread?.title && activeThread.title !== "新会话" ? (
-                <span className="hidden max-w-44 min-w-0 truncate text-xs text-[var(--fg-muted)] @[540px]/chat:inline" title={activeThread.title}>
+                <span className="hidden max-w-36 min-w-0 truncate text-xs text-[var(--fg-muted)] @[760px]/chat:inline" title={activeThread.title}>
                   / {activeThread.title}
                 </span>
               ) : bot?.role ? (
-                <span className="hidden max-w-28 shrink-0 truncate rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] @[480px]/chat:inline-block">
+                <span className="hidden max-w-28 shrink-0 truncate rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--fg-muted)] @[680px]/chat:inline-block">
                   {bot.role}
                 </span>
               ) : null}
+              {bot &&
+                (() => {
+                  const effProv =
+                    (bot.providerId ? providerList.find((p) => p.id === bot.providerId) : undefined) ??
+                    providerList.find((p) => p.isDefault) ??
+                    providerList[0];
+                  if (!effProv) return null;
+                  const isCli = effProv.kind === "cli";
+                  const cliTag = effProv.cliName || effProv.name || effProv.id;
+                  const sdkOverride =
+                    bot.agentCli === "opencode-sdk" || bot.agentCli === "codex-sdk" || bot.agentCli === "claude-sdk"
+                      ? bot.agentCli
+                      : null;
+                  const badgeText = sdkOverride
+                    ? `⚡ ${sdkOverride}`
+                    : isCli
+                      ? `🟢 CLI 额度 · ${cliTag}`
+                      : `⚡ OpenCode SDK · ${bot.model || effProv.model || effProv.name || "API"}`;
+                  const badgeTitle = sdkOverride
+                    ? `该智能体已显式锁定编码引擎：${sdkOverride}`
+                    : isCli
+                      ? `当前对话与写代码均直接驱动本机「${cliTag}」CLI，100% 走该软件 CLI 订阅额度（不扣第三方 API Key）`
+                      : `当前走「${effProv.name || effProv.id}」API / Base URL 额度，工程开发默认由内置官方 OpenCode SDK 驱动`;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setEditingBotId(bot.id)}
+                      title={badgeTitle}
+                      className={`titlebar-no-drag hidden max-w-44 shrink-0 cursor-pointer truncate rounded-full border px-2 py-0.5 font-mono text-[10px] transition-colors @[880px]/chat:inline-block ${
+                        isCli && !sdkOverride
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 hover:border-emerald-500 dark:text-emerald-400"
+                          : "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 hover:border-indigo-500 dark:text-indigo-400"
+                      }`}
+                    >
+                      {badgeText}
+                    </button>
+                  );
+                })()}
+              {missionState &&
+                (missionState.contract || missionState.roi.coordCalls + missionState.roi.productiveCalls >= 2) &&
+                (() => {
+                  const totalCalls = missionState.roi.productiveCalls + missionState.roi.coordCalls;
+                  const toneClass =
+                    totalCalls < 4
+                      ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--fg-secondary)] hover:border-[var(--accent)]/50"
+                      : missionState.roi.productivePct >= 60
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                        : missionState.roi.productivePct >= 35
+                          ? "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                          : "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400";
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setMissionDrawerOpen((v) => !v)}
+                      title={`实质产出占比 ${missionState.roi.productivePct}%（实质 ${missionState.roi.productiveCalls} 次 / 协调 ${missionState.roi.coordCalls} 次）· 点击查看交付契约与分级验证`}
+                      className={`titlebar-no-drag hidden shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[10px] leading-tight transition-colors @[820px]/chat:inline-flex ${toneClass}`}
+                    >
+                      {missionState.contract
+                        ? `契约 ${missionState.contract.deliverables.filter((d) => d.passes).length}/${missionState.contract.deliverables.length} · ROI ${missionState.roi.productivePct}%${missionState.autopilot?.status === "running" ? ` · W${missionState.autopilot.waveIndex}` : ""}`
+                        : `ROI ${missionState.roi.productivePct}%`}
+                    </button>
+                  );
+                })()}
+              {pendingDecisions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMissionDrawerOpen(false);
+                    setDecisionInboxOpen((v) => !v);
+                  }}
+                  title="全局异步拍板收件箱：点击选项后将自动唤醒挂起的任务分支继续执行"
+                  className="titlebar-no-drag inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium leading-tight text-amber-600 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                >
+                  🔔 待拍板 {pendingDecisions.length}
+                </button>
+              )}
             </div>
           )}
         </div>
+
+        {decisionInboxOpen && pendingDecisions.length > 0 && (
+          <div className="titlebar-no-drag absolute left-3 top-full z-50 mt-1.5 w-96 rounded-2xl border border-amber-500/35 bg-[var(--bg-surface)] p-3 text-xs shadow-xl">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
+              <span className="font-semibold text-[var(--fg-primary)]">🔔 异步拍板收件箱（{pendingDecisions.length}）</span>
+              <button
+                type="button"
+                onClick={() => setDecisionInboxOpen(false)}
+                className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
+              >
+                关闭
+              </button>
+            </div>
+            <div className="mt-2 max-h-80 space-y-2.5 overflow-y-auto">
+              {pendingDecisions.map((dec) => (
+                <div key={dec.id} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--fg-primary)]">{dec.title}</span>
+                    <span className="shrink-0 rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--fg-muted)]">
+                      @{dec.botName}{dec.deliverableId ? ` · ${dec.deliverableId}` : ""}
+                    </span>
+                  </div>
+                  {dec.context && (
+                    <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[11px] text-[var(--fg-secondary)]">{dec.context}</p>
+                  )}
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {dec.options.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={opt.impact || opt.label}
+                        onClick={async () => {
+                          const r = await getBridge()?.extreme.decisionResolve(dec.id, opt.id);
+                          if (r?.ok) {
+                            setPendingDecisions((prev) => prev.filter((x) => x.id !== dec.id));
+                            pushToast({ tone: "success", title: `已拍板 [${opt.id}] ${opt.label}`, detail: "挂起分支已解除阻塞并自动续跑" });
+                          }
+                        }}
+                        className="cursor-pointer rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-1 text-[11px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white"
+                      >
+                        [{opt.id}] {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {missionDrawerOpen && missionState && (
+          <div className="titlebar-no-drag absolute left-3 top-full z-50 mt-1.5 w-80 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs shadow-xl">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+              <span className="truncate font-semibold text-[var(--fg-primary)]">
+                {missionState.contract ? missionState.contract.title : "实时 ROI 效能监控"}
+              </span>
+              <span className="shrink-0 font-mono text-[10.5px] text-[var(--fg-muted)]">
+                产出 {missionState.roi.productivePct}%
+              </span>
+            </div>
+            <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
+              <span>实质调用：{missionState.roi.productiveCalls} 次</span>
+              <span>协调通信：{missionState.roi.coordCalls} 次</span>
+            </div>
+            {missionState.contract && (
+              <div className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto">
+                {missionState.contract.deliverables.map((d) => (
+                  <div key={d.id} className="rounded-lg bg-[var(--bg-canvas)] px-2 py-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <span>{d.passes ? "✅" : d.lastError ? "❌" : "⬜"}</span>
+                      <span className="truncate font-medium text-[var(--fg-primary)]">[{d.id}] {d.title}</span>
+                    </div>
+                    {d.lastError && <div className="mt-0.5 truncate text-[10px] text-rose-500">{d.lastError}</div>}
+                    {d.passes && d.evidence && <div className="mt-0.5 truncate text-[10px] text-emerald-600 dark:text-emerald-400">{d.evidence}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {missionState.contract?.latestVerify && (
+              <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1.5 text-[10.5px] text-[var(--fg-secondary)]">
+                {missionState.contract.latestVerify.ok ? "✅" : "❌"} {missionState.contract.latestVerify.level}：{missionState.contract.latestVerify.summary}
+              </div>
+            )}
+            {missionState.autopilot && (
+              <div className="mt-2 rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-2 py-1.5 text-[10.5px] text-indigo-700 dark:text-indigo-300">
+                🚀 Autopilot 巡航：{missionState.autopilot.status} · Wave #{missionState.autopilot.waveIndex}/{missionState.autopilot.maxWaves}
+                {missionState.autopilot.parkReason ? `（${missionState.autopilot.parkReason.slice(0, 60)}）` : ""}
+              </div>
+            )}
+            <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
+              {activeSessionId && missionState.contract && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (missionState.autopilot?.status === "running") {
+                      await getBridge()?.extreme.autopilotStop(missionState.contract!.missionId);
+                      pushToast({ tone: "info", title: "已停止 Autopilot 长程巡航" });
+                    } else {
+                      const r = await getBridge()?.extreme.autopilotStart({ sessionId: activeSessionId, botId: activeBotId ?? undefined });
+                      pushToast({
+                        tone: r?.ok ? "success" : "error",
+                        title: r?.ok ? "已启动 Clean-Room 长程巡航" : (r?.error || "启动巡航失败"),
+                        detail: r?.ok ? "每波次自动切清爽上下文、防休眠并受客观增量看门狗保护" : undefined,
+                      });
+                    }
+                  }}
+                  className={`cursor-pointer rounded-lg px-2 py-1 text-[11px] font-medium ${
+                    missionState.autopilot?.status === "running"
+                      ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                      : "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+                  }`}
+                >
+                  {missionState.autopilot?.status === "running" ? "停止巡航" : "开启长程巡航"}
+                </button>
+              )}
+              {activeSessionId && (
+                <button
+                  type="button"
+                  disabled={verifyingMission}
+                  onClick={async () => {
+                    setVerifyingMission(true);
+                    try {
+                      const r = await getBridge()?.extreme.missionVerify(activeSessionId, "L2");
+                      if (r?.contract) setMissionState((prev) => (prev ? { ...prev, contract: r.contract } : prev));
+                      pushToast({
+                        tone: r?.ok ? "success" : "error",
+                        title: r?.ok ? "分级验证通过" : "分级验证发现待修项",
+                      });
+                    } finally {
+                      setVerifyingMission(false);
+                    }
+                  }}
+                  className="cursor-pointer rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
+                >
+                  {verifyingMission ? "验证中…" : "一键分级验证"}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setMissionDrawerOpen(false)}
+                className="cursor-pointer rounded-lg px-2 py-1 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="flex shrink-0 items-center gap-1 titlebar-no-drag">
           {!activeGroup && activeBotId && (
@@ -2427,6 +2883,32 @@ export function ChatWorkspace() {
         </div>
       )}
 
+      {/* Bot 间协作会话上下文横幅：从协作 Bot 查看委派实时进展与历史记录 */}
+      {b2bCollabOrigin && bot && (
+        <div className="shrink-0 border-b border-blue-500/25 bg-blue-500/[0.06] px-5 py-2">
+          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <GitFork className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+              <span className="font-semibold text-[var(--fg-primary)]">
+                协作委派会话 · 来自 @{b2bCollabOrigin.fromBotName}
+              </span>
+              <span className="truncate text-[11px] text-[var(--fg-muted)]">
+                这里实时同步并留存 @{b2bCollabOrigin.fromBotName} 委派给 @{bot.name} 的全部执行记录
+              </span>
+            </div>
+            {b2bCollabOrigin.fromBot && (
+              <button
+                type="button"
+                onClick={() => void selectBot(b2bCollabOrigin.fromBot!.id)}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-blue-500/30 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-blue-600 transition-colors hover:bg-blue-500/10 dark:text-blue-400"
+              >
+                返回 @{b2bCollabOrigin.fromBot.name}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Live Plan Stepper Bar（可折叠，不长期挤压阅读视口） */}
       {plan && plan.steps.length > 0 && (
         <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-5 py-2">
@@ -2492,6 +2974,7 @@ export function ChatWorkspace() {
       {/* 消息时间线（零抢焦滚动控制 + 历史加载防跳动 + 日期分割） */}
       <div
         ref={scrollContainerRef}
+        data-keepalive-scroll-stick={stickToBottom ? "bottom" : "preserve"}
         onWheel={(e) => {
           // 用户向上滚轮时立即打断一切自动滚动并交出滚动权，绝不被流式输出拽回底部
           if (e.deltaY < 0) {
@@ -2671,11 +3154,16 @@ export function ChatWorkspace() {
             </>
           )}
 
-          {/* 实时并行多 Bot 协作 SVG 拓扑图 */}
+          {/* 实时并行多 Bot 协作 SVG 拓扑图（点击节点可直达成员实时执行现场） */}
           {relays.length > 0 && live && (
             <LiveTeamTopology
               leaderName={bot?.name || "主控"}
               leaderColor={bot?.avatar?.color}
+              onSelectWorker={(workerId) => {
+                if (bot && workerId !== bot.id) {
+                  void selectSession(`b2b-${bot.id}-${workerId}`);
+                }
+              }}
               workers={relays.map((r) => {
                 const member = botMap.get(r.botId);
                 return {
@@ -2683,6 +3171,8 @@ export function ChatWorkspace() {
                   name: member?.name || r.botId,
                   color: member?.avatar?.color,
                   tools: r.tools,
+                  currentTool: r.currentTool,
+                  thinkingPreview: r.thinkingPreview,
                   text: r.text,
                   active: true,
                 };
@@ -2704,8 +3194,8 @@ export function ChatWorkspace() {
 
       {/* 底部输入器（支持 / 斜杠与 @ 补全 + 忙时实时纠偏 Live Steering） */}
       <div className="relative shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 sm:px-6">
-        {/* 离开底部时的浮动快捷滚动胶囊（不与补全浮层重叠） */}
-        {!stickToBottom && !(suggestionMenu && suggestionMenu.items.length > 0) && (
+        {/* 离开底部时的浮动快捷滚动胶囊（不与补全浮层或停止菜单重叠） */}
+        {!stickToBottom && !stopMenuOpen && !(suggestionMenu && suggestionMenu.items.length > 0) && (
           <div className="anim-enter pointer-events-none absolute -top-12 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2">
             {showBackToTop && (
               <button
@@ -2927,51 +3417,190 @@ export function ChatWorkspace() {
             }}
           />
 
-          {/* M4：进行中的独立子 Bot 委派光束胶囊（可看屏 / 单独取消，互不误杀） */}
-          {activeDelegations.length > 0 && (
-            <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] pb-2">
-              <span className="text-[11px] font-medium text-[var(--fg-muted)]">后台协作子任务：</span>
-              {activeDelegations.map((del) => (
-                <div
-                  key={del.runId}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 px-2.5 py-0.5 text-[11px] text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent)]/45"
-                >
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] animate-pulse" />
-                  <span className="font-semibold text-[var(--fg-primary)]">{del.toBotName}</span>
-                  <span className="max-w-[160px] truncate text-[var(--fg-muted)]">{del.preview}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void selectBot(del.toBotId).then(() => openStage("browser"));
-                    }}
-                    title={`查看 ${del.toBotName} 的实时屏幕`}
-                    className="cursor-pointer rounded-full p-0.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                  >
-                    <Monitor className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await getBridge()?.chat?.cancelDelegation?.(del.runId);
-                      setActiveDelegations((prev) => prev.filter((x) => x.runId !== del.runId));
-                      flashNotice(`已单独取消 ${del.toBotName} 的子任务，主控与其他协作者不受影响`);
-                    }}
-                    title={`仅取消 ${del.toBotName} 的子任务`}
-                    className="cursor-pointer rounded-full p-0.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--rose-soft)] hover:text-rose-500 dark:hover:text-rose-400"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
+          {/* 断点续跑会话内闭环恢复横幅：无需跳去任务总台即可直接从断点继续 */}
+          {interruptedRun && !isBusy && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11.5px]">
+              <div className="min-w-0 flex-1">
+                <div className="font-medium text-amber-700 dark:text-amber-300">
+                  检测到上次任务在第 {interruptedRun.steps.length} 步意外中断
                 </div>
-              ))}
+                <div className="truncate text-[10.5px] text-[var(--fg-muted)]" title={interruptedRun.prompt}>
+                  {interruptedRun.prompt}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={resumingInterrupted}
+                  onClick={async () => {
+                    setResumingInterrupted(true);
+                    try {
+                      const res = await getBridge()?.extreme.journalResume(interruptedRun.runId);
+                      setInterruptedRun(null);
+                      if (res?.ok) {
+                        pushToast({ tone: "success", title: "已从断点恢复任务执行" });
+                      } else if (res?.error) {
+                        pushToast({ tone: "error", title: "续跑失败", detail: res.error });
+                      }
+                    } finally {
+                      setResumingInterrupted(false);
+                    }
+                  }}
+                  className="cursor-pointer rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-amber-500 disabled:opacity-50"
+                >
+                  {resumingInterrupted ? "恢复中…" : "从断点续跑"}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await getBridge()?.extreme.journalDismiss(interruptedRun.runId);
+                    setInterruptedRun(null);
+                  }}
+                  className="cursor-pointer rounded-lg px-2 py-1 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
+                >
+                  忽略
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* M4：进行中的独立子 Bot 委派实况条（显示实时耗时/步数/工具、一键查进度、直达协作会话、单独取消） */}
+          {activeDelegations.length > 0 && (
+            <div
+              data-tick={delegationTick}
+              className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] pb-2"
+            >
+              <span className="shrink-0 text-[11px] font-medium text-[var(--fg-muted)]">后台协作中：</span>
+              {activeDelegations.map((del) => {
+                const nowMs = Date.now();
+                const elapsedText = formatElapsedLabel(nowMs - del.startedAt);
+                const idleSec = Math.max(0, Math.floor((nowMs - (del.lastActivityAt || del.startedAt)) / 1000));
+                const activityLabel = del.currentTool
+                  ? del.currentTool
+                  : del.stepCount > 0
+                    ? `${del.stepCount}步`
+                    : "推进中";
+                const hoverDetail = [
+                  `@${del.toBotName} · 已运行 ${elapsedText}`,
+                  del.stepCount > 0 ? `已完成 ${del.stepCount} 步` : null,
+                  del.currentTool ? `当前工具：${del.currentTool}` : "模型思考/整理中",
+                  `最近活跃：${idleSec}s 前`,
+                  del.lastActivityPreview ? `最新动态：${del.lastActivityPreview}` : `任务：${del.preview}`,
+                ]
+                  .filter(Boolean)
+                  .join("\n");
+                return (
+                  <div
+                    key={del.runId}
+                    title={hoverDetail}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/90 px-2.5 py-0.5 text-[11px] text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent)]/45"
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        idleSec < 25 ? "bg-emerald-500 animate-pulse" : "bg-amber-400 animate-pulse"
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (del.childSessionId) {
+                          void selectSession(del.childSessionId);
+                        } else {
+                          void selectBot(del.toBotId);
+                        }
+                      }}
+                      className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-left hover:text-[var(--accent)]"
+                    >
+                      <span className="shrink-0 font-semibold text-[var(--fg-primary)]">{del.toBotName}</span>
+                      <span className="shrink-0 rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--fg-muted)]">
+                        {elapsedText} · {activityLabel}
+                      </span>
+                      <span className="hidden max-w-[150px] truncate text-[var(--fg-muted)] @[760px]/chat:inline">
+                        {del.lastActivityPreview || del.preview}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (del.childSessionId) {
+                          void selectSession(del.childSessionId);
+                        } else {
+                          void selectBot(del.toBotId);
+                        }
+                      }}
+                      title={`打开 @${del.toBotName} 的实时协作对话`}
+                      className="shrink-0 cursor-pointer rounded-full p-0.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                    >
+                      <Monitor className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await getBridge()?.chat?.cancelDelegation?.(del.runId);
+                        setActiveDelegations((prev) => prev.filter((x) => x.runId !== del.runId));
+                        flashNotice(`已单独取消 ${del.toBotName} 的子任务，主控与其他协作者不受影响`);
+                      }}
+                      title={`仅取消 ${del.toBotName} 的子任务`}
+                      className="shrink-0 cursor-pointer rounded-full p-0.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--rose-soft)] hover:text-rose-500 dark:hover:text-rose-400"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+              <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                {isBusy && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSteerNow("进度")}
+                    title="无需等待子 Bot 完工，立即在对话中输出当前所有子任务的实时进度快照"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    查进度
+                  </button>
+                )}
+                {isBusy && (
+                  <button
+                    type="button"
+                    onClick={() => setSteerTarget((t) => (t === "auto" ? "master" : "auto"))}
+                    title={
+                      steerTarget === "auto"
+                        ? "当前纠偏将直达正在运行的子 Bot（并同步给主控），点击切换为「仅留给主控」"
+                        : "当前纠偏仅暂存给主控（待子 Bot 返回后注入），点击切换为「纠偏直达子 Bot」"
+                    }
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                      steerTarget === "auto"
+                        ? "border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-300"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                    }`}
+                  >
+                    {steerTarget === "auto" ? "纠偏→子Bot" : "纠偏→仅主控"}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
           {/* M4：可视化可编辑待办队列条 */}
           {sessionQueue.length > 0 && (
             <div className="mb-2 space-y-1 border-b border-[var(--border-subtle)] pb-2">
-              <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--fg-muted)]">
-                <ListOrdered className="h-3 w-3 text-[var(--accent)]" />
-                <span>待执行队列（{sessionQueue.length} 条 · 本轮结束后自动顺序执行）</span>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-medium text-[var(--fg-muted)]">
+                <div className="flex items-center gap-1.5">
+                  <ListOrdered className="h-3 w-3 text-[var(--accent)]" />
+                  <span>
+                    待执行队列（{sessionQueue.length} 条 ·{" "}
+                    {isBusy ? "本轮结束后自动顺序执行，切走会话也有效" : "当前已空闲，可一键立即发送"}）
+                  </span>
+                </div>
+                {!isBusy && activeSessionId && (
+                  <button
+                    type="button"
+                    onClick={() => void drainQueuedPrompt(activeSessionId)}
+                    className="cursor-pointer rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent)] hover:opacity-90"
+                  >
+                    立即发送下一条
+                  </button>
+                )}
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {sessionQueue.map((q, idx) => (
@@ -2979,9 +3608,9 @@ export function ChatWorkspace() {
                     key={q.id}
                     className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px]"
                   >
-                    <span className="font-mono text-[10px] text-[var(--fg-muted)]">#{idx + 1}</span>
-                    <span className="max-w-[220px] truncate text-[var(--fg-primary)]">{q.text}</span>
-                    {isBusy && (
+                    <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">#{idx + 1}</span>
+                    <span className="max-w-[220px] truncate text-[var(--fg-primary)]">{q.text || "（附带文件/图片）"}</span>
+                    {isBusy ? (
                       <button
                         type="button"
                         onClick={() => {
@@ -2989,17 +3618,35 @@ export function ChatWorkspace() {
                           removeQueuedPrompt(activeSessionId, q.id);
                           void handleSteerNow(q.text);
                         }}
-                        title="升格为软纠偏立即注入主控（不打断子 Bot）"
-                        className="cursor-pointer rounded px-1 py-0.5 text-[10px] font-medium text-amber-600 hover:bg-amber-500/15 dark:text-amber-400"
+                        title="升格为实时纠偏立即排队注入（不打断运行）"
+                        className="shrink-0 cursor-pointer rounded px-1 py-0.5 text-[10px] font-medium text-amber-600 hover:bg-amber-500/15 dark:text-amber-400"
                       >
                         纠偏
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!activeSessionId) return;
+                          removeQueuedPrompt(activeSessionId, q.id);
+                          void sendMessage(q.text, {
+                            attachments: q.attachments,
+                            targetSessionId: activeSessionId,
+                            targetBotId: q.botId ?? activeBotId,
+                            targetGroupId: q.groupId ?? activeGroupId,
+                          });
+                        }}
+                        title="立即发送这条排队消息"
+                        className="shrink-0 cursor-pointer rounded px-1 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                      >
+                        发送
                       </button>
                     )}
                     <button
                       type="button"
                       onClick={() => activeSessionId && removeQueuedPrompt(activeSessionId, q.id)}
                       aria-label="移除队列消息"
-                      className="cursor-pointer text-[var(--fg-muted)] hover:text-rose-500"
+                      className="shrink-0 cursor-pointer text-[var(--fg-muted)] hover:text-rose-500"
                     >
                       ×
                     </button>
@@ -3018,7 +3665,9 @@ export function ChatWorkspace() {
             onPaste={handlePaste}
             placeholder={
               isBusy
-                ? "执行中… Enter 安全入队（不打断）· ⌘Enter 仅纠偏主控（不误杀子 Bot）"
+                ? activeDelegations.length > 0
+                  ? "协作执行中… Enter 安全入队 · ⌘Enter 实时纠偏（发“进度”秒查子任务实况）"
+                  : "执行中… Enter 安全入队（不打断）· ⌘Enter 实时纠偏（发“进度”查当前步骤）"
                 : activeGroup
                 ? `在 #${activeGroup.name} 发言（可 @成员 接力协作，支持 ⌘V 粘贴截图）…`
                 : bot
@@ -3038,8 +3687,8 @@ export function ChatWorkspace() {
             }}
           />
 
-          <div className="mt-2 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex max-w-full flex-wrap items-center gap-1">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -3047,7 +3696,7 @@ export function ChatWorkspace() {
                 className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
               >
                 <Paperclip className="h-3.5 w-3.5 shrink-0" />
-                <span>附件</span>
+                <span className={isBusy ? "hidden @[1040px]/chat:inline" : ""}>附件</span>
               </button>
               <button
                 type="button"
@@ -3057,20 +3706,73 @@ export function ChatWorkspace() {
                 className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] disabled:opacity-45"
               >
                 {capturingShot ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" /> : <Camera className="h-3.5 w-3.5 shrink-0" />}
-                <span>截屏</span>
+                <span className={isBusy ? "hidden @[1040px]/chat:inline" : ""}>截屏</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setThinkMode((v) => !v)}
-                className={`inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium transition-colors ${
-                  thinkMode
-                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]"
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                <span>深度思考</span>
-              </button>
+              {!activeGroup && bot && (
+                <button
+                  type="button"
+                  disabled={savingReasoning}
+                  onClick={async () => {
+                    if (savingReasoning) return;
+                    const next: "off" | "auto" | "always" =
+                      effectiveBotReasoning === "off"
+                        ? "auto"
+                        : effectiveBotReasoning === "auto"
+                          ? "always"
+                          : "off";
+                    const labelMap = {
+                      off: "关闭主动思考",
+                      auto: "复杂任务自动",
+                      always: "始终开启",
+                    } as const;
+                    setSavingReasoning(true);
+                    useAppStore.setState((s) => ({
+                      bots: s.bots.map((item) => (item.id === bot.id ? { ...item, reasoning: next } : item)),
+                    }));
+                    try {
+                      await getBridge()?.bots.update(bot.id, { reasoning: next });
+                      await refreshBots();
+                      flashNotice(
+                        next === "off" && activeBotHasNativeReasoning
+                          ? `已将「${bot.name}」深度思考设为关闭（当前模型自带原生推理，仍可能输出思考过程）`
+                          : `已将「${bot.name}」深度思考切换为：${labelMap[next]}`,
+                      );
+                    } catch (e) {
+                      await refreshBots();
+                      flashNotice(`切换深度思考失败：${formatError(e)}`);
+                    } finally {
+                      setSavingReasoning(false);
+                    }
+                  }}
+                  title={
+                    effectiveBotReasoning === "always"
+                      ? `当前 Bot（${bot.name}）深度思考：始终开启（点击切换为关闭）`
+                      : effectiveBotReasoning === "auto"
+                        ? `当前 Bot（${bot.name}）深度思考：复杂任务自动触发（点击切换为始终开启）`
+                        : activeBotHasNativeReasoning
+                          ? `当前 Bot（${bot.name}）已关闭主动预思考；但所选模型（${activeBotModelName}）自带原生推理，仍可能输出思考过程（点击切换为自动）`
+                          : `当前 Bot（${bot.name}）深度思考：关闭（点击切换为复杂任务自动）`
+                  }
+                  className={`inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs font-medium transition-colors disabled:opacity-60 ${
+                    effectiveBotReasoning === "always"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/35"
+                      : effectiveBotReasoning === "auto"
+                        ? "bg-[var(--accent-soft)]/70 text-[var(--accent)]"
+                        : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  <span className={isBusy ? "hidden @[920px]/chat:inline" : ""}>
+                    {effectiveBotReasoning === "always"
+                      ? "深度思考·始终"
+                      : effectiveBotReasoning === "auto"
+                        ? "深度思考·自动"
+                        : activeBotHasNativeReasoning
+                          ? "深度思考·原生"
+                          : "深度思考·关"}
+                  </span>
+                </button>
+              )}
               {micRecording ? (
                 <div className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/45 bg-rose-500/14 px-2 py-0.5 text-xs text-rose-400">
                   <button
@@ -3143,7 +3845,7 @@ export function ChatWorkspace() {
                     ) : (
                       <Mic className="h-3.5 w-3.5 shrink-0" />
                     )}
-                    <span>{voiceBusy ? "识别中…" : "语音输入"}</span>
+                    <span className={isBusy ? "hidden @[1100px]/chat:inline" : ""}>{voiceBusy ? "识别中…" : "语音输入"}</span>
                   </button>
                   <button
                     type="button"
@@ -3173,22 +3875,24 @@ export function ChatWorkspace() {
                     className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-xs text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] disabled:opacity-45"
                   >
                     <FileAudio className="h-3.5 w-3.5 shrink-0" />
-                    <span className="hidden @[640px]/chat:inline">音频转字</span>
+                    <span className={isBusy ? "hidden @[1180px]/chat:inline" : "hidden @[640px]/chat:inline"}>音频转字</span>
                   </button>
                 </>
               )}
-              <span className="ml-1 hidden truncate whitespace-nowrap text-[10.5px] text-[var(--fg-muted)]/75 @[580px]/chat:inline">
-                Enter 发送 · Shift+Enter 换行
-              </span>
+              {!isBusy && (
+                <span className="ml-1 hidden truncate whitespace-nowrap text-[10.5px] text-[var(--fg-muted)]/75 @[640px]/chat:inline">
+                  Enter 发送 · Shift+Enter 换行
+                </span>
+              )}
             </div>
 
             {isBusy ? (
-              <div ref={stopWrapRef} className="relative flex shrink-0 items-center gap-1.5">
+              <div ref={stopWrapRef} className="relative ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
                 <button
                   type="button"
-                  disabled={!input.trim()}
+                  disabled={!input.trim() && attachments.length === 0}
                   onClick={() => void handleSend()}
-                  title="排入队列，当前轮完成后顺序执行（Enter）"
+                  title="排入队列，当前轮完成后顺序执行（Enter，切走会话也会自动执行）"
                   className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40"
                 >
                   <ListOrdered className="h-3.5 w-3.5 shrink-0" />
@@ -3198,23 +3902,27 @@ export function ChatWorkspace() {
                   type="button"
                   disabled={!input.trim()}
                   onClick={() => void handleSteerNow()}
-                  title="仅向主控注入软纠偏，绝不打断已委派的子 Bot（⌘Enter）"
+                  title={
+                    activeDelegations.length > 0 && steerTarget === "auto"
+                      ? "实时纠偏直达运行中的子 Bot 并同步主控（不打断运行；发“进度”秒查实况 · ⌘Enter）"
+                      : "向主控注入软纠偏（不打断子 Bot；发“进度”秒查实况 · ⌘Enter）"
+                  }
                   className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-amber-500/40 bg-[var(--amber-soft)] px-2.5 py-1.5 text-xs font-semibold text-amber-700 hover:bg-amber-500/25 disabled:opacity-40 dark:text-amber-300"
                 >
                   <Compass className="h-3.5 w-3.5 shrink-0" />
-                  仅纠偏主控
+                  {activeDelegations.length > 0 && steerTarget === "auto" ? "纠偏子Bot" : "纠偏主控"}
                 </button>
                 <button
                   type="button"
                   disabled={!input.trim()}
                   onClick={() => void handleForkParallel()}
                   title="不打断主线，分叉新分支并行处理"
-                  className="hidden shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)] disabled:opacity-40 sm:inline-flex"
+                  className="hidden shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)] disabled:opacity-40 @[640px]/chat:inline-flex"
                 >
                   <GitFork className="h-3.5 w-3.5 shrink-0" />
                   分叉
                 </button>
-                <div className="relative inline-flex overflow-hidden rounded-xl bg-rose-600 text-white">
+                <div className="relative inline-flex shrink-0 overflow-hidden rounded-xl bg-rose-600 text-white">
                   <button
                     type="button"
                     onClick={() => {
@@ -3238,7 +3946,7 @@ export function ChatWorkspace() {
                 </div>
 
                 {stopMenuOpen && (
-                  <div className="craft-float anim-enter absolute bottom-10 right-0 z-30 w-56 rounded-2xl p-1.5 text-xs">
+                  <div className="craft-float anim-enter absolute bottom-full right-0 z-40 mb-2 w-56 rounded-2xl p-1.5 text-xs">
                     <button
                       type="button"
                       onClick={() => {

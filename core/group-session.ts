@@ -599,6 +599,41 @@ export class GroupSessionRunner {
    * 被 @ / 【交给】的人回应；没点名时只由主持人（或下一位）回一句，不再默认全员齐声。
    * 发言者自己不进接力。交接只认写明的点名。
    */
+  /**
+   * 0ms 零 LLM 实时协作动态广播（Mode: notify）：
+   * - 直接落盘群聊时间线，绝不唤醒群成员做无意义客套接龙
+   * - 适合阶段进展同步、交付物播报、验证通过通知（耗时 < 5ms，Token 成本 = 0）
+   */
+  notify(groupId: string, from: Bot, message: string, opts?: { sessionId?: string }): {
+    groupName: string;
+    sessionId: string;
+    replies: { name: string; text: string }[];
+    reasonText: string;
+    joined: boolean;
+  } {
+    const { store, groups } = this.deps;
+    const g = groups.get(groupId);
+    if (!g) throw new Error("群组不存在");
+    const sid = opts?.sessionId || `group-${groupId}`;
+    store.addMessage({
+      sessionId: sid,
+      from: from.id,
+      to: groupId,
+      role: "assistant",
+      content: message,
+      kind: "chat",
+      createdAt: Date.now(),
+      meta: { groupMode: "notify" } as any,
+    });
+    return {
+      groupName: g.name,
+      sessionId: sid,
+      replies: [],
+      reasonText: "0ms 通知广播（未触发群接力）",
+      joined: false,
+    };
+  }
+
   async post(groupId: string, from: Bot, message: string, hooks: GroupSessionHooks, opts?: { maxTurns?: number; sessionId?: string }) {
     const { store, groups } = this.deps;
     const g = groups.get(groupId);

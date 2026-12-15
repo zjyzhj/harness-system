@@ -49,6 +49,7 @@ export function BotSidebar() {
   const consents = useAppStore((s) => s.consents);
   const inbox = useAppStore((s) => s.inbox);
   const b2bRelays = useAppStore((s) => s.b2bRelays);
+  const unreadSessions = useAppStore((s) => s.unreadSessions);
   const groupProgress = useAppStore((s) => s.groupProgress);
   const activeBotId = useAppStore((s) => s.activeBotId);
   const activeGroupId = useAppStore((s) => s.activeGroupId);
@@ -95,6 +96,7 @@ export function BotSidebar() {
   const [renameVal, setRenameVal] = useState("");
   const [confirmDelThreadId, setConfirmDelThreadId] = useState<string | null>(null);
   const [collapsedDepts, setCollapsedDepts] = useState<Record<string, boolean>>(loadCollapsedDepts);
+  const [collabThreadsOpen, setCollabThreadsOpen] = useState(false);
 
   const masterBot = useMemo(() => bots.find((b) => b.isMaster), [bots]);
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
@@ -106,6 +108,48 @@ export function BotSidebar() {
     () => buildDepartmentClusters(nonMasterBots, botStatuses, consents),
     [nonMasterBots, botStatuses, consents],
   );
+
+  const { unreadByBot, unreadByGroup, totalGroupUnread } = useMemo(() => {
+    const byBot: Record<string, number> = {};
+    const byGroup: Record<string, number> = {};
+    let groupTotal = 0;
+    for (const entry of Object.values(unreadSessions)) {
+      const n = entry?.count ?? 0;
+      if (n <= 0) continue;
+      if (entry.groupId) {
+        byGroup[entry.groupId] = (byGroup[entry.groupId] ?? 0) + n;
+        groupTotal += n;
+      } else if (entry.botId) {
+        byBot[entry.botId] = (byBot[entry.botId] ?? 0) + n;
+      }
+    }
+    return { unreadByBot: byBot, unreadByGroup: byGroup, totalGroupUnread: groupTotal };
+  }, [unreadSessions]);
+
+  const resolveEffectivePulse = (botId: string) => {
+    const base = resolveLivingPulse(botId, botStatuses, consents, b2bRelays);
+    if (base !== "idle") return base;
+    const activeDraft = Object.values(streaming).find((d) => d.botId === botId);
+    if (!activeDraft) return "idle";
+    const lastBlock = activeDraft.blocks[activeDraft.blocks.length - 1];
+    if (lastBlock?.type === "thinking" && !lastBlock?.ms) return "thinking";
+    return "working";
+  };
+
+  const pulseTagMeta = (pulse: ReturnType<typeof resolveLivingPulse>) => {
+    switch (pulse) {
+      case "waiting":
+        return { label: "待确认", cls: "bg-amber-500/15 text-amber-500" };
+      case "delegating":
+        return { label: "协作中", cls: "bg-violet-500/15 text-violet-400" };
+      case "thinking":
+        return { label: "思考中", cls: "bg-sky-500/15 text-sky-400" };
+      case "working":
+        return { label: "执行中", cls: "bg-emerald-500/15 text-emerald-400" };
+      default:
+        return null;
+    }
+  };
 
   const inboxCount =
     consents.length +
@@ -267,7 +311,11 @@ export function BotSidebar() {
       {/* 主体可滚动区：② 主控展位 + ③ 聚簇群聊 + ④ 可折叠部门树 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
         {/* ② 主控 Bot 置顶展位 */}
-        {masterBot && (
+        {masterBot && (() => {
+          const masterPulse = resolveEffectivePulse(masterBot.id);
+          const masterPulseTag = pulseTagMeta(masterPulse);
+          const masterUnread = unreadByBot[masterBot.id] ?? 0;
+          return (
           <div className="mb-3">
             <div
               onClick={() => void selectBot(masterBot.id)}
@@ -278,10 +326,18 @@ export function BotSidebar() {
               }`}
             >
               <div className="relative flex w-full justify-center">
+                {masterUnread > 0 && (
+                  <span
+                    title={`${masterUnread} 条未读新回复`}
+                    className="absolute left-0 top-0 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1.5 font-mono text-[10px] font-bold text-white shadow-sm"
+                  >
+                    {masterUnread > 99 ? "99+" : masterUnread}
+                  </span>
+                )}
                 <BotEmblem
                   bot={masterBot}
                   size="lg"
-                  pulse={resolveLivingPulse(masterBot.id, botStatuses, consents, b2bRelays)}
+                  pulse={masterPulse}
                 />
                 <button
                   type="button"
@@ -296,8 +352,13 @@ export function BotSidebar() {
                   <Settings2 className="h-3.5 w-3.5" />
                 </button>
               </div>
-              <div className="mt-2 flex items-center gap-1 text-xs font-semibold text-[var(--fg-primary)]">
+              <div className="mt-2 flex items-center gap-1.5 text-xs font-semibold text-[var(--fg-primary)]">
                 <span>{masterBot.name}</span>
+                {masterPulseTag && (
+                  <span className={`rounded-full px-1.5 py-0.2 text-[9.5px] font-medium ${masterPulseTag.cls}`}>
+                    {masterPulseTag.label}
+                  </span>
+                )}
                 {masterBot.petEnabled && (
                   <span title="桌面宠物在线" className="text-[11px]">🐾</span>
                 )}
@@ -307,7 +368,8 @@ export function BotSidebar() {
               </div>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* ③ 聚簇头像群组聊天区（支持一键折叠，群多时不挤压下方部门与专员列表） */}
         <div className="mb-3">
@@ -321,6 +383,14 @@ export function BotSidebar() {
               <Users className="h-3 w-3" />
               <span>群组聊天</span>
               {groups.length > 0 && <span className="font-mono text-[10px]">{groups.length}</span>}
+              {groupsCollapsed && totalGroupUnread > 0 && (
+                <span
+                  title={`群组共有 ${totalGroupUnread} 条未读新消息`}
+                  className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[9.5px] font-bold text-white"
+                >
+                  {totalGroupUnread > 99 ? "99+" : totalGroupUnread}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -410,6 +480,14 @@ export function BotSidebar() {
                         {liveSub}
                       </div>
                     </div>
+                    {(unreadByGroup[g.id] ?? 0) > 0 && (
+                      <span
+                        title={`${unreadByGroup[g.id]} 条未读新消息`}
+                        className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[9.5px] font-bold text-white"
+                      >
+                        {unreadByGroup[g.id]! > 99 ? "99+" : unreadByGroup[g.id]}
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -551,13 +629,27 @@ export function BotSidebar() {
                             </button>
                           </span>
                         )}
+                        {(() => {
+                          const deptUnread = dept.bots.reduce((sum, m) => sum + (unreadByBot[m.id] ?? 0), 0);
+                          return deptUnread > 0 ? (
+                            <span
+                              title={`本部门共有 ${deptUnread} 条未读新回复`}
+                              className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[9.5px] font-bold text-white"
+                            >
+                              {deptUnread > 99 ? "99+" : deptUnread}
+                            </span>
+                          ) : null;
+                        })()}
                         {dept.activeCount > 0 && (
-                          <span className="inline-flex items-center gap-1 text-emerald-500">
+                          <span
+                            title={`当前 ${dept.activeCount} 位成员正在运行`}
+                            className="inline-flex items-center gap-1 text-emerald-500"
+                          >
                             {dept.activeCount}
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
                           </span>
                         )}
-                        <span>{dept.bots.length}</span>
+                        <span title={`共 ${dept.bots.length} 位成员`}>{dept.bots.length}</span>
                       </span>
                     </div>
                   )}
@@ -566,10 +658,9 @@ export function BotSidebar() {
                     <div className="mt-0.5 space-y-0.5">
                       {dept.bots.map((b) => {
                         const selected = b.id === activeBotId && !activeGroupId;
-                        const isStreamingLocal = Object.values(streaming).some((d) => d.botId === b.id);
-                        const pulse = isStreamingLocal
-                          ? "working"
-                          : resolveLivingPulse(b.id, botStatuses, consents, b2bRelays);
+                        const pulse = resolveEffectivePulse(b.id);
+                        const pTag = pulseTagMeta(pulse);
+                        const botUnread = unreadByBot[b.id] ?? 0;
                         return (
                           <div
                             key={b.id}
@@ -591,6 +682,27 @@ export function BotSidebar() {
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1">
                                   <span className="truncate text-xs font-semibold text-[var(--fg-primary)]">{b.name}</span>
+                                  {b.chiefOfStaff && (
+                                    <span
+                                      title="本部门主管（支持按部门名直接路由委派）"
+                                      className="shrink-0 rounded bg-amber-500/15 px-1 py-0.2 text-[8.5px] font-semibold text-amber-500"
+                                    >
+                                      主管
+                                    </span>
+                                  )}
+                                  {(b.readOnlyBoundary || b.computer === "off") && (
+                                    <span
+                                      title="物理只读独立审阅/合规边界（禁止改写代码工程）"
+                                      className="shrink-0 rounded bg-violet-500/15 px-1 py-0.2 text-[8.5px] font-medium text-violet-400"
+                                    >
+                                      只读
+                                    </span>
+                                  )}
+                                  {pTag && (
+                                    <span className={`shrink-0 rounded-full px-1.5 py-0.2 text-[9px] font-medium ${pTag.cls}`}>
+                                      {pTag.label}
+                                    </span>
+                                  )}
                                   {b.petEnabled && (
                                     <span title="已开启桌面宠物" className="shrink-0 text-[10.5px]">🐾</span>
                                   )}
@@ -609,6 +721,14 @@ export function BotSidebar() {
                                   {botStatuses[b.id]?.currentTask || b.role || "通用助手"}
                                 </div>
                               </div>
+                              {botUnread > 0 && (
+                                <span
+                                  title={`${botUnread} 条未读新回复`}
+                                  className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[9.5px] font-bold text-white"
+                                >
+                                  {botUnread > 99 ? "99+" : botUnread}
+                                </span>
+                              )}
                             </button>
                             <button
                               type="button"
@@ -691,8 +811,15 @@ export function BotSidebar() {
               )}
             </div>
           ) : (
-            <div className="space-y-0.5">
-              {threads.map((t) => {
+            (() => {
+              const userThreads = threads.filter((t) => !t.isCollaboration);
+              const collabThreads = threads.filter((t) => t.isCollaboration);
+              const hasActiveOrLiveCollab = collabThreads.some(
+                (t) => t.id === activeSessionId || t.live || Boolean(streaming[t.id]),
+              );
+              const showCollabList = collabThreadsOpen || hasActiveOrLiveCollab;
+
+              const renderThreadRow = (t: (typeof threads)[number]) => {
                 const active = t.id === activeSessionId;
                 const isRenaming = renamingId === t.id;
                 if (isRenaming) {
@@ -739,10 +866,33 @@ export function BotSidebar() {
                     <button
                       type="button"
                       onClick={() => void selectSession(t.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center justify-between px-2.5 py-1.5 text-left text-xs"
+                      title={t.isCollaboration ? `来自 ${t.fromBotName || "协作成员"} 的协作委派记录` : t.title || "新会话"}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-1.5 px-2.5 py-1.5 text-left text-xs"
                     >
-                      <span className="truncate">{t.title || "新会话"}</span>
-                      {(t.live || !!streaming[t.id]) && <span className="ml-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 animate-pulse" />}
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        {t.isCollaboration && (
+                          <span className="shrink-0 rounded bg-blue-500/15 px-1 py-0.5 text-[9.5px] font-medium text-blue-500">
+                            协作
+                          </span>
+                        )}
+                        <span className="truncate">{t.title || "新会话"}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {(unreadSessions[t.id]?.count ?? 0) > 0 && (
+                          <span
+                            title={`${unreadSessions[t.id]!.count} 条未读新消息`}
+                            className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[9.5px] font-bold text-white"
+                          >
+                            {unreadSessions[t.id]!.count > 99 ? "99+" : unreadSessions[t.id]!.count}
+                          </span>
+                        )}
+                        {(t.live || !!streaming[t.id]) && (
+                          <span
+                            title="正在运行"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 animate-pulse"
+                          />
+                        )}
+                      </span>
                     </button>
                     <div
                       className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
@@ -789,8 +939,40 @@ export function BotSidebar() {
                     </div>
                   </div>
                 );
-              })}
-            </div>
+              };
+
+              return (
+                <div className="space-y-1">
+                  <div className="space-y-0.5">
+                    {userThreads.map(renderThreadRow)}
+                    {userThreads.length === 0 && collabThreads.length > 0 && (
+                      <div className="px-2.5 py-1 text-[11px] text-[var(--fg-muted)]">暂无你的直接对话，点右上角 + 新建</div>
+                    )}
+                  </div>
+                  {collabThreads.length > 0 && (
+                    <div className="border-t border-[var(--border-subtle)]/70 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setCollabThreadsOpen((v) => !v)}
+                        className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1 text-[10.5px] font-medium text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]/50 hover:text-[var(--fg-primary)]"
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          {showCollabList ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                          <span>团队内部协作记录 ({collabThreads.length})</span>
+                        </span>
+                        {hasActiveOrLiveCollab && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-emerald-500">
+                            协作中
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                          </span>
+                        )}
+                      </button>
+                      {showCollabList && <div className="mt-0.5 space-y-0.5">{collabThreads.map(renderThreadRow)}</div>}
+                    </div>
+                  )}
+                </div>
+              );
+            })()
           )}
         </div>
       </div>

@@ -472,9 +472,24 @@ export function PluginMarketplaceHub() {
         startedAt: Date.now(),
         result: { plugin: installedPlugin },
       });
+      const stagePanel =
+        installedPlugin?.registeredPanels?.find((x: any) => x.slot === "stage") ||
+        installedPlugin?.manifest?.contributes?.panels?.find((x: any) => x.slot === "stage");
       pushToast({
         tone: "success",
         title: `已安装并挂载「${installedPlugin?.manifest?.name || specifier}」`,
+        ...(stagePanel
+          ? {
+              detail: "点击右侧按钮可直接打开实时交互面板",
+              action: {
+                label: "打开面板",
+                onClick: () => {
+                  setSpace("chat");
+                  setActivePluginPanel({ pluginId: installedPlugin.id, panelId: stagePanel.id });
+                },
+              },
+            }
+          : {}),
       });
       // Raycast 级零死胡同引导：若该插件有未填的必填密钥，当场滑出配置抽屉
       if (installedPlugin?.missingSecrets?.length > 0) {

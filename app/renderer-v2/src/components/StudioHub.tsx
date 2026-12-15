@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useEffect, useState, useTransition } from "react";
 import {
   ArrowLeft,
   Clock,
@@ -38,29 +38,84 @@ import {
 } from "lucide-react";
 import { useAppStore, type SpaceId } from "../store/appStore";
 import { getBridge, formatError } from "../lib/bridge";
-import { RoutineCalendar } from "./RoutineCalendar";
-import { LocalMcpServerCard } from "./ExtremePanels";
-import { SectionAbout, SectionGeneral, SectionSecurity } from "./SystemSettingsSections";
-import { KnowledgeBasePanel } from "./KnowledgeBasePanel";
-import { MemoryCenterPanel } from "./MemoryCenterPanel";
-import { TeamPlaybooksStudio } from "./TeamPlaybooksStudio";
-import { ComputeMeshPanel } from "./ComputeMeshPanel";
-import { MobileCompanionPanel } from "./MobileCompanionPanel";
-import { CodingCliHub } from "./CodingCliHub";
-import { IntegrationsHub } from "./IntegrationsHub";
-import { AutomationPipelinesPanel } from "./AutomationPipelinesPanel";
-import { McpEcosystemPanel } from "./McpEcosystemPanel";
-import { SkillsStudioPanel } from "./SkillsStudioPanel";
-import { PluginMarketplaceHub } from "./PluginMarketplaceHub";
-import { VoiceAndVectorSection } from "./VoiceAndVectorSection";
-import { PetStudioPanel } from "./PetStudioPanel";
+import { lazyWithChunkRecovery } from "../lib/lazyWithChunkRecovery";
 import { describeCronHuman } from "../lib/cronHuman";
+
+// 按需代码拆分 StudioHub 全部 16+ 重型子面板，首进任意 Hub 空间只加载当前子页签分包
+const RoutineCalendar = lazyWithChunkRecovery(() =>
+  import("./RoutineCalendar").then((m) => ({ default: m.RoutineCalendar })),
+);
+const LocalMcpServerCard = lazyWithChunkRecovery(() =>
+  import("./ExtremePanels").then((m) => ({ default: m.LocalMcpServerCard })),
+);
+const SectionAbout = lazyWithChunkRecovery(() =>
+  import("./SystemSettingsSections").then((m) => ({ default: m.SectionAbout })),
+);
+const SectionGeneral = lazyWithChunkRecovery(() =>
+  import("./SystemSettingsSections").then((m) => ({ default: m.SectionGeneral })),
+);
+const SectionSecurity = lazyWithChunkRecovery(() =>
+  import("./SystemSettingsSections").then((m) => ({ default: m.SectionSecurity })),
+);
+const KnowledgeBasePanel = lazyWithChunkRecovery(() =>
+  import("./KnowledgeBasePanel").then((m) => ({ default: m.KnowledgeBasePanel })),
+);
+const MemoryCenterPanel = lazyWithChunkRecovery(() =>
+  import("./MemoryCenterPanel").then((m) => ({ default: m.MemoryCenterPanel })),
+);
+const TeamPlaybooksStudio = lazyWithChunkRecovery(() =>
+  import("./TeamPlaybooksStudio").then((m) => ({ default: m.TeamPlaybooksStudio })),
+);
+const ComputeMeshPanel = lazyWithChunkRecovery(() =>
+  import("./ComputeMeshPanel").then((m) => ({ default: m.ComputeMeshPanel })),
+);
+const MobileCompanionPanel = lazyWithChunkRecovery(() =>
+  import("./MobileCompanionPanel").then((m) => ({ default: m.MobileCompanionPanel })),
+);
+const CodingCliHub = lazyWithChunkRecovery(() =>
+  import("./CodingCliHub").then((m) => ({ default: m.CodingCliHub })),
+);
+const IntegrationsHub = lazyWithChunkRecovery(() =>
+  import("./IntegrationsHub").then((m) => ({ default: m.IntegrationsHub })),
+);
+const AutomationPipelinesPanel = lazyWithChunkRecovery(() =>
+  import("./AutomationPipelinesPanel").then((m) => ({ default: m.AutomationPipelinesPanel })),
+);
+const McpEcosystemPanel = lazyWithChunkRecovery(() =>
+  import("./McpEcosystemPanel").then((m) => ({ default: m.McpEcosystemPanel })),
+);
+const SkillsStudioPanel = lazyWithChunkRecovery(() =>
+  import("./SkillsStudioPanel").then((m) => ({ default: m.SkillsStudioPanel })),
+);
+const PluginMarketplaceHub = lazyWithChunkRecovery(() =>
+  import("./PluginMarketplaceHub").then((m) => ({ default: m.PluginMarketplaceHub })),
+);
+const VoiceAndVectorSection = lazyWithChunkRecovery(() =>
+  import("./VoiceAndVectorSection").then((m) => ({ default: m.VoiceAndVectorSection })),
+);
+const PetStudioPanel = lazyWithChunkRecovery(() =>
+  import("./PetStudioPanel").then((m) => ({ default: m.PetStudioPanel })),
+);
+
+function HubSectionFallback() {
+  return (
+    <div className="space-y-4 py-2">
+      <div className="h-7 w-48 rounded-xl skeleton-shimmer" />
+      <div className="h-28 w-full rounded-2xl skeleton-shimmer" />
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="h-24 rounded-2xl skeleton-shimmer" />
+        <div className="h-24 rounded-2xl skeleton-shimmer" />
+      </div>
+    </div>
+  );
+}
 
 interface ProviderRow {
   id: string;
   name: string;
   kind?: string;
   model?: string;
+  thinkModel?: string;
   baseUrl?: string;
   isDefault?: boolean;
 }
@@ -191,7 +246,7 @@ interface HubSpec {
   items: Array<{ id: string; label: string; Icon: React.ComponentType<{ className?: string }> }>;
 }
 
-const HUB_SPECS: Record<Exclude<SpaceId, "chat" | "mission" | "inbox" | "board">, HubSpec> = {
+const HUB_SPECS: Record<Exclude<SpaceId, "chat" | "mission" | "inbox" | "board" | "realm">, HubSpec> = {
   automation: {
     title: "自动化",
     desc: "事件驱动多智能体流水线、定时例行与 7 渠道双向远程遥控",
@@ -246,6 +301,7 @@ function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" 
   const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("gpt-4o-mini");
+  const [thinkModel, setThinkModel] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [testingNew, setTestingNew] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -288,6 +344,7 @@ function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" 
     setBaseUrl("https://api.openai.com/v1");
     setApiKey("");
     setModel("gpt-4o-mini");
+    setThinkModel("");
   };
 
   const startEdit = (p: ProviderRow) => {
@@ -296,6 +353,7 @@ function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" 
     setName(p.name || "");
     setBaseUrl(p.kind === "cli" ? (p.baseUrl || "") : (p.baseUrl || "https://api.openai.com/v1"));
     setModel(p.model || "");
+    setThinkModel(p.thinkModel || "");
     setApiKey("");
     setMsg({ tone: "info", text: `正在编辑「${p.name}」（API Key 留空则保持原密钥不变）` });
   };
@@ -333,6 +391,7 @@ function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" 
           name: name.trim(),
           ...(editingKind === "cli" ? (cleanUrl ? { baseUrl: cleanUrl } : {}) : { baseUrl: cleanUrl }),
           model: model.trim(),
+          ...(editingKind === "cli" ? {} : { thinkModel: thinkModel.trim() || undefined }),
           ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         });
         pushToast({ tone: "success", title: `已更新模型供应商「${name.trim()}」` });
@@ -344,6 +403,7 @@ function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" 
           baseUrl: baseUrl.trim(),
           apiKey: apiKey.trim(),
           model: model.trim(),
+          ...(thinkModel.trim() ? { thinkModel: thinkModel.trim() } : {}),
         });
         pushToast({ tone: "success", title: `已添加模型供应商「${name.trim()}」` });
         resetForm();
@@ -418,12 +478,14 @@ function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" 
       </div>
 
       {subTab === "cli" ? (
-        <CodingCliHub
-          onSwitchToProviders={() => {
-            void load();
-            setSubTab("providers");
-          }}
-        />
+        <Suspense fallback={<HubSectionFallback />}>
+          <CodingCliHub
+            onSwitchToProviders={() => {
+              void load();
+              setSubTab("providers");
+            }}
+          />
+        </Suspense>
       ) : (
         <>
       {msg && (
@@ -518,6 +580,14 @@ function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" 
           placeholder={editingId ? "API Key（留空保持原密钥）" : "API Key"}
           className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
         />
+        {editingKind !== "cli" && (
+          <input
+            value={thinkModel}
+            onChange={(e) => setThinkModel(e.target.value)}
+            placeholder="深度思考推理模型（可选，如 deepseek-reasoner；DeepSeek 留空自动切换）"
+            className="col-span-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+          />
+        )}
         <div className="col-span-2 flex items-center justify-end gap-2">
           {!editingId && (
             <button
@@ -552,7 +622,11 @@ function SectionModels({ initialTab = "providers" }: { initialTab?: "providers" 
                   <span className="truncate">{p.name}</span>
                   {p.isDefault && <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">默认</span>}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--fg-muted)]">{p.model} · {p.baseUrl || p.kind}</div>
+                <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--fg-muted)]">
+                  {p.model}
+                  {p.thinkModel ? ` · 推理 ${p.thinkModel}` : ""}
+                  {` · ${p.baseUrl || p.kind}`}
+                </div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {p.kind === "cli" && (
@@ -1171,14 +1245,16 @@ function SectionTasks() {
           </button>
         </div>
       )}
-      <RoutineCalendar
-        key={calendarRev}
-        onRunTask={async (taskId) => {
-          await getBridge()?.tasks.runNow(taskId);
-          await load();
-          pushToast({ tone: "success", title: "已触发例行任务立即执行" });
-        }}
-      />
+      <Suspense fallback={null}>
+        <RoutineCalendar
+          key={calendarRev}
+          onRunTask={async (taskId) => {
+            await getBridge()?.tasks.runNow(taskId);
+            await load();
+            pushToast({ tone: "success", title: "已触发例行任务立即执行" });
+          }}
+        />
+      </Suspense>
       {tasks.length === 0 ? (
         <div className="craft-card space-y-4 rounded-2xl p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1559,12 +1635,13 @@ function SectionChannels() {
   useEffect(() => {
     if (!botId && bots.length > 0) setBotId(bots.find((b) => b.isMaster)?.id || bots[0]!.id);
   }, [bots, botId]);
+  const isChannelsVisible = useAppStore((s) => s.space === "automation" && s.hubSection === "channels");
   useEffect(() => {
     const anyActive = Object.values(pairingStates).some((s) => s.active);
-    if (!anyActive) return;
+    if (!anyActive || !isChannelsVisible) return;
     const t = setInterval(() => void load(), 2000);
     return () => clearInterval(t);
-  }, [pairingStates]);
+  }, [pairingStates, isChannelsVisible]);
 
   const supportsDualMode = kind === "feishu" || kind === "dingtalk" || kind === "slack" || kind === "discord";
 
@@ -2652,7 +2729,9 @@ function SectionSimpleList({ kind }: { kind: "memory" | "skills" | "mcp" | "env"
       )}
       {kind === "mcp" && (
         <div className="space-y-4 pt-2">
-          <LocalMcpServerCard />
+          <Suspense fallback={null}>
+            <LocalMcpServerCard />
+          </Suspense>
           <div className="space-y-2">
           <h3 className="text-xs font-semibold text-[var(--fg-muted)]">MCP 一键商店预设</h3>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -2697,16 +2776,43 @@ function SectionSimpleList({ kind }: { kind: "memory" | "skills" | "mcp" | "env"
   );
 }
 
+type HubSpaceId = Exclude<SpaceId, "chat" | "mission" | "inbox" | "board" | "realm">;
+
+function isHubSpaceId(s: SpaceId): s is HubSpaceId {
+  return s === "automation" || s === "assets" || s === "capabilities" || s === "settings";
+}
+
 export function StudioHub() {
   const space = useAppStore((s) => s.space);
   const hubSection = useAppStore((s) => s.hubSection);
   const setSpace = useAppStore((s) => s.setSpace);
 
-  if (space === "chat" || space === "mission" || space === "inbox" || space === "board") return null;
-  const spec = HUB_SPECS[space];
+  const [renderedSpace, setRenderedSpace] = useState<HubSpaceId>(() => (isHubSpaceId(space) ? space : "settings"));
+  const [renderedSection, setRenderedSection] = useState<string>(hubSection);
+  const [isSectionPending, startSectionTransition] = useTransition();
+
+  useEffect(() => {
+    if (!isHubSpaceId(space)) return;
+    if (space === renderedSpace && hubSection === renderedSection) return;
+    startSectionTransition(() => {
+      setRenderedSpace(space);
+      setRenderedSection(hubSection);
+    });
+  }, [space, hubSection, renderedSpace, renderedSection]);
+
+  const activeNavSpace: HubSpaceId = isHubSpaceId(space) ? space : renderedSpace;
+  const spec = HUB_SPECS[activeNavSpace];
 
   return (
-    <div className="flex min-w-0 flex-1 bg-[var(--bg-canvas)]">
+    <div className="relative flex min-w-0 flex-1 bg-[var(--bg-canvas)]">
+      {isSectionPending && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 z-30 h-0.5 overflow-hidden bg-transparent"
+        >
+          <div className="h-full w-1/2 animate-pulse bg-gradient-to-r from-transparent via-[var(--accent)] to-transparent" />
+        </div>
+      )}
       <aside className="flex w-60 shrink-0 flex-col justify-between border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
         <div>
           <div className="pt-4">
@@ -2720,7 +2826,7 @@ export function StudioHub() {
                 <button
                   key={id}
                   type="button"
-                  onClick={() => setSpace(space, id)}
+                  onClick={() => setSpace(activeNavSpace, id)}
                   className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
                     active
                       ? "bg-[var(--accent-soft)] text-[var(--accent)]"
@@ -2749,34 +2855,44 @@ export function StudioHub() {
       </aside>
 
       <section className="flex-1 overflow-y-auto px-8 py-7">
-        <div className={`mx-auto ${["pets", "plugins", "models", "cli", "integrations", "pipelines", "mcp", "skills", "compute"].includes(hubSection) ? "max-w-5xl" : "max-w-3xl"}`}>
-          {hubSection === "pets" && <PetStudioPanel />}
-          {hubSection === "plugins" && <PluginMarketplaceHub />}
-          {(hubSection === "models" || hubSection === "cli") && (
-            <SectionModels initialTab={hubSection === "cli" ? "cli" : "providers"} />
-          )}
-          {hubSection === "voice" && <VoiceAndVectorSection />}
-          {hubSection === "general" && <SectionGeneral />}
-          {hubSection === "security" && <SectionSecurity />}
-          {hubSection === "mobile" && <MobileCompanionPanel />}
-          {hubSection === "about" && <SectionAbout />}
-          {hubSection === "pipelines" && <AutomationPipelinesPanel />}
-          {hubSection === "tasks" && <SectionTasks />}
-          {hubSection === "channels" && <SectionChannels />}
-          {hubSection === "kb" && <KnowledgeBasePanel />}
-          {hubSection === "integrations" && <IntegrationsHub />}
-          {hubSection === "playbooks" && <TeamPlaybooksStudio />}
-          {hubSection === "compute" && <ComputeMeshPanel />}
-          {hubSection === "mcp" && <McpEcosystemPanel />}
-          {hubSection === "skills" && <SkillsStudioPanel />}
-          {hubSection === "memory" && <MemoryCenterPanel />}
-          {hubSection === "env" && <SectionSimpleList kind="env" />}
-          {![
-            "pets", "plugins", "models", "voice", "general", "security", "mobile", "about",
-            "pipelines", "tasks", "channels", "kb",
-            "integrations", "cli", "playbooks", "compute",
-            "memory", "skills", "mcp", "env",
-          ].includes(hubSection) && <SectionGeneral />}
+        <div
+          className={`mx-auto ${
+            ["pets", "plugins", "models", "cli", "integrations", "pipelines", "mcp", "skills", "compute"].includes(
+              renderedSection,
+            )
+              ? "max-w-5xl"
+              : "max-w-3xl"
+          }`}
+        >
+          <Suspense fallback={<HubSectionFallback />}>
+            {renderedSection === "pets" && <PetStudioPanel />}
+            {renderedSection === "plugins" && <PluginMarketplaceHub />}
+            {(renderedSection === "models" || renderedSection === "cli") && (
+              <SectionModels initialTab={renderedSection === "cli" ? "cli" : "providers"} />
+            )}
+            {renderedSection === "voice" && <VoiceAndVectorSection />}
+            {renderedSection === "general" && <SectionGeneral />}
+            {renderedSection === "security" && <SectionSecurity />}
+            {renderedSection === "mobile" && <MobileCompanionPanel />}
+            {renderedSection === "about" && <SectionAbout />}
+            {renderedSection === "pipelines" && <AutomationPipelinesPanel />}
+            {renderedSection === "tasks" && <SectionTasks />}
+            {renderedSection === "channels" && <SectionChannels />}
+            {renderedSection === "kb" && <KnowledgeBasePanel />}
+            {renderedSection === "integrations" && <IntegrationsHub />}
+            {renderedSection === "playbooks" && <TeamPlaybooksStudio />}
+            {renderedSection === "compute" && <ComputeMeshPanel />}
+            {renderedSection === "mcp" && <McpEcosystemPanel />}
+            {renderedSection === "skills" && <SkillsStudioPanel />}
+            {renderedSection === "memory" && <MemoryCenterPanel />}
+            {renderedSection === "env" && <SectionSimpleList kind="env" />}
+            {![
+              "pets", "plugins", "models", "voice", "general", "security", "mobile", "about",
+              "pipelines", "tasks", "channels", "kb",
+              "integrations", "cli", "playbooks", "compute",
+              "memory", "skills", "mcp", "env",
+            ].includes(renderedSection) && <SectionGeneral />}
+          </Suspense>
         </div>
       </section>
     </div>

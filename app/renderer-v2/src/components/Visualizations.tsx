@@ -408,10 +408,21 @@ export function LiveTeamTopology({
   leaderName,
   leaderColor,
   workers,
+  onSelectWorker,
 }: {
   leaderName: string;
   leaderColor?: string;
-  workers: Array<{ id: string; name: string; color?: string; tools: string[]; text?: string; active?: boolean }>;
+  workers: Array<{
+    id: string;
+    name: string;
+    color?: string;
+    tools: string[];
+    currentTool?: string;
+    thinkingPreview?: string;
+    text?: string;
+    active?: boolean;
+  }>;
+  onSelectWorker?: (workerId: string) => void;
 }) {
   if (!workers.length) return null;
   const ROW_H = 52;
@@ -430,7 +441,9 @@ export function LiveTeamTopology({
           <GitBranch className="h-3.5 w-3.5" />
           实时多智能体协作拓扑（{workers.length} 位并行中）
         </span>
-        <span className="font-mono text-[10px] text-[var(--fg-muted)]">LIVE RELAY</span>
+        <span className="font-mono text-[10px] text-[var(--fg-muted)]">
+          {onSelectWorker ? "点击成员节点可直达现场 ↗" : "LIVE RELAY"}
+        </span>
       </div>
       <div className="overflow-x-auto">
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full min-w-[420px]" style={{ height: `${H}px` }}>
@@ -470,13 +483,22 @@ export function LiveTeamTopology({
           {/* 并发子智能体节点 */}
           {workers.map((w, idx) => {
             const y = 10 + idx * ROW_H;
-            const subtitle = w.tools.length
-              ? `工具：${w.tools.slice(-2).join(" · ")}`
-              : w.text
-              ? w.text.slice(0, 26)
-              : "正在思考与执行…";
+            const subtitle = w.currentTool
+              ? `执行中：${w.currentTool}`
+              : w.tools.length
+                ? `已调：${w.tools.slice(-2).join(" · ")}`
+                : w.thinkingPreview
+                  ? `思考：${w.thinkingPreview.slice(-26)}`
+                  : w.text
+                    ? w.text.replace(/\s+/g, " ").slice(-26)
+                    : "正在思考与执行…";
             return (
-              <g key={w.id} transform={`translate(${workerX}, ${y})`}>
+              <g
+                key={w.id}
+                transform={`translate(${workerX}, ${y})`}
+                onClick={() => onSelectWorker?.(w.id)}
+                style={onSelectWorker ? { cursor: "pointer" } : undefined}
+              >
                 <rect width={workerW} height={44} rx={12} fill="var(--bg-surface)" stroke="var(--border-strong)" strokeWidth="1.2" />
                 <circle cx={18} cy={22} r={8} fill={w.color || "#059669"} />
                 <text x={32} y={19} fontSize="11.5" fontWeight="600" fill="var(--fg-primary)">

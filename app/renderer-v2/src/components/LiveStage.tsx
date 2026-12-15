@@ -73,7 +73,9 @@ import {
 import {
   CANVAS_SCRATCH_TEMPLATES,
   collectSessionArtifacts,
+  createFileArtifact,
   inferLanguageFromPath,
+  isDirectMediaLang,
   type CanvasArtifact,
 } from "../lib/canvasArtifacts";
 import type { RawInspectorEvent } from "../lib/timelineBuilder";
@@ -88,6 +90,26 @@ const TABS: Array<{ id: StageTab; label: string; tooltip: string; Icon: React.Co
 ];
 
 type InspectorEventRow = RawInspectorEvent;
+
+type DiskFileCacheEntry = {
+  code: string;
+  loading: boolean;
+  error?: string;
+  binary?: boolean;
+  isDirectory?: boolean;
+  readOnly?: boolean;
+  truncated?: boolean;
+  size?: number;
+  fromExtractedText?: boolean;
+};
+
+function formatFileSize(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 function CanvasStageTab({
   sessionArtifacts,
@@ -116,7 +138,7 @@ function CanvasStageTab({
   const [aiPopOpen, setAiPopOpen] = useState(false);
   const [wideRestore, setWideRestore] = useState<{ prevWidth: number; prevSidebar: boolean } | null>(null);
   const [dragOver, setDragOver] = useState(false);
-  const [fileCache, setFileCache] = useState<Record<string, { code: string; loading: boolean; error?: string }>>({});
+  const [fileCache, setFileCache] = useState<Record<string, DiskFileCacheEntry>>({});
   const [editedCodeByKey, setEditedCodeByKey] = useState<Record<string, string>>({});
   const [scratchItems, setScratchItems] = useState<CanvasArtifact[]>([]);
   const [copied, setCopied] = useState(false);
@@ -173,7 +195,9 @@ function CanvasStageTab({
           (activeArtifact.id && a.id === activeArtifact.id) ||
           (a.code && a.code === activeArtifact.code && a.language === activeArtifact.language),
       );
-      if (!matchExisting) {
+      const alreadyInMerged =
+        seenIds.has(explicitId) || (!!activeArtifact.filePath && seenPaths.has(activeArtifact.filePath));
+      if (!matchExisting && !alreadyInMerged) {
         merged.push({
           id: explicitId,
           source: (activeArtifact.source as CanvasArtifact["source"]) || "codeblock",
@@ -182,7 +206,9 @@ function CanvasStageTab({
           code: activeArtifact.code,
           filePath: activeArtifact.filePath,
           imageSrc: activeArtifact.imageSrc,
-          lazyFile: !!activeArtifact.filePath && !activeArtifact.code && activeArtifact.language !== "image",
+          textPath: activeArtifact.textPath,
+          size: activeArtifact.size,
+          lazyFile: !!activeArtifact.filePath && !activeArtifact.code && !isDirectMediaLang(activeArtifact.language),
         });
         seenIds.add(explicitId);
         if (activeArtifact.filePath) seenPaths.add(activeArtifact.filePath);
@@ -232,6 +258,8 @@ function CanvasStageTab({
         code: a.code,
         filePath: a.filePath,
         imageSrc: a.imageSrc,
+        textPath: a.textPath,
+        size: a.size,
         source: a.source,
       });
       setPickerOpen(false);
@@ -268,53 +296,139 @@ function CanvasStageTab({
     return { docs, images, files, total: list.length };
   }, [allArtifacts, pickerQuery]);
 
-  const loadDiskFile = useCallback(async (filePath: string, force = false) => {
+  const loadDiskFile = useCallback(async (filePath: string, force = false, textPath?: string) => {
     if (!filePath) return;
     setFileCache((prev) => {
-      if (!force && prev[filePath] && (prev[filePath]!.loading || (!prev[filePath]!.error && prev[filePath]!.code !== undefined))) {
+      if (!force && prev[filePath] && (prev[filePath]!.loading || (!prev[filePath]!.error && (prev[filePath]!.code !== undefined || prev[filePath]!.binary || prev[filePath]!.isDirectory)))) {
         return prev;
       }
       return { ...prev, [filePath]: { code: prev[filePath]?.code ?? "", loading: true } };
     });
+    const api = getBridge();
+
+    const tryExtractedText = async (fileSize?: number): Promise<DiskFileCacheEntry | null> => {
+      if (!textPath || !api?.system.preview) return null;
+      try {
+        const tr = await api.system.preview(textPath);
+        if (tr && typeof tr === "object" && (tr as any).ok && typeof (tr as any).text === "string") {
+          return {
+            code: (tr as any).text,
+            loading: false,
+            readOnly: true,
+            fromExtractedText: true,
+            truncated: !!(tr as any).truncated,
+            size: fileSize,
+          };
+        }
+      } catch {
+        /* ignore extracted fallback error */
+      }
+      return null;
+    };
+
+    let readErr: string | undefined;
     try {
-      const res = await getBridge()?.system.readFile(filePath);
-      const text =
-        typeof res === "string"
-          ? res
-          : res && typeof res === "object" && typeof (res as any).content === "string"
-          ? (res as any).content
-          : res && typeof res === "object" && typeof (res as any).text === "string"
-          ? (res as any).text
-          : "";
-      const errMsg =
-        res && typeof res === "object" && (res as any).ok === false
-          ? String((res as any).error || "文件无法读取")
-          : undefined;
-      setFileCache((prev) => ({
-        ...prev,
-        [filePath]: { code: text, loading: false, error: errMsg },
-      }));
+      if (api?.system.readFile) {
+        const res = await api.system.readFile(filePath);
+        const text =
+          typeof res === "string"
+            ? res
+            : res && typeof res === "object" && typeof (res as any).content === "string"
+            ? (res as any).content
+            : res && typeof res === "object" && typeof (res as any).text === "string"
+            ? (res as any).text
+            : null;
+        if (text !== null && !(res && typeof res === "object" && (res as any).ok === false)) {
+          if (text.includes("\0")) {
+            const extracted = await tryExtractedText();
+            setFileCache((prev) => ({
+              ...prev,
+              [filePath]: extracted ?? { code: "", loading: false, binary: true },
+            }));
+            return;
+          }
+          setFileCache((prev) => ({
+            ...prev,
+            [filePath]: { code: text, loading: false, readOnly: false },
+          }));
+          return;
+        }
+        if (res && typeof res === "object" && (res as any).ok === false) {
+          readErr = String((res as any).error || "文件无法读取");
+        }
+      }
     } catch (e) {
-      setFileCache((prev) => ({
-        ...prev,
-        [filePath]: { code: "", loading: false, error: formatError(e) },
-      }));
+      readErr = formatError(e);
     }
+
+    // 兜底：若文件不在白名单目录（如聊天附件/外部目录），自动回退到只读预览接口 files:preview
+    if (api?.system.preview) {
+      try {
+        const pr: any = await api.system.preview(filePath);
+        if (pr && pr.ok && typeof pr.text === "string") {
+          setFileCache((prev) => ({
+            ...prev,
+            [filePath]: {
+              code: pr.text,
+              loading: false,
+              readOnly: true,
+              truncated: !!pr.truncated,
+              size: typeof pr.size === "number" ? pr.size : undefined,
+            },
+          }));
+          return;
+        }
+        if (pr?.isDirectory) {
+          setFileCache((prev) => ({
+            ...prev,
+            [filePath]: { code: "", loading: false, isDirectory: true, error: pr.error },
+          }));
+          return;
+        }
+        if (pr?.binary) {
+          const extracted = await tryExtractedText(typeof pr.size === "number" ? pr.size : undefined);
+          setFileCache((prev) => ({
+            ...prev,
+            [filePath]: extracted ?? {
+              code: "",
+              loading: false,
+              binary: true,
+              size: typeof pr.size === "number" ? pr.size : undefined,
+            },
+          }));
+          return;
+        }
+        setFileCache((prev) => ({
+          ...prev,
+          [filePath]: { code: "", loading: false, error: String(pr?.error || readErr || "文件无法读取") },
+        }));
+        return;
+      } catch (e) {
+        readErr = formatError(e);
+      }
+    }
+
+    setFileCache((prev) => ({
+      ...prev,
+      [filePath]: { code: "", loading: false, error: readErr || "文件无法读取" },
+    }));
   }, []);
 
   // 选中磁盘落盘文件时自动读取真实内容
   useEffect(() => {
-    if (current?.filePath && current.language !== "image" && (current.lazyFile || !current.code)) {
+    if (current?.filePath && !isDirectMediaLang(current.language) && (current.lazyFile || !current.code)) {
       if (!fileCache[current.filePath]) {
-        void loadDiskFile(current.filePath);
+        void loadDiskFile(current.filePath, false, current.textPath);
       }
     }
-  }, [current?.id, current?.filePath, current?.language, current?.lazyFile, current?.code, fileCache, loadDiskFile]);
+  }, [current?.id, current?.filePath, current?.textPath, current?.language, current?.lazyFile, current?.code, fileCache, loadDiskFile]);
 
   const currentKey = current?.id ?? "";
   const diskEntry = current?.filePath ? fileCache[current.filePath] : undefined;
+  const isDirectMedia = !!current && isDirectMediaLang(current.language);
+  const isSpecialDiskCard = !!(diskEntry?.binary || diskEntry?.isDirectory);
   const baseCode = current
-    ? current.language === "image"
+    ? isDirectMedia
       ? current.code
       : current.filePath && (current.lazyFile || !current.code)
       ? (diskEntry?.code ?? current.code)
@@ -322,7 +436,7 @@ function CanvasStageTab({
     : "";
   const effectiveCode = currentKey && editedCodeByKey[currentKey] !== undefined ? editedCodeByKey[currentKey]! : baseCode;
   const isDirty = !!current && currentKey in editedCodeByKey && editedCodeByKey[currentKey] !== baseCode;
-  const canVisual = !!current && canVisualPreview(current.language);
+  const canVisual = !!current && canVisualPreview(current.language) && !diskEntry?.fromExtractedText;
   const isImage = current?.language === "image";
 
   // 切换产物时：可视化文档默认「预览」，纯代码文件默认「高亮只读」
@@ -339,24 +453,12 @@ function CanvasStageTab({
   const openPathIntoCanvas = useCallback(
     (fp: string) => {
       if (!fp) return;
-      const lang = inferLanguageFromPath(fp);
-      const name = fp.split(/[\\/]/).slice(-2).join("/");
-      const item: CanvasArtifact = {
-        id: `local-${fp}`,
-        source: lang === "image" ? "image" : "checkpoint",
-        title: name,
-        language: lang,
-        code: lang === "image" ? fp : "",
-        filePath: fp,
-        imageSrc: lang === "image" ? `file://${encodeURI(fp).replace(/#/g, "%23")}` : undefined,
-        lazyFile: lang !== "image",
-        createdAt: Date.now(),
-      };
-      setScratchItems((prev) => [item, ...prev.filter((x) => x.filePath !== fp)]);
+      const item = createFileArtifact({ path: fp, id: `local-${fp}`, createdAt: Date.now() });
+      setScratchItems((prev) => [item, ...prev.filter((x) => x.filePath !== item.filePath)]);
       setSelectedId(item.id);
       setPickerOpen(false);
-      if (lang !== "image") {
-        void loadDiskFile(fp, true);
+      if (!isDirectMediaLang(item.language) && item.filePath) {
+        void loadDiskFile(item.filePath, true);
       }
     },
     [loadDiskFile],
@@ -425,11 +527,12 @@ function CanvasStageTab({
         title: "选择本地文件在画布打开",
         filters: [
           {
-            name: "文档 / 代码 / 图片",
+            name: "文档 / 代码 / 媒体",
             extensions: [
               "md", "markdown", "mdx", "html", "htm", "svg", "mmd", "mermaid",
-              "json", "csv", "txt", "ts", "tsx", "js", "jsx", "css", "py",
+              "json", "csv", "txt", "pdf", "ts", "tsx", "js", "jsx", "css", "py",
               "swift", "go", "rs", "sql", "yaml", "yml", "png", "jpg", "jpeg", "webp",
+              "mp4", "mov", "webm", "mp3", "wav", "m4a",
             ],
           },
           { name: "所有文件", extensions: ["*"] },
@@ -484,7 +587,7 @@ function CanvasStageTab({
   };
 
   const handleSaveShortcut = () => {
-    if (current?.filePath && isDirty) void handleSaveToDisk();
+    if (current?.filePath && isDirty && !diskEntry?.readOnly) void handleSaveToDisk();
     else void handleSaveAs();
   };
 
@@ -512,7 +615,7 @@ function CanvasStageTab({
     setAiPopOpen(false);
     const loc = current.filePath ? `（文件：${current.filePath}）` : `（${current.language.toUpperCase()} 产物）`;
     const snippet =
-      !isImage && effectiveCode.length <= 2400
+      !isDirectMedia && !isSpecialDiskCard && effectiveCode.length <= 2400
         ? `\n\n当前画布内容：\n\`\`\`${current.language}\n${effectiveCode}\n\`\`\``
         : "";
     await onSendToBot(`【画布迭代指令 · ${current.title}】${loc}\n请按以下要求继续优化：\n${note}${snippet}`);
@@ -551,6 +654,9 @@ function CanvasStageTab({
 
   const sourceBadge = (a: CanvasArtifact) => {
     if (a.language === "image") return { text: "图片", cls: "bg-violet-500/12 text-violet-600 dark:text-violet-400" };
+    if (a.language === "pdf") return { text: "PDF", cls: "bg-rose-500/12 text-rose-600 dark:text-rose-400" };
+    if (a.language === "video") return { text: "视频", cls: "bg-violet-500/12 text-violet-600 dark:text-violet-400" };
+    if (a.language === "audio") return { text: "音频", cls: "bg-sky-500/12 text-sky-600 dark:text-sky-400" };
     if (a.source === "document") return { text: "文档", cls: "bg-sky-500/12 text-sky-600 dark:text-sky-400" };
     if (a.source === "checkpoint") return { text: "文件", cls: "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400" };
     if (a.source === "scratch") return { text: "草稿", cls: "bg-amber-500/12 text-amber-600 dark:text-amber-400" };
@@ -848,7 +954,7 @@ function CanvasStageTab({
 
         {/* 右侧：仅保留最高频 3 个控件（视图切换 / 宽屏专注 / 保存或更多） */}
         <div className="flex shrink-0 items-center gap-1">
-          {canVisual && !isImage ? (
+          {canVisual && !isDirectMedia && !isSpecialDiskCard ? (
             <div className="inline-flex shrink-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[10.5px]">
               <button
                 type="button"
@@ -881,7 +987,7 @@ function CanvasStageTab({
                 <Code2 className="h-3 w-3" /> 源码
               </button>
             </div>
-          ) : !isImage ? (
+          ) : !isDirectMedia && !isSpecialDiskCard ? (
             <div className="inline-flex shrink-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[10.5px]">
               <button
                 type="button"
@@ -920,7 +1026,7 @@ function CanvasStageTab({
               >
                 <CornerUpLeft className="h-3.5 w-3.5" />
               </button>
-              {current.filePath && !isImage && (
+              {current.filePath && !isDirectMedia && !diskEntry?.readOnly ? (
                 <button
                   type="button"
                   disabled={saving}
@@ -930,7 +1036,16 @@ function CanvasStageTab({
                 >
                   <Save className="h-3 w-3" /> {saving ? "保存中" : "保存"}
                 </button>
-              )}
+              ) : !isDirectMedia ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSaveAs()}
+                  title="当前为只读副本，另存为新文件（⌘S）"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--accent)] px-2 py-1 text-[10.5px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                >
+                  <Download className="h-3 w-3" /> 另存为
+                </button>
+              ) : null}
             </>
           )}
 
@@ -965,7 +1080,7 @@ function CanvasStageTab({
             </button>
             {moreOpen && (
               <div className="craft-float anim-enter absolute right-0 top-9 z-40 w-44 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-popover)] p-1 text-xs shadow-xl">
-                {!isImage && (
+                {!isDirectMedia && !isSpecialDiskCard && (
                   <button
                     type="button"
                     onClick={() => {
@@ -978,7 +1093,7 @@ function CanvasStageTab({
                     <span>复制源码</span>
                   </button>
                 )}
-                {!isImage && (
+                {!isDirectMedia && !isSpecialDiskCard && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1005,12 +1120,12 @@ function CanvasStageTab({
                 {current.filePath && (
                   <>
                     <div className="my-1 border-t border-[var(--border-subtle)]" />
-                    {!isImage && (
+                    {!isDirectMedia && (
                       <button
                         type="button"
                         onClick={() => {
                           setMoreOpen(false);
-                          void loadDiskFile(current.filePath!, true);
+                          void loadDiskFile(current.filePath!, true, current.textPath);
                         }}
                         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-elevated)]"
                       >
@@ -1022,11 +1137,22 @@ function CanvasStageTab({
                       type="button"
                       onClick={() => {
                         setMoreOpen(false);
-                        void getBridge()?.system.reveal(current.filePath!);
+                        void getBridge()?.system.openPath(current.filePath!);
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-elevated)]"
                     >
                       <ExternalLink className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                      <span>在默认应用中打开</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        void getBridge()?.system.reveal(current.filePath!);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-elevated)]"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
                       <span>在 Finder 中显示</span>
                     </button>
                   </>
@@ -1037,11 +1163,70 @@ function CanvasStageTab({
         </div>
       </div>
 
+      {/* 只读提取正文 / 截断预览提示条 */}
+      {!diskEntry?.loading && !diskEntry?.error && !isSpecialDiskCard && (diskEntry?.fromExtractedText || diskEntry?.truncated) && current.filePath && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-amber-500/[0.08] px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+          <span className="truncate">
+            {diskEntry.fromExtractedText
+              ? "当前展示该文档的提取正文预览（只读）"
+              : `文件较大（${formatFileSize(diskEntry.size)}），当前展示前 512 KB 预览（只读）`}
+          </span>
+          <button
+            type="button"
+            onClick={() => void getBridge()?.system.openPath(current.filePath!)}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-amber-500/30 bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          >
+            <ExternalLink className="h-3 w-3" /> 外部应用查看原文件
+          </button>
+        </div>
+      )}
+
       {/* 主体沉浸预览 / 实时分屏编辑区 */}
       {diskEntry?.loading ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
           <Loader2 className="h-5 w-5 animate-spin text-[var(--accent)]" />
           <span>正在读取磁盘文件…</span>
+        </div>
+      ) : isSpecialDiskCard ? (
+        <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-xs text-[var(--fg-muted)]">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
+            {diskEntry?.isDirectory ? <FolderOpen className="h-6 w-6" /> : <FileText className="h-6 w-6" />}
+          </div>
+          <p className="mt-3 max-w-sm truncate text-sm font-semibold text-[var(--fg-primary)]" title={current.filePath || current.title}>
+            {current.title}
+          </p>
+          <p className="mt-1 max-w-xs text-[11.5px] leading-relaxed text-[var(--fg-muted)]">
+            {diskEntry?.isDirectory
+              ? "这是一个本地文件夹，暂不支持直接在画布渲染目录内容。"
+              : `此文件为二进制格式（${(current.language || "FILE").toUpperCase()}${
+                  formatFileSize(diskEntry?.size ?? current.size) ? ` · ${formatFileSize(diskEntry?.size ?? current.size)}` : ""
+                }），暂不支持在画布直接编辑预览。`}
+          </p>
+          {current.filePath && (
+            <p className="mt-2 max-w-sm break-all rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[10.5px] text-[var(--fg-secondary)]">
+              {current.filePath}
+            </p>
+          )}
+          {current.filePath && (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => void getBridge()?.system.openPath(current.filePath!)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {diskEntry?.isDirectory ? "在 Finder 中打开文件夹" : "使用系统默认应用打开"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void getBridge()?.system.reveal(current.filePath!)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                在 Finder 中定位
+              </button>
+            </div>
+          )}
         </div>
       ) : diskEntry?.error ? (
         <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-xs text-[var(--fg-muted)]">
@@ -1049,13 +1234,29 @@ function CanvasStageTab({
           <p className="mt-2 font-medium text-[var(--fg-primary)]">文件读取失败</p>
           <p className="mt-1 max-w-xs break-all font-mono text-[11px]">{diskEntry.error}</p>
           {current.filePath && (
-            <button
-              type="button"
-              onClick={() => void loadDiskFile(current.filePath!, true)}
-              className="mt-3 cursor-pointer rounded-lg border border-[var(--border-strong)] px-3 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
-            >
-              重试读取
-            </button>
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadDiskFile(current.filePath!, true, current.textPath)}
+                className="cursor-pointer rounded-lg border border-[var(--border-strong)] px-3 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
+              >
+                重试读取
+              </button>
+              <button
+                type="button"
+                onClick={() => void getBridge()?.system.openPath(current.filePath!)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <ExternalLink className="h-3 w-3" /> 外部打开
+              </button>
+              <button
+                type="button"
+                onClick={() => void getBridge()?.system.reveal(current.filePath!)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] text-[var(--fg-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <FolderOpen className="h-3 w-3" /> Finder 定位
+              </button>
+            </div>
           )}
         </div>
       ) : (() => {
@@ -1073,11 +1274,11 @@ function CanvasStageTab({
         }
         return (
           <ArtifactPreview
-            artifact={{ ...current, code: effectiveCode }}
+            artifact={{ ...current, language: diskEntry?.fromExtractedText ? "text" : current.language, code: effectiveCode }}
             mode={canVisual ? viewMode : "source"}
             imageSrc={current.imageSrc}
             filePath={current.filePath}
-            editable={canVisual ? !isImage : codeEditable}
+            editable={canVisual ? !isDirectMedia : codeEditable}
             onChangeCode={(next) => setEditedCodeByKey((prev) => ({ ...prev, [currentKey]: next }))}
             onSaveShortcut={handleSaveShortcut}
             onSendErrorsToBot={(logs) => void handleSendCanvasErrors(logs)}
@@ -1196,6 +1397,47 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
   const [diffCommentId, setDiffCommentId] = useState<string | null>(null);
   const [diffCommentText, setDiffCommentText] = useState("");
   const [resizing, setResizing] = useState(false);
+  const [pluginPanelCount, setPluginPanelCount] = useState(0);
+  const tabBtnRefs = useRef<Partial<Record<StageTab, HTMLButtonElement | null>>>({});
+
+  // 实时同步可用插件舞台面板数量，便于顶部「插件」标签展示角标
+  useEffect(() => {
+    const api = getBridge();
+    if (!api?.plugins?.snapshot) return;
+    const syncCount = () => {
+      void api.plugins
+        .snapshot()
+        .then((snap: any) => {
+          let n = 0;
+          for (const p of snap?.installed ?? []) {
+            if (!p.enabled) continue;
+            const list =
+              Array.isArray(p.registeredPanels) && p.registeredPanels.length > 0
+                ? p.registeredPanels
+                : p.manifest?.contributes?.panels ?? [];
+            n += list.filter((pan: any) => pan?.slot === "stage").length;
+          }
+          setPluginPanelCount(n);
+        })
+        .catch(() => {});
+    };
+    syncCount();
+    const off = api.onAppChanged?.((what) => {
+      if (what === "plugins") syncCount();
+    });
+    return () => {
+      off?.();
+    };
+  }, []);
+
+  // 切换标签时平滑滚动确保激活标签完全可见，避免被右侧按钮遮挡裁剪
+  useEffect(() => {
+    if (!stageOpen && !standalone) return;
+    const btn = tabBtnRefs.current[stageTab];
+    if (btn && typeof btn.scrollIntoView === "function") {
+      btn.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+    }
+  }, [stageTab, stageOpen, standalone]);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -1250,19 +1492,9 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
 
   const openFileInCanvas = useCallback(
     (filePath: string) => {
-      const lang = inferLanguageFromPath(filePath);
-      const name = filePath.split(/[\\/]/).slice(-2).join("/");
-      setActiveArtifact({
-        id: `file-${filePath}`,
-        title: name,
-        language: lang,
-        code: lang === "image" ? filePath : "",
-        filePath,
-        imageSrc: lang === "image" ? `file://${encodeURI(filePath).replace(/#/g, "%23")}` : undefined,
-        source: lang === "image" ? "image" : "checkpoint",
-      });
+      useAppStore.getState().openFileInCanvas({ path: filePath });
     },
-    [setActiveArtifact],
+    [],
   );
 
   const jumpToChatMessage = useCallback((msgIdx: number) => {
@@ -1306,27 +1538,32 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
         }`}
       />
       )}
-      {/* 舞台顶部标签栏（强制单行不折行） */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-2.5 titlebar-drag">
-        <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto titlebar-no-drag">
+      {/* 舞台顶部标签栏（紧凑单行 + 隐藏丑陋滚动条 + 激活态自动滚动居中防遮挡） */}
+      <div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-2 titlebar-drag">
+        <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto py-0.5 titlebar-no-drag">
           {TABS.map(({ id, label, tooltip, Icon }) => {
             const active = stageTab === id;
             const badgeCount =
               id === "diffs"
                 ? activeCps.length
                 : id === "artifact"
-                ? sessionArtifacts.length
-                : 0;
+                  ? sessionArtifacts.length
+                  : id === "plugins"
+                    ? pluginPanelCount
+                    : 0;
             const showLiveDot = id === "browser" && !!browserState?.open;
             return (
               <button
                 key={id}
+                ref={(el) => {
+                  tabBtnRefs.current[id] = el;
+                }}
                 type="button"
                 title={tooltip}
                 onClick={() => openStage(id)}
-                className={`relative inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all ${
+                className={`relative inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11.5px] font-medium transition-all ${
                   active
-                    ? "bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_2px_10px_-2px_rgba(0,0,0,0.22)] ring-1 ring-[var(--border-strong)]"
+                    ? "bg-[var(--bg-elevated)] text-[var(--fg-primary)] shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_2px_8px_-2px_rgba(0,0,0,0.2)] ring-1 ring-[var(--border-strong)]"
                     : "text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)]/65 hover:text-[var(--fg-primary)]"
                 }`}
               >
@@ -1334,7 +1571,7 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
                 <span>{label}</span>
                 {badgeCount > 0 && (
                   <span
-                    className={`rounded-full px-1.5 py-0.25 font-mono text-[10px] leading-none tabular-nums ${
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums ${
                       active
                         ? id === "diffs"
                           ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
@@ -1352,7 +1589,7 @@ export function LiveStage({ standalone = false }: { standalone?: boolean } = {})
             );
           })}
         </div>
-        <div className="flex shrink-0 items-center gap-0.5 titlebar-no-drag">
+        <div className="flex shrink-0 items-center gap-0.5 border-l border-[var(--border-subtle)] pl-1 titlebar-no-drag">
           {!standalone && stageTab !== "browser" && stageTab !== "terminal" && (
             <button
               type="button"

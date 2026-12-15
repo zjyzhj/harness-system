@@ -29,6 +29,7 @@ interface CdpUiStatus {
 }
 
 export function BrowserStageTab() {
+  const space = useAppStore((s) => s.space);
   const activeBotId = useAppStore((s) => s.activeBotId);
   const browserState = useAppStore((s) => s.browserState);
   const sendMessage = useAppStore((s) => s.sendMessage);
@@ -38,9 +39,15 @@ export function BrowserStageTab() {
   const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
   const editingBotId = useAppStore((s) => s.editingBotId);
   const [domModalOpen, setDomModalOpen] = useState(false);
+  const isDetachedWindow =
+    typeof window !== "undefined" && Boolean(new URLSearchParams(window.location.search).get("detached"));
+  const isChatVisible = space === "chat" || isDetachedWindow;
 
   useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (typeof document === "undefined" || !isChatVisible) {
+      setDomModalOpen(false);
+      return;
+    }
     const probe = () => {
       setDomModalOpen(Boolean(document.querySelector('[role="dialog"], [data-occludes-webview="true"], .fixed.inset-0.z-50')));
     };
@@ -48,9 +55,9 @@ export function BrowserStageTab() {
     const obs = new MutationObserver(probe);
     obs.observe(document.body, { childList: true, subtree: true });
     return () => obs.disconnect();
-  }, []);
+  }, [isChatVisible]);
 
-  const modalOccluding = cmdOpen || shortcutsOpen || !!editingBotId || domModalOpen;
+  const modalOccluding = !isChatVisible || cmdOpen || shortcutsOpen || !!editingBotId || domModalOpen;
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [urlInput, setUrlInput] = useState(browserState?.url || "https://");
   const [tabs, setTabs] = useState<Array<{ id: string; title?: string; url?: string; active?: boolean }>>([]);
@@ -78,7 +85,7 @@ export function BrowserStageTab() {
 
   useEffect(() => {
     const api = getBridge();
-    if (!api || !activeBotId || !isBrowserActive) return;
+    if (!api || !activeBotId || !isBrowserActive || !isChatVisible) return;
     let alive = true;
     const poll = async () => {
       try {
@@ -101,7 +108,7 @@ export function BrowserStageTab() {
     void poll();
     const timer = setInterval(() => void poll(), 4000);
     return () => { alive = false; clearInterval(timer); };
-  }, [activeBotId, isBrowserActive, browserState?.url, isCdpConnected]);
+  }, [activeBotId, isBrowserActive, isChatVisible, browserState?.url, isCdpConnected]);
 
   const sendBrowserErrorsToBot = async () => {
     const api = getBridge();

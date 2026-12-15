@@ -38,10 +38,37 @@ function descText(d: ToolDescription): string {
   return typeof d === "function" ? d() : d;
 }
 
+export interface DynamicNativeToolSpec {
+  /** 内部工具全名，如 mcp:github/create_issue */
+  toolName: string;
+  /** 暴露给模型的原生函数名（仅 [a-zA-Z0-9_-]，<= 64 字符） */
+  fnName?: string;
+  description: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+/** 把 mcp:<serverId>/<toolName> 映射为合法的 OpenAI 原生函数名（[a-zA-Z0-9_-]，<=64 字符） */
+export function toDynamicMcpFnName(serverId: string, toolName: string): string {
+  const clean = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+/g, "_").replace(/^_|_$/g, "");
+  const sPart = clean(serverId) || "srv";
+  const tPart = clean(toolName) || "tool";
+  const raw = `mcp__${sPart}__${tPart}`;
+  if (raw.length <= 64) return raw;
+  // 截断时保留短哈希避免长名冲突
+  let h = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const suffix = (h >>> 0).toString(36).slice(0, 6);
+  return `${raw.slice(0, 57)}_${suffix}`;
+}
+
 export class ToolRegistry {
   private exact = new Map<string, Entry>();
   private prefixes: { prefix: string; entry: Entry }[] = [];
   private nativeToTool = new Map<string, string>();
+  private dynamicNativeToTool = new Map<string, string>();
 
   /** 精确名称，如 web.search */
   register(name: string, description: ToolDescription, handle: ToolHandler, meta?: CoreToolMeta): this {
@@ -95,9 +122,9 @@ export class ToolRegistry {
     return CORE_TOOL_META[name]?.readOnly === true;
   }
 
-  /** 原生函数名（如 fs_read）反查内部工具名（如 fs.read） */
+  /** 原生函数名（如 fs_read 或动态升格的 mcp__github__create_issue）反查内部工具名 */
   resolveNativeName(fnName: string): string | null {
-    return this.nativeToTool.get(fnName) ?? null;
+    return this.nativeToTool.get(fnName) ?? this.dynamicNativeToTool.get(fnName) ?? null;
   }
 
   /** 是否已作为一级原生 JSON Schema 函数暴露给模型 */
@@ -108,10 +135,15 @@ export class ToolRegistry {
 
   /**
    * 导出给 OpenAI-compat 端点的原生 tools 列表：
-   * - 索引 0 始终为通用兜底函数 call_tool（承接技能/MCP/动态低频工具，兼容旧协议）
+   * - 索引 0 始终为通用兜底函数 call_tool（承接技能/未升格 MCP/动态低频工具，兼容旧协议）
    * - 其后追加所有声明了 schema 的高频核心工具（强类型参数约束）
+   * - 可选追加本轮按需动态升格的 MCP 原生强类型工具（extraDynamicTools），让模型直接精准调用 MCP 参数
    */
-  nativeTools(fallbackCallTool: WireToolDescription, allowTool?: (name: string) => boolean): WireToolDescription[] {
+  nativeTools(
+    fallbackCallTool: WireToolDescription,
+    allowTool?: (name: string) => boolean,
+    extraDynamicTools?: DynamicNativeToolSpec[],
+  ): WireToolDescription[] {
     const out: WireToolDescription[] = [fallbackCallTool];
     const seen = new Set<string>([fallbackCallTool.name]);
     for (const [name, e] of this.exact) {
@@ -125,6 +157,25 @@ export class ToolRegistry {
         description: descText(e.description).slice(0, 260),
         inputSchema: e.meta.schema,
       });
+    }
+    if (extraDynamicTools?.length) {
+      for (const dyn of extraDynamicTools) {
+        if (!dyn.toolName) continue;
+        if (allowTool && !allowTool(dyn.toolName)) continue;
+        const fnName = dyn.fnName || dyn.toolName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+        if (!fnName || seen.has(fnName)) continue;
+        seen.add(fnName);
+        this.dynamicNativeToTool.set(fnName, dyn.toolName);
+        const schema =
+          dyn.inputSchema && typeof dyn.inputSchema === "object" && Object.keys(dyn.inputSchema).length > 0
+            ? dyn.inputSchema
+            : { type: "object", properties: {} };
+        out.push({
+          name: fnName,
+          description: (dyn.description || dyn.toolName).slice(0, 260),
+          inputSchema: schema,
+        });
+      }
     }
     return out;
   }

@@ -13,6 +13,7 @@ export type DelegationAbortReason = "user" | "idle_timeout" | "max_timeout" | nu
 export interface ActiveDelegation {
   runId: string;
   parentSessionId: string;
+  childSessionId?: string;
   fromBotId: string;
   toBotId: string;
   toBotName: string;
@@ -21,6 +22,10 @@ export interface ActiveDelegation {
   lastActivityAt: number;
   idleTimeoutMs: number;
   maxTimeoutMs: number;
+  currentTool?: string;
+  currentToolSummary?: string;
+  lastActivityPreview?: string;
+  stepCount: number;
   controller: AbortController;
   cleanupTimers: () => void;
 }
@@ -28,6 +33,7 @@ export interface ActiveDelegation {
 export interface DelegationSnapshot {
   runId: string;
   parentSessionId: string;
+  childSessionId?: string;
   fromBotId: string;
   toBotId: string;
   toBotName: string;
@@ -36,13 +42,24 @@ export interface DelegationSnapshot {
   lastActivityAt: number;
   idleTimeoutMs: number;
   maxTimeoutMs: number;
+  currentTool?: string;
+  currentToolSummary?: string;
+  lastActivityPreview?: string;
+  stepCount: number;
+}
+
+export interface DelegationActivityUpdate {
+  currentTool?: string | null;
+  currentToolSummary?: string | null;
+  preview?: string;
+  stepDelta?: number;
 }
 
 export interface DelegationRegistration {
   signal: AbortSignal;
   controller: AbortController;
-  /** 每次收到子 Bot 文本/思考/工具块时调用，重置空闲失活计时器 */
-  touch: () => void;
+  /** 每次收到子 Bot 文本/思考/工具块时调用，重置空闲失活计时器并刷新实时活动摘要 */
+  touch: (activity?: DelegationActivityUpdate) => void;
   /** 查询当前中止原因：人工取消 / 连续无进展超时 / 总时长达上限 */
   abortReason: () => DelegationAbortReason;
   cleanup: () => void;
@@ -52,6 +69,13 @@ export const DEFAULT_DELEGATION_IDLE_MS = 180_000;
 export const DEFAULT_DELEGATION_MAX_MS = 60 * 60_000;
 export const DEFAULT_DELEGATION_HARD_CAP_MS = 6 * 60 * 60_000;
 
+/** 识别用户发送的纯进度/状态查询（无需苦等子 Bot 完工，秒回实时状态快照） */
+export function isProgressQueryText(raw: string): boolean {
+  const clean = String(raw || "").trim();
+  if (!clean || clean.length > 28) return false;
+  return /^(?:看下|看看|查下|查一下|查看|汇报|问下|问一下|报告|说下|说一下|同步下|同步一下)?(?:一下)?(?:当前|现在|目前|最新|实时)?(?:进度|进展|状态|情况|怎么样了|咋样了|到哪了|做到哪了|干到哪了|跑得怎么样|在干嘛|干嘛呢|在做什么|卡住了吗|卡死了吗|还活着吗|工作了吗|有没有在工作|有没有工作|好了吗|还要多久)[？?！!。.,，\s]*$/.test(clean);
+}
+
 export class DelegationIsolationHub {
   private active = new Map<string, ActiveDelegation>();
 
@@ -59,6 +83,7 @@ export class DelegationIsolationHub {
   register(params: {
     runId: string;
     parentSessionId?: string;
+    childSessionId?: string;
     fromBotId: string;
     toBotId: string;
     toBotName: string;
@@ -161,6 +186,7 @@ export class DelegationIsolationHub {
     const entry: ActiveDelegation = {
       runId: params.runId,
       parentSessionId: params.parentSessionId || "",
+      childSessionId: params.childSessionId || undefined,
       fromBotId: params.fromBotId,
       toBotId: params.toBotId,
       toBotName: params.toBotName,
@@ -169,6 +195,7 @@ export class DelegationIsolationHub {
       lastActivityAt: now,
       idleTimeoutMs: idleMs,
       maxTimeoutMs: maxMs,
+      stepCount: 0,
       controller,
       cleanupTimers: clearTimers,
     };
@@ -178,11 +205,25 @@ export class DelegationIsolationHub {
 
     const signal = AbortSignal.any([controller.signal, timeoutController.signal]);
 
-    const touch = () => {
+    const touch = (activity?: DelegationActivityUpdate) => {
       if (cleaned || signal.aborted) return;
       const t = Date.now();
       lastRealTouchAt = t;
       entry.lastActivityAt = t;
+      if (activity) {
+        if (activity.currentTool !== undefined) {
+          entry.currentTool = activity.currentTool || undefined;
+        }
+        if (activity.currentToolSummary !== undefined) {
+          entry.currentToolSummary = activity.currentToolSummary || undefined;
+        }
+        if (activity.preview && activity.preview.trim()) {
+          entry.lastActivityPreview = activity.preview.trim().slice(0, 160);
+        }
+        if (typeof activity.stepDelta === "number" && activity.stepDelta > 0) {
+          entry.stepCount += activity.stepDelta;
+        }
+      }
       scheduleIdle();
     };
 
@@ -209,6 +250,7 @@ export class DelegationIsolationHub {
       out.push({
         runId: d.runId,
         parentSessionId: d.parentSessionId,
+        childSessionId: d.childSessionId,
         fromBotId: d.fromBotId,
         toBotId: d.toBotId,
         toBotName: d.toBotName,
@@ -217,6 +259,10 @@ export class DelegationIsolationHub {
         lastActivityAt: d.lastActivityAt,
         idleTimeoutMs: d.idleTimeoutMs,
         maxTimeoutMs: d.maxTimeoutMs,
+        currentTool: d.currentTool,
+        currentToolSummary: d.currentToolSummary,
+        lastActivityPreview: d.lastActivityPreview,
+        stepCount: d.stepCount,
       });
     }
     return out.sort((a, b) => a.startedAt - b.startedAt);

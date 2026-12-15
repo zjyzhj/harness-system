@@ -124,7 +124,11 @@ function formatRelative(ts: number): string {
 }
 
 export function IssueBoardView() {
+  const space = useAppStore((s) => s.space);
   const issues = useAppStore((s) => s.issues);
+  const isDetachedBoard =
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("detached") === "board";
+  const isBoardActive = space === "board" || isDetachedBoard;
   const liveIssueRuns = useAppStore((s) => s.liveIssueRuns);
   const consents = useAppStore((s) => s.consents);
   const bots = useAppStore((s) => s.bots);
@@ -173,13 +177,14 @@ export function IssueBoardView() {
     void refreshIssues();
   }, [refreshIssues]);
 
-  // 存在真实在跑的任务时每秒刷新耗时计时器
+  // 存在真实在跑的任务且看板可见时每秒刷新耗时计时器（隐藏保活期间暂停避免后台空转）
   const hasLiveRuns = Object.keys(liveIssueRuns).length > 0;
   useEffect(() => {
-    if (!hasLiveRuns) return;
+    if (!hasLiveRuns || !isBoardActive) return;
+    setNowTick(Date.now());
     const t = setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [hasLiveRuns]);
+  }, [hasLiveRuns, isBoardActive]);
 
   const flash = (msg: string, tone: "info" | "success" | "warn" | "error" = "info") => {
     pushToast({ title: msg, tone });

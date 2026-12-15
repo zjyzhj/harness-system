@@ -30,10 +30,13 @@ export type EngineeringStrategyKind =
   | "mature_cli_parallel"
   | "department_dag";
 
+export type CircuitFailureKind = "quota_exhausted" | "auth_failed" | "rate_limited" | "error";
+
 export interface HealthCircuitEntry {
   id: string;
   consecutiveFailures: number;
   trippedUntil: number;
+  failureKind?: CircuitFailureKind;
   lastError?: string;
   lastFailedAt?: number;
   lastSucceededAt?: number;
@@ -73,10 +76,15 @@ export interface SmartRouterStatusSnapshot {
   preferMatureCliForCoding: boolean;
   enableSmartTierRouting: boolean;
   maxParallelSubagents: number;
+  tierPins?: {
+    fastProviderId?: string;
+    codingProviderId?: string;
+    oracleProviderId?: string;
+  };
   tiers: {
-    fast: { providerId: string; name: string; model?: string; reason: string } | null;
-    coding: { providerId: string; name: string; model?: string; reason: string } | null;
-    oracle: { providerId: string; name: string; model?: string; reason: string } | null;
+    fast: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
+    coding: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
+    oracle: { providerId: string; name: string; model?: string; reason: string; pinned?: boolean } | null;
   };
   readyClis: Array<{
     id: string;
@@ -113,8 +121,26 @@ const CLI_INTRINSIC_SCORE: Record<string, number> = {
   copilot: 76,
 };
 
+const QUOTA_EXHAUSTED_RE =
+  /insufficient.?quota|quota.?exceeded|spend.?limit|usage.?limit|credit.?balance|billing|payment.?required|\b402\b|余额不足|额度不足|额度耗尽|额度已用完|额度上限|欠费|out of credits|plan limit|monthly limit|daily limit/i;
+
+const AUTH_FAILED_RE =
+  /not logged in|未登录|login required|unauthorized|\b401\b|\b403\b|invalid.?api.?key|authentication.?failed|token.?expired|鉴权失败|未认证|未找到可用模型凭据/i;
+
+const RATE_LIMIT_RE =
+  /\b429\b|rate.?limit|too many requests|overloaded|502|503|504|529|限流|请求过于频繁/i;
+
 const HARD_CIRCUIT_ERROR_RE =
-  /429|quota|Spend Limit|usage limit|额度|rate.?limit|overloaded|not logged in|未登录|login required|unauthorized|401|403|invalid api key|502|503|504|529|ETIMEDOUT|ECONNRESET|ENOENT|未安装/i;
+  /429|quota|Spend Limit|usage limit|credit.?balance|billing|402|余额不足|额度|rate.?limit|overloaded|not logged in|未登录|login required|unauthorized|401|403|invalid api key|502|503|504|529|ETIMEDOUT|ECONNRESET|ENOENT|未安装|未找到可用模型凭据/i;
+
+/** 识别故障类型：区分「硬额度耗尽/鉴权失效（长冷却，避免反复撞墙）」与「临时限流/波动（短冷却）」 */
+export function classifyCircuitFailure(errText?: string): CircuitFailureKind {
+  const s = errText ?? "";
+  if (QUOTA_EXHAUSTED_RE.test(s)) return "quota_exhausted";
+  if (AUTH_FAILED_RE.test(s)) return "auth_failed";
+  if (RATE_LIMIT_RE.test(s)) return "rate_limited";
+  return "error";
+}
 
 export function isFailoverEligibleCliError(errText: string): boolean {
   if (!errText) return false;
@@ -183,12 +209,29 @@ export class SmartRouter {
   private cliCircuits = new Map<string, HealthCircuitEntry>();
   private providerCircuits = new Map<string, HealthCircuitEntry>();
   private readonly cooldownMs: number;
+  private readonly quotaCooldownMs: number;
 
-  constructor(opts?: { cooldownMs?: number }) {
+  constructor(opts?: { cooldownMs?: number; quotaCooldownMs?: number }) {
     this.cooldownMs = Math.max(15_000, opts?.cooldownMs ?? 5 * 60_000);
+    // 显式传入 cooldownMs 时兼容单测预期；生产默认下，硬额度耗尽/未登录冷却 30 分钟，避免每轮空转撞墙
+    this.quotaCooldownMs = Math.max(
+      this.cooldownMs,
+      opts?.quotaCooldownMs ?? (opts?.cooldownMs !== undefined ? opts.cooldownMs : 30 * 60_000),
+    );
   }
 
-  /** 记录某款 Coding CLI 的一次真实执行健康度（限流/未登录立即熔断冷却，连续 2 次异常也自动冷却） */
+  private resolveCooldownForError(errText?: string): { kind: CircuitFailureKind; ms: number; tripImmediate: boolean } {
+    const kind = classifyCircuitFailure(errText);
+    if (kind === "quota_exhausted" || kind === "auth_failed") {
+      return { kind, ms: this.quotaCooldownMs, tripImmediate: true };
+    }
+    if (kind === "rate_limited" || HARD_CIRCUIT_ERROR_RE.test(errText ?? "")) {
+      return { kind, ms: this.cooldownMs, tripImmediate: true };
+    }
+    return { kind, ms: this.cooldownMs, tripImmediate: false };
+  }
+
+  /** 记录某款 Coding CLI 的一次真实执行健康度（额度耗尽/未登录长冷却，临时限流短冷却，连续 2 次异常自动冷却） */
   recordCliOutcome(cliId: CodingAgentId, ok: boolean, errorText?: string, now = Date.now()): void {
     const key = cliId.trim().toLowerCase();
     if (!key) return;
@@ -203,20 +246,23 @@ export class SmartRouter {
     if (ok) {
       cur.consecutiveFailures = 0;
       cur.trippedUntil = 0;
+      delete cur.failureKind;
       cur.lastSucceededAt = now;
       cur.totalSuccesses += 1;
     } else {
+      const { kind, ms, tripImmediate } = this.resolveCooldownForError(errorText);
       cur.consecutiveFailures += 1;
       cur.lastFailedAt = now;
+      cur.failureKind = kind;
       cur.lastError = (errorText ?? "执行失败").slice(0, 240);
-      if (HARD_CIRCUIT_ERROR_RE.test(errorText ?? "") || cur.consecutiveFailures >= 2) {
-        cur.trippedUntil = now + this.cooldownMs;
+      if (tripImmediate || cur.consecutiveFailures >= 2) {
+        cur.trippedUntil = now + ms;
       }
     }
     this.cliCircuits.set(key, cur);
   }
 
-  /** 记录某个模型供应商（Provider）的一次调用健康度 */
+  /** 记录某个模型供应商（Provider）的一次调用健康度（区分额度耗尽/鉴权失败与临时限流） */
   recordProviderOutcome(providerId: string, ok: boolean, errorText?: string, now = Date.now()): void {
     const key = providerId.trim();
     if (!key) return;
@@ -231,14 +277,17 @@ export class SmartRouter {
     if (ok) {
       cur.consecutiveFailures = 0;
       cur.trippedUntil = 0;
+      delete cur.failureKind;
       cur.lastSucceededAt = now;
       cur.totalSuccesses += 1;
     } else {
+      const { kind, ms, tripImmediate } = this.resolveCooldownForError(errorText);
       cur.consecutiveFailures += 1;
       cur.lastFailedAt = now;
+      cur.failureKind = kind;
       cur.lastError = (errorText ?? "调用失败").slice(0, 240);
-      if (HARD_CIRCUIT_ERROR_RE.test(errorText ?? "") || cur.consecutiveFailures >= 2) {
-        cur.trippedUntil = now + this.cooldownMs;
+      if (tripImmediate || cur.consecutiveFailures >= 2) {
+        cur.trippedUntil = now + ms;
       }
     }
     this.providerCircuits.set(key, cur);
@@ -256,6 +305,30 @@ export class SmartRouter {
     return entry.trippedUntil <= now;
   }
 
+  /** 查询 CLI 当前熔断摘要（用于跳过耗尽引擎并向模型/用户给出精准说明） */
+  getCliCircuit(cliId: CodingAgentId, now = Date.now()): { healthy: boolean; failureKind?: CircuitFailureKind; cooldownSecLeft: number; lastError?: string } {
+    const entry = this.cliCircuits.get(cliId.trim().toLowerCase());
+    if (!entry || entry.trippedUntil <= now) return { healthy: true, cooldownSecLeft: 0 };
+    return {
+      healthy: false,
+      ...(entry.failureKind ? { failureKind: entry.failureKind } : {}),
+      cooldownSecLeft: Math.max(0, Math.ceil((entry.trippedUntil - now) / 1000)),
+      ...(entry.lastError ? { lastError: entry.lastError } : {}),
+    };
+  }
+
+  /** 查询 Provider 当前熔断摘要 */
+  getProviderCircuit(providerId: string, now = Date.now()): { healthy: boolean; failureKind?: CircuitFailureKind; cooldownSecLeft: number; lastError?: string } {
+    const entry = this.providerCircuits.get(providerId.trim());
+    if (!entry || entry.trippedUntil <= now) return { healthy: true, cooldownSecLeft: 0 };
+    return {
+      healthy: false,
+      ...(entry.failureKind ? { failureKind: entry.failureKind } : {}),
+      cooldownSecLeft: Math.max(0, Math.ceil((entry.trippedUntil - now) / 1000)),
+      ...(entry.lastError ? { lastError: entry.lastError } : {}),
+    };
+  }
+
   resetHealth(): void {
     this.cliCircuits.clear();
     this.providerCircuits.clear();
@@ -267,11 +340,12 @@ export class SmartRouter {
     candidates: T[],
     opts?: {
       preferredId?: string;
+      pinnedTierProviderId?: string;
       airGapMode?: boolean;
       enableSmartTierRouting?: boolean;
       now?: number;
     },
-  ): { provider: T | null; reason: string } {
+  ): { provider: T | null; reason: string; pinned?: boolean } {
     const now = opts?.now ?? Date.now();
     const airGap = !!opts?.airGapMode;
     const smartEnabled = opts?.enableSmartTierRouting !== false;
@@ -286,6 +360,18 @@ export class SmartRouter {
     const healthyPool = pool.filter((p) => this.isProviderHealthy(p.id, now));
     const activePool = healthyPool.length > 0 ? healthyPool : pool;
 
+    // 用户在设置台手动指定了该认知层的专属供应商时，优先遵循用户显式指定（若该供应商在当前离线/健康池内可用）
+    if (opts?.pinnedTierProviderId) {
+      const pinned = activePool.find((p) => p.id === opts.pinnedTierProviderId);
+      if (pinned) {
+        return {
+          provider: pinned,
+          reason: `用户指定专属路由：${pinned.name}${pinned.model ? ` (${pinned.model})` : ""}`,
+          pinned: true,
+        };
+      }
+    }
+
     if (!smartEnabled || tier === "chat") {
       const pref = opts?.preferredId ? activePool.find((p) => p.id === opts.preferredId) : undefined;
       if (pref) return { provider: pref, reason: "绑定主力模型" };
@@ -293,15 +379,26 @@ export class SmartRouter {
       return { provider: def, reason: "默认主力模型" };
     }
 
-    // 若调用方指定了 preferredId 且在 coding 层本身得分已属第一梯队（>= 88），优先尊重岗位显式绑定
+    // 计费源隔离保护：若当前岗位或全局默认选中的是「CLI 订阅额度」（kind === "cli"），且用户未手动在 tierPins 锁定付费 API，
+    // 则自动分层路由仅在「本机已登录 CLI 或免费本机 Ollama (127.0.0.1)」池内优选，绝不静默跨界去扣未选中的第三方云端 API Key 余额！
+    const anchor =
+      (opts?.preferredId ? activePool.find((p) => p.id === opts.preferredId) : undefined) ??
+      activePool.find((p) => p.isDefault);
+    const cliQuotaScoped =
+      anchor?.kind === "cli"
+        ? activePool.filter((p) => p.kind === "cli" || isLocalCandidate(p))
+        : activePool;
+    const tierPool = cliQuotaScoped.length > 0 ? cliQuotaScoped : activePool;
+
+    // 若调用方指定了 preferredId 且在 coding 层本身得分已属第一梯队（>= 85），优先尊重岗位显式绑定
     if (tier === "coding" && opts?.preferredId) {
-      const pref = activePool.find((p) => p.id === opts.preferredId);
+      const pref = tierPool.find((p) => p.id === opts.preferredId);
       if (pref && scoreProviderForTier(pref, "coding") >= 85) {
         return { provider: pref, reason: `岗位绑定高阶编码模型 (${pref.model || pref.name})` };
       }
     }
 
-    const ranked = [...activePool].sort((a, b) => {
+    const ranked = [...tierPool].sort((a, b) => {
       const diff = scoreProviderForTier(b, tier) - scoreProviderForTier(a, tier);
       if (diff !== 0) return diff;
       if (opts?.preferredId) {
@@ -331,6 +428,8 @@ export class SmartRouter {
     opts?: {
       preferred?: CodingAgentId | null;
       exclude?: CodingAgentId[];
+      /** true = 严格只选未处于额度耗尽/限流熔断中的 CLI，绝不重复挑已耗尽的 CLI 空转撞墙 */
+      onlyHealthy?: boolean;
       now?: number;
     },
   ): CliSelectionResult {
@@ -341,9 +440,12 @@ export class SmartRouter {
     const healthyList = readyList.filter((x) => this.isCliHealthy(x.id, now) && !excludeSet.has(x.id.toLowerCase()));
     const healthyClis = healthyList.map((x) => x.id);
 
-    const candidates = healthyList.length > 0
-      ? healthyList
-      : readyList.filter((x) => !excludeSet.has(x.id.toLowerCase()));
+    const candidates =
+      healthyList.length > 0
+        ? healthyList
+        : opts?.onlyHealthy
+          ? []
+          : readyList.filter((x) => !excludeSet.has(x.id.toLowerCase()));
 
     if (candidates.length === 0) {
       return {
@@ -400,6 +502,7 @@ export class SmartRouter {
   async selectBestCodingCli(opts?: {
     preferred?: CodingAgentId | null;
     exclude?: CodingAgentId[];
+    onlyHealthy?: boolean;
   }): Promise<CliSelectionResult> {
     const probed = await probeCodingAgents();
     return this.selectCodingCliFromProbed(probed, opts);
@@ -441,21 +544,21 @@ export class SmartRouter {
     }
 
     const isPureExplore =
-      /盘点|梳理一下|查一下.*调用链|全局搜|找一下.*在哪|读一下.*结构|架构是怎么样的|有哪些接口|分析一下代码库/i.test(q) &&
-      !/修改|重构|实现|新增|修复|开发|落地/i.test(q);
+      /盘点|梳理一下|查一下.*调用链|全局搜|找一下.*在哪|读一下.*结构|架构是怎么样的|有哪些接口|分析一下代码库|代码在哪|怎么实现的/i.test(q) &&
+      !/修改|重构|实现|新增|修复|开发|落地|弄好|处理掉|解决|加个|加一个|改一下/i.test(q);
     if (isPureExplore && input.hasProjectDir) {
       return {
         strategy: "explore_subagent",
         tier: "fast",
         recommendedCli: null,
         suggestSubagentMode: "explore",
-        reason: "命中大仓只读探索场景 → 建议派生 Explore 瞬态分身隔离扫仓，避免原始代码撑爆主会话上下文",
+        reason: "命中大仓只读探索场景 → 建议派生 Explore 瞬态分身（带预扫骨架地图）隔离扫仓，避免原始代码撑爆主会话上下文",
       };
     }
 
     const isMultiDeptProject =
       input.hasMultiDepartments &&
-      q.length >= 28 &&
+      q.length >= 24 &&
       /(?:产品|选题|UI|UX|设计).*(?:开发|实现|工程|研发|测试|验收|安全|合规|提审)|从零开发|全流程|立项|多部门|完整项目/i.test(q);
     if (isMultiDeptProject) {
       return {
@@ -469,7 +572,7 @@ export class SmartRouter {
     }
 
     const isParallelMultiModule =
-      /(?:并行|同时|分别).*(?:模块|前端.*后端|服务端.*客户端|多个子任务|两个分支)/i.test(q) &&
+      /(?:并行|同时|分别|多路).*(?:模块|前端.*后端|服务端.*客户端|多个子任务|两个分支|拆成)/i.test(q) &&
       preferCli &&
       Boolean(topCli);
     if (isParallelMultiModule) {
@@ -479,14 +582,16 @@ export class SmartRouter {
         recommendedCli: topCli,
         suggestSubagentMode: "cli_worker",
         suggestParallelWorktree: true,
-        reason: `命中多模块并行开发 → 建议用 subagent.parallel (mode="cli_worker", isolateWorktree=true) 并发驱动本机成熟 CLI (${topCli}) 在独立 Git Worktree 施工`,
+        reason: `命中多模块并行开发 → 建议用 subagent.parallel (mode="cli_worker") 并发驱动本机成熟 CLI (${topCli}) 在独立 Git Worktree 施工并自动无冲突合流回主工程`,
       };
     }
 
     const isSubstantialCoding =
-      /重构|实现|开发|新增功能|修复|修一下|bug|报错|编译失败|typecheck|单测|单元测试|接口|组件|页面|脚手架|迁移|优化代码|模块|推进.*(?:开发|实现|采集|构建|集成)|swift|xcode|react|typescript|python|rust|golang/i.test(
+      /重构|实现|开发|新增功能|修复|修一下|修好|bug|报错|异常|崩溃|闪退|白屏|卡死|卡住|没反应|打不开|点不动|不生效|失败了|编译|构建|打包|typecheck|单测|单元测试|接口|组件|页面|脚手架|迁移|优化代码|模块|推进.*(?:开发|实现|采集|构建|集成)|swift|xcode|react|typescript|python|rust|golang/i.test(
         q,
-      ) || (Boolean(input.hasActiveEngineeringTodo) && input.hasProjectDir);
+      ) ||
+      (input.hasProjectDir && /加一个|加个|改一下|优化一下|弄好|处理掉|解决掉|跑通|做个|写个/.test(q)) ||
+      (Boolean(input.hasActiveEngineeringTodo) && input.hasProjectDir);
     const isLightSingleTweak =
       q.length < 45 && /改个字|文案|标题改成|改一下端口号|环境变量|README|注释/i.test(q);
 
@@ -613,18 +718,38 @@ export class SmartRouter {
     enableSmartTierRouting: boolean;
     maxParallelSubagents: number;
     airGapMode?: boolean;
+    tierPins?: {
+      fastProviderId?: string;
+      codingProviderId?: string;
+      oracleProviderId?: string;
+    };
     probedClis?: CodingAgentStatus[];
   }): Promise<SmartRouterStatusSnapshot> {
     const now = Date.now();
     const probed = opts.probedClis ?? (await probeCodingAgents());
+    const pinOf = (tier: CognitiveTier) =>
+      tier === "fast"
+        ? opts.tierPins?.fastProviderId
+        : tier === "oracle"
+        ? opts.tierPins?.oracleProviderId
+        : tier === "coding"
+        ? opts.tierPins?.codingProviderId
+        : undefined;
     const pickTier = (tier: CognitiveTier) => {
       const r = this.routeModelForTier(tier, opts.providers, {
+        pinnedTierProviderId: pinOf(tier),
         airGapMode: opts.airGapMode,
         enableSmartTierRouting: opts.enableSmartTierRouting,
         now,
       });
       return r.provider
-        ? { providerId: r.provider.id, name: r.provider.name, model: r.provider.model, reason: r.reason }
+        ? {
+            providerId: r.provider.id,
+            name: r.provider.name,
+            model: r.provider.model,
+            reason: r.reason,
+            ...(r.pinned ? { pinned: true } : {}),
+          }
         : null;
     };
 
@@ -662,6 +787,7 @@ export class SmartRouter {
       preferMatureCliForCoding: opts.preferMatureCliForCoding,
       enableSmartTierRouting: opts.enableSmartTierRouting,
       maxParallelSubagents: opts.maxParallelSubagents,
+      ...(opts.tierPins ? { tierPins: opts.tierPins } : {}),
       tiers: {
         fast: pickTier("fast"),
         coding: pickTier("coding"),
